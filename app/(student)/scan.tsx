@@ -116,6 +116,7 @@ export function JoinExaminationScreen({ practiceMode = false }: { practiceMode?:
   const [roomCodeFocused, setRoomCodeFocused] = useState(false);
   const setScannedSession = useStudentStore((s) => s.setScannedSession);
   const skipScanTutorial = usePracticeTutorialTarget('tutorial-skip-scan');
+  const replayPracticeTutorial = usePracticeStore((state) => state.replayTutorial);
   const lastScanAt = useRef(0);
 
   React.useEffect(() => {
@@ -590,7 +591,19 @@ export function JoinExaminationScreen({ practiceMode = false }: { practiceMode?:
           </Pressable>
         )}
       >
-        {practiceMode ? <PracticeModeChip /> : null}
+        {practiceMode ? (
+          <View style={styles.practiceEntryActions}>
+            <PracticeModeChip />
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Replay tutorial"
+              onPress={replayPracticeTutorial}
+              style={styles.replayTutorialButton}
+            >
+              <Text style={[styles.replayTutorialText, { color: theme.primary }]}>Replay tutorial</Text>
+            </Pressable>
+          </View>
+        ) : null}
         <Text style={[styles.intro, { color: theme.secondaryText }]}>
           Scan the proctor&apos;s QR code, or type the room code below.
         </Text>
@@ -983,6 +996,9 @@ const styles = StyleSheet.create({
     opacity: 0.55,
   },
   actions: { flexDirection: 'row', alignItems: 'center', gap: 12 },
+  practiceEntryActions: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 12 },
+  replayTutorialButton: { minHeight: 36, justifyContent: 'center', paddingHorizontal: 8 },
+  replayTutorialText: { fontSize: 12, fontFamily: 'Poppins_600SemiBold', textDecorationLine: 'underline' },
   practicePrimaryButton: { flex: 1 },
   secondaryButton: {
     flex: 1,

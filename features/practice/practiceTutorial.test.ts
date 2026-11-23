@@ -5,6 +5,7 @@ import { test } from 'node:test';
 import {
   isPracticeTutorialTargetAllowed,
   nextPracticeTutorialIndex,
+  PRACTICE_TUTORIAL_ROUTES,
   PRACTICE_TUTORIAL_STEPS,
 } from './tutorialEngine';
 
@@ -29,6 +30,16 @@ test('practice tutorial engine keeps all eleven targets in the required order', 
     assert.equal(nextPracticeTutorialIndex(index), index + 1);
   }
   assert.equal(nextPracticeTutorialIndex(10), 10);
+});
+
+test('tutorial steps map to the active Join, Key, Confirm, Lobby and Exam routes', () => {
+  assert.deepEqual(PRACTICE_TUTORIAL_ROUTES, [
+    '/practice/scan',
+    '/practice/passkey',
+    '/practice/confirmation',
+    '/practice/lobby',
+    ...Array.from({ length: 7 }, () => '/practice/exam'),
+  ]);
 });
 
 test('action steps allow only their highlighted target and info steps allow no target press', () => {

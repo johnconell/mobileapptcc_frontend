@@ -204,6 +204,8 @@ let endingExam = false;
 let hostIpRefresh: Promise<string | null> | null = null;
 let peerRestoreInFlight: Promise<boolean> | null = null;
 let persistQueue: Promise<void> = Promise.resolve();
+let coalescedPersistTimer: ReturnType<typeof setTimeout> | null = null;
+let coalescedPersistStartedAt = 0;
 const activePeerSessions = new Map<string, { key: Uint8Array; sequence: number }>();
 
 // Performance optimizations & Bulletproof Caching
@@ -432,6 +434,26 @@ function persist(): Promise<void> {
   const next = persistQueue.then(save, save);
   persistQueue = next;
   return next;
+}
+
+function scheduleCoalescedPersist(): void {
+  if (!session) return;
+  const now = Date.now();
+  if (!coalescedPersistStartedAt) coalescedPersistStartedAt = now;
+  if (coalescedPersistTimer) clearTimeout(coalescedPersistTimer);
+  const delay = Math.max(0, Math.min(700, 2000 - (now - coalescedPersistStartedAt)));
+  coalescedPersistTimer = setTimeout(() => {
+    coalescedPersistTimer = null;
+    coalescedPersistStartedAt = 0;
+    void persist().catch((error) => console.warn('[PEER] Coalesced checkpoint persistence failed:', error));
+  }, delay);
+}
+
+function forcePersist(): Promise<void> {
+  if (coalescedPersistTimer) clearTimeout(coalescedPersistTimer);
+  coalescedPersistTimer = null;
+  coalescedPersistStartedAt = 0;
+  return persist();
 }
 
 function makeToken(registrationId: number): string {
@@ -2285,7 +2307,7 @@ function registerRoutes(mod: HttpServerModule) {
     console.log('[SERVER] Participation reconnected with a PIN.');
 
     invalidateSnapshot();
-    await persist();
+    await forcePersist();
     notify();
 
     return ok({ success: true, status: student.status });
@@ -2930,7 +2952,7 @@ export const PeerExamServer = {
       );
     }
     invalidateSnapshot();
-    await persist();
+    await forcePersist();
     notify();
     startExamWatchdog();
     console.log('[SERVER] Broadcast ACTIVE');
@@ -2948,7 +2970,7 @@ export const PeerExamServer = {
       session.emergencySuspendedAt = new Date().toISOString();
       session.emergencyReason = normalizedReason;
       invalidateSnapshot();
-      await persist();
+      await forcePersist();
       notify();
     }
     return buildSnapshot(session);
@@ -2976,7 +2998,7 @@ export const PeerExamServer = {
     session.emergencySuspendedAt = null;
     session.emergencyReason = null;
     invalidateSnapshot();
-    await persist();
+    await forcePersist();
     notify();
     if (session.status === 'in_progress') startExamWatchdog();
     return buildSnapshot(session);
@@ -3054,7 +3076,7 @@ export const PeerExamServer = {
       );
     }
     invalidateSnapshot();
-    await persist();
+    await forcePersist();
     notify();
     await ExamSecurityService.stopExamHostKeepAlive();
     return buildSnapshot(session);
@@ -3117,7 +3139,7 @@ export const PeerExamServer = {
     student.reconnectCode = pin;
     student.reconnectCodeExpiresAt = expiresAt;
 
-    await persist();
+    await forcePersist();
     notify();
 
     return {
@@ -3154,7 +3176,7 @@ export const PeerExamServer = {
     };
 
     invalidateSnapshot();
-    await persist();
+    await forcePersist();
     notify();
     return buildSnapshot(currentSession);
   },
@@ -3166,6 +3188,7 @@ export const PeerExamServer = {
     if (hostIpRefresh) await hostIpRefresh.catch(() => undefined);
     // Do not let an in-flight checkpoint finish after an intentional reset
     // and recreate the protected session that was just closed.
+    await forcePersist().catch(() => undefined);
     await persistQueue.catch(() => undefined);
     const mod = loadHttpServer();
     try {

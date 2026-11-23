@@ -21,17 +21,19 @@ import Animated, {
   withSequence,
   withTiming,
 } from 'react-native-reanimated';
+import { usePathname } from 'expo-router';
 import { usePracticeStore } from '@/features/practice/practiceStore';
-import { isPracticeTutorialTargetAllowed, PRACTICE_TUTORIAL_STEPS } from '@/features/practice/tutorialEngine';
+import { isPracticeTutorialTargetAllowed, PRACTICE_TUTORIAL_ROUTES, PRACTICE_TUTORIAL_STEPS } from '@/features/practice/tutorialEngine';
 
 type Rect = { x: number; y: number; width: number; height: number };
 type TargetSource = 'screen' | 'modal';
 type TargetNode = { node: { measureInWindow?: (cb: (x: number, y: number, width: number, height: number) => void) => void } | null; source: TargetSource };
+type TargetMeasurement = { found: boolean; rect: Rect | null; rawRect: Rect | null };
 
 interface TutorialContextValue {
   targetVersion: number;
   registerTarget: (id: string, node: TargetNode['node'], source: TargetSource) => void;
-  targetRect: (id: string, callback: (rect: Rect) => void) => void;
+  targetRect: (id: string, callback: (result: TargetMeasurement) => void) => void;
   currentTarget: string | null;
   currentAction: boolean;
   currentSource: TargetSource;
@@ -60,6 +62,7 @@ export function usePracticeTutorialTarget(id: string, source: TargetSource = 'sc
 }
 
 export function PracticeTutorialProvider({ children }: { children: React.ReactNode }) {
+  const pathname = usePathname();
   const tutorialActive = usePracticeStore((s) => s.tutorialActive);
   const tutorialIndex = usePracticeStore((s) => s.tutorialIndex);
   const tutorialPaused = usePracticeStore((s) => s.tutorialPaused);
@@ -70,6 +73,14 @@ export function PracticeTutorialProvider({ children }: { children: React.ReactNo
   const [targetVersion, setTargetVersion] = useState(0);
   const active = tutorialActive && !tutorialPaused;
   const step = PRACTICE_TUTORIAL_STEPS[tutorialIndex];
+  const previousTour = useRef({ active: false, index: -1 });
+
+  useEffect(() => {
+    if (active && (!previousTour.current.active || (tutorialIndex === 0 && previousTour.current.index !== 0)) && __DEV__) {
+      console.info('[PracticeTutorial] tour started', { step: 1, route: pathname });
+    }
+    previousTour.current = { active, index: tutorialIndex };
+  }, [active, tutorialIndex, pathname]);
 
   const registerTarget = useCallback((id: string, node: TargetNode['node'], source: TargetSource) => {
     if (node) nodes.current.set(id, { node, source });
@@ -78,11 +89,15 @@ export function PracticeTutorialProvider({ children }: { children: React.ReactNo
   }, []);
   const remeasure = useCallback(() => setTargetVersion((value) => value + 1), []);
 
-  const targetRect = useCallback((id: string, callback: (rect: Rect) => void) => {
+  const targetRect = useCallback((id: string, callback: (result: TargetMeasurement) => void) => {
     const node = nodes.current.get(id)?.node;
-    if (!node?.measureInWindow) return;
+    if (!node?.measureInWindow) {
+      callback({ found: Boolean(node), rect: null, rawRect: null });
+      return;
+    }
     node.measureInWindow((x, y, width, height) => {
-      if (width > 0 && height > 0) callback({ x, y, width, height });
+      const rawRect = { x, y, width, height };
+      callback({ found: true, rect: width > 0 && height > 0 ? rawRect : null, rawRect });
     });
   }, []);
 
@@ -141,10 +156,12 @@ export function PracticeTutorialModalHost() {
 
 function CoachMarkHost({ source, targetVersion }: { source: TargetSource; targetVersion: number }) {
   const context = useContext(TutorialContext);
+  const pathname = usePathname();
   const { width, height } = useWindowDimensions();
   const reducedMotion = useReducedMotion();
   const rootRef = useRef<View>(null);
   const [rect, setRect] = useState<Rect | null>(null);
+  const [fallback, setFallback] = useState(false);
   const [tipHeight, setTipHeight] = useState(0);
   const [shownIndex, setShownIndex] = useState(-1);
   const x = useSharedValue(0); const y = useSharedValue(0);
@@ -155,6 +172,8 @@ function CoachMarkHost({ source, targetVersion }: { source: TargetSource; target
   const index = usePracticeStore((s) => s.tutorialIndex);
   const step = PRACTICE_TUTORIAL_STEPS[index];
   const isCorrectHost = context?.currentSource === source;
+  const expectedRoute = PRACTICE_TUTORIAL_ROUTES[index];
+  const stepLogs = useRef(new Set<string>());
 
   const placeTip = useCallback((target: Rect, cardHeight: number) => {
     if (cardHeight <= 0) return;
@@ -173,14 +192,13 @@ function CoachMarkHost({ source, targetVersion }: { source: TargetSource; target
   }, [height]);
 
   const measure = useCallback(() => {
-    if (!context || !step || !active || !isCorrectHost) {
-      setRect(null);
-      return;
-    }
-    context.targetRect(step.target, (windowRect) => {
+    if (!context || !step || !active || !isCorrectHost || pathname !== expectedRoute) return;
+    context.targetRect(step.target, (measurement) => {
+      if (!measurement.rect) return;
       rootRef.current?.measureInWindow((rootX, rootY) => {
-        const local = { ...windowRect, x: windowRect.x - rootX, y: windowRect.y - rootY };
+        const local = { ...measurement.rect!, x: measurement.rect!.x - rootX, y: measurement.rect!.y - rootY };
         setRect(local);
+        setFallback(false);
         x.value = reducedMotion ? local.x - 5 : withTiming(local.x - 5, { duration: 350, easing: Easing.out(Easing.ease) });
         y.value = reducedMotion ? local.y - 5 : withTiming(local.y - 5, { duration: 350, easing: Easing.out(Easing.ease) });
         w.value = reducedMotion ? local.width + 10 : withTiming(local.width + 10, { duration: 350, easing: Easing.out(Easing.ease) });
@@ -192,14 +210,79 @@ function CoachMarkHost({ source, targetVersion }: { source: TargetSource; target
         tipOpacity.value = reducedMotion ? 1 : withDelay(230, withTiming(1, { duration: 220 }));
       });
     });
-  }, [context, step, active, isCorrectHost, reducedMotion, placeTip, tipHeight, index, x, y, w, h, tipTop, tipOpacity]);
+  }, [context, step, active, isCorrectHost, pathname, expectedRoute, reducedMotion, placeTip, tipHeight, index, x, y, w, h, tipTop, tipOpacity]);
 
   useEffect(() => {
-    if (!active || !step || !isCorrectHost) { setRect(null); return; }
+    if (!active || !step || !isCorrectHost) { setRect(null); setFallback(false); return; }
+    let cancelled = false;
+    let resolved = false;
+    let frame = 0;
+    let startTimer: ReturnType<typeof setTimeout> | undefined;
+    let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+    let lastMeasurement: TargetMeasurement = { found: false, rect: null, rawRect: null };
+    const startedAt = Date.now();
+    const logResult = (measurement: TargetMeasurement) => {
+      if (!__DEV__) return;
+      const key = `${index}:${pathname}`;
+      if (stepLogs.current.has(key)) return;
+      stepLogs.current.add(key);
+      console.info('[PracticeTutorial] step target', {
+        step: index + 1,
+        route: pathname,
+        targetFound: measurement.found ? 'yes' : 'no',
+        rect: measurement.rect ?? measurement.rawRect,
+      });
+    };
+    setRect(null);
+    setFallback(false);
+    setShownIndex(index);
     tipOpacity.value = reducedMotion ? 0 : withTiming(0, { duration: 220 });
-    const timer = setTimeout(() => { setRect(null); measure(); }, reducedMotion ? 0 : 220);
-    return () => clearTimeout(timer);
-  }, [active, index, step, isCorrectHost, targetVersion, width, height, measure, reducedMotion, tipOpacity]);
+    const revealFallback = (measurement: TargetMeasurement) => {
+      if (cancelled || resolved) return;
+      resolved = true;
+      logResult(measurement);
+      setFallback(true);
+      setShownIndex(index);
+      const centerTop = Math.max(12, (height - 250) / 2);
+      tipTop.value = reducedMotion ? centerTop : withTiming(centerTop, { duration: 250 });
+      tipOpacity.value = reducedMotion ? 1 : withTiming(1, { duration: 220 });
+    };
+    const poll = () => {
+      if (cancelled) return;
+      if (pathname === expectedRoute && context) {
+        context.targetRect(step.target, (measurement) => {
+          if (cancelled) return;
+          lastMeasurement = measurement;
+          if (measurement.rect) {
+            resolved = true;
+            if (deadlineTimer) clearTimeout(deadlineTimer);
+            logResult(measurement);
+            measure();
+            return;
+          }
+          if (Date.now() - startedAt >= 1000) {
+            revealFallback(measurement);
+            return;
+          }
+          frame = requestAnimationFrame(poll);
+        });
+        return;
+      }
+      if (Date.now() - startedAt >= 1000) {
+        revealFallback(lastMeasurement);
+        return;
+      }
+      frame = requestAnimationFrame(poll);
+    };
+    startTimer = setTimeout(poll, reducedMotion ? 0 : 220);
+    deadlineTimer = setTimeout(() => revealFallback(lastMeasurement), 1000);
+    return () => {
+      cancelled = true;
+      if (startTimer) clearTimeout(startTimer);
+      if (deadlineTimer) clearTimeout(deadlineTimer);
+      if (frame) cancelAnimationFrame(frame);
+    };
+  }, [active, index, step, isCorrectHost, targetVersion, width, height, pathname, expectedRoute, context, measure, reducedMotion, tipOpacity, tipTop]);
 
   useEffect(() => {
     if (reducedMotion || !active) { cancelAnimation(pulse); pulse.value = 0; return; }
@@ -223,27 +306,30 @@ function CoachMarkHost({ source, targetVersion }: { source: TargetSource; target
   const tipStyle = useAnimatedStyle(() => ({ top: tipTop.value, opacity: tipOpacity.value }));
   const displayedStep = PRACTICE_TUTORIAL_STEPS[shownIndex];
 
-  if (!active || !step || !isCorrectHost || !rect || !displayedStep) return null;
-  const left = Math.max(0, rect.x - 5);
-  const top = Math.max(0, rect.y - 5);
-  const right = Math.min(width, rect.x + rect.width + 5);
-  const bottom = Math.min(height, rect.y + rect.height + 5);
-  const targetIsAction = displayedStep.action;
+  if (!active || !step || !isCorrectHost) return null;
+  const overlayVisible = Boolean((rect || fallback) && displayedStep);
+  const left = rect ? Math.max(0, rect.x - 5) : 0;
+  const top = rect ? Math.max(0, rect.y - 5) : 0;
+  const right = rect ? Math.min(width, rect.x + rect.width + 5) : width;
+  const bottom = rect ? Math.min(height, rect.y + rect.height + 5) : height;
+  const targetIsAction = fallback ? false : displayedStep?.action;
   const blocker = (key: string, style: object) => <Pressable key={key} onPress={() => undefined} style={[styles.scrim, style]} />;
 
   return (
-    <View ref={rootRef} pointerEvents="box-none" style={StyleSheet.absoluteFill}>
-      {blocker('top', { left: 0, top: 0, right: 0, height: top })}
-      {blocker('left', { left: 0, top, width: left, bottom: Math.max(0, height - bottom) })}
-      {blocker('right', { right: 0, top, left: right, bottom: Math.max(0, height - bottom) })}
-      {blocker('bottom', { left: 0, right: 0, top: bottom, bottom: 0 })}
-      {!targetIsAction ? blocker('target', { left, top, width: right - left, height: bottom - top, backgroundColor: 'transparent' }) : null}
-      <Animated.View pointerEvents="none" style={[styles.ring, ringStyle]} />
-      <Animated.View
+    <View ref={rootRef} pointerEvents={overlayVisible ? 'box-none' : 'none'} style={[StyleSheet.absoluteFill, styles.overlayRoot]}>
+      {overlayVisible && rect ? <>
+        {blocker('top', { left: 0, top: 0, right: 0, height: top })}
+        {blocker('left', { left: 0, top, width: left, bottom: Math.max(0, height - bottom) })}
+        {blocker('right', { right: 0, top, left: right, bottom: Math.max(0, height - bottom) })}
+        {blocker('bottom', { left: 0, right: 0, top: bottom, bottom: 0 })}
+        {!targetIsAction ? blocker('target', { left, top, width: right - left, height: bottom - top, backgroundColor: 'transparent' }) : null}
+        <Animated.View pointerEvents="none" style={[styles.ring, ringStyle]} />
+      </> : overlayVisible ? blocker('fallback-scrim', { left: 0, top: 0, right: 0, bottom: 0 }) : null}
+      {overlayVisible && displayedStep ? <Animated.View
         onLayout={(event) => {
           const nextHeight = event.nativeEvent.layout.height;
           if (nextHeight !== tipHeight) setTipHeight(nextHeight);
-          const nextTop = placeTip(rect, nextHeight);
+          const nextTop = rect ? placeTip(rect, nextHeight) : Math.max(12, (height - nextHeight) / 2);
           if (nextTop !== undefined) tipTop.value = reducedMotion ? nextTop : withTiming(nextTop, { duration: 450, easing: Easing.bezier(0.3, 0.7, 0.2, 1) });
         }}
         style={[styles.tip, { left: 12, right: 12 }, tipStyle]}
@@ -253,18 +339,19 @@ function CoachMarkHost({ source, targetVersion }: { source: TargetSource; target
         <Text style={styles.body}>{displayedStep.body}</Text>
         <View style={styles.actions}>
           <Pressable onPress={() => context?.skip()} accessibilityRole="button"><Text style={styles.skip}>Skip tutorial</Text></Pressable>
-          {displayedStep.action ? <View style={styles.actionPill}><Text style={styles.actionText}>Tap the glowing item</Text></View> : <Pressable onPress={() => context?.advance()} style={styles.next}><Text style={styles.nextText}>Next</Text></Pressable>}
+          {displayedStep.action && !fallback ? <View style={styles.actionPill}><Text style={styles.actionText}>Tap the glowing item</Text></View> : <Pressable onPress={() => context?.advance()} style={styles.next}><Text style={styles.nextText}>Next</Text></Pressable>}
         </View>
-      </Animated.View>
+      </Animated.View> : null}
     </View>
   );
 }
 
 const styles = StyleSheet.create({
-  host: { flex: 1 },
-  scrim: { position: 'absolute', backgroundColor: 'rgba(70,45,50,0.34)', zIndex: 9000 },
-  ring: { position: 'absolute', borderRadius: 20, borderWidth: 2, borderColor: '#F3D48A', backgroundColor: 'transparent', zIndex: 9001, shadowColor: '#F3D48A', shadowOffset: { width: 0, height: 0 }, shadowRadius: 22, shadowOpacity: 0.55, elevation: 12 },
-  tip: { position: 'absolute', zIndex: 9003, backgroundColor: '#FFFDF9', borderRadius: 24, paddingHorizontal: 18, paddingVertical: 16, gap: 6, shadowColor: '#462830', shadowOffset: { width: 0, height: 12 }, shadowOpacity: 0.18, shadowRadius: 32, elevation: 14 },
+  host: { flex: 1, zIndex: 10000, elevation: 10000 },
+  overlayRoot: { zIndex: 10001, elevation: 10001 },
+  scrim: { position: 'absolute', backgroundColor: 'rgba(70,45,50,0.34)', zIndex: 9000, elevation: 9000 },
+  ring: { position: 'absolute', borderRadius: 20, borderWidth: 2, borderColor: '#F3D48A', backgroundColor: 'transparent', zIndex: 9001, shadowColor: '#F3D48A', shadowOffset: { width: 0, height: 0 }, shadowRadius: 22, shadowOpacity: 0.55, elevation: 9001 },
+  tip: { position: 'absolute', zIndex: 9003, backgroundColor: '#FFFDF9', borderRadius: 24, paddingHorizontal: 18, paddingVertical: 16, gap: 6, shadowColor: '#462830', shadowOffset: { width: 0, height: 12 }, shadowOpacity: 0.18, shadowRadius: 32, elevation: 9003 },
   meta: { flexDirection: 'row', alignItems: 'center', gap: 10 },
   progressTrack: { height: 4, flex: 1, borderRadius: 4, backgroundColor: '#F1E8DA', overflow: 'hidden' },
   progressFill: { height: '100%', borderRadius: 4, backgroundColor: '#8A3A46' },

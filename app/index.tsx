@@ -22,6 +22,7 @@ import * as Updates from 'expo-updates';
 import * as Network from 'expo-network';
 import { useProctorStore } from '@/features/proctors/stores/proctorStore';
 import { useSettingsStore } from '@/features/settings/stores/settingsStore';
+import { usePracticeStore } from '@/features/practice/practiceStore';
 import { VersionInfo } from '@/shared/components/VersionInfo';
 import { clearApplicantExamMaterial } from '@/features/applicants/services/applicantExamCleanup';
 import { useAppTheme } from '@/shared/hooks/useAppTheme';
@@ -42,6 +43,7 @@ export default function HomeScreen() {
   const { colors: themeColors, isDark } = useAppTheme();
   const designTheme = useExamineeRedesignTheme();
   const router = useRouter();
+  const startPracticeSession = usePracticeStore((state) => state.replayTutorial);
   const params = useLocalSearchParams<{
     stay?: string;
     from?: string;
@@ -384,7 +386,10 @@ export default function HomeScreen() {
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="Try Examination in Practice Mode"
-          onPress={() => router.push('/practice/scan' as any)}
+          onPress={() => {
+            startPracticeSession();
+            router.push('/practice/scan' as any);
+          }}
           style={[
             styles.practiceButton,
             {

@@ -21,6 +21,14 @@ export const PRACTICE_TUTORIAL_STEPS: readonly PracticeTutorialStep[] = [
   { target: 'tutorial-submit', title: 'Finish the exam', body: 'When you are done, tap Submit exam. You will type EXAM SUBMIT to confirm.', action: true, final: true },
 ];
 
+export const PRACTICE_TUTORIAL_ROUTES = [
+  '/practice/scan',
+  '/practice/passkey',
+  '/practice/confirmation',
+  '/practice/lobby',
+  ...Array.from({ length: 7 }, () => '/practice/exam'),
+] as const;
+
 export function nextPracticeTutorialIndex(index: number): number {
   return Math.min(PRACTICE_TUTORIAL_STEPS.length - 1, Math.max(0, index) + 1);
 }

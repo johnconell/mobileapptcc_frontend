@@ -334,10 +334,45 @@ function ExamScreenInner() {
       const student = useStudentStore.getState().verifiedStudent;
       if (!state.sessionId || !student?.id || !state.questions.length) return;
       void persistLocalCheckpoint();
+      if (state.checkpointRevision > 0) {
+        const payload = Object.fromEntries(
+          Object.values(state.answers).map((answer) => [answer.questionId, answer.selectedAnswer]),
+        );
+        void QuestionRepository.saveProgress(payload, {
+          revision: state.checkpointRevision,
+          flags: state.flags,
+          currentIndex: state.currentIndex,
+          navMode: state.navMode,
+          startedAt: state.startedAt,
+          deadline: state.deadline,
+          scheduleClosingTime: state.scheduleClosingTime,
+          timeSync: state.timeSync ?? undefined,
+          choiceMaps: state.choiceMaps,
+        }).catch((error) => {
+          console.warn('[EXAM CHECKPOINT] Lifecycle flush unavailable:', {
+            errorName: error instanceof Error ? error.name : 'UnknownError',
+          });
+        });
+      }
     };
     const appStateSubscription = AppState.addEventListener('change', (state) => {
       if (state === 'inactive' || state === 'background') flush();
     });
+    let battery: { level: number; addEventListener: (type: 'levelchange', listener: () => void) => void; removeEventListener: (type: 'levelchange', listener: () => void) => void } | null = null;
+    let batteryListener: (() => void) | null = null;
+    if (typeof navigator !== 'undefined') {
+      const batteryNavigator = navigator as Navigator & {
+        getBattery?: () => Promise<{ level: number; addEventListener: (type: 'levelchange', listener: () => void) => void; removeEventListener: (type: 'levelchange', listener: () => void) => void }>;
+      };
+      void batteryNavigator.getBattery?.().then((manager) => {
+        battery = manager;
+        batteryListener = () => {
+          if (manager.level <= 0.05) flush();
+        };
+        manager.addEventListener('levelchange', batteryListener);
+        if (manager.level <= 0.05) flush();
+      }).catch(() => undefined);
+    }
     if (typeof document !== 'undefined') {
       const onVisibility = () => {
         if (document.visibilityState === 'hidden') flush();
@@ -346,12 +381,14 @@ function ExamScreenInner() {
       window.addEventListener('pagehide', flush);
       return () => {
         appStateSubscription.remove();
+        if (battery && batteryListener) battery.removeEventListener('levelchange', batteryListener);
         document.removeEventListener('visibilitychange', onVisibility);
         window.removeEventListener('pagehide', flush);
       };
     }
     return () => {
       appStateSubscription.remove();
+      if (battery && batteryListener) battery.removeEventListener('levelchange', batteryListener);
     };
   }, [persistLocalCheckpoint]);
 
