@@ -16,16 +16,18 @@ const RETRY_INTERVAL_MS = 2500;
 type UsePeerAutoReconnectOptions = {
   enabled: boolean;
   onReconnected?: (pulse: StudentHeartbeat) => void | Promise<void>;
+  onDeviceTransferred?: () => void | Promise<void>;
 };
 
 function isTerminal(result: PeerRejoinResult): boolean {
-  return result.terminal === 'removed' || result.terminal === 'ended';
+  return result.terminal === 'removed' || result.terminal === 'ended' || result.terminal === 'transferred';
 }
 
 /** Keeps a saved peer attempt alive across Wi-Fi/mobile-data route changes. */
 export function usePeerAutoReconnect({
   enabled,
   onReconnected,
+  onDeviceTransferred,
 }: UsePeerAutoReconnectOptions): {
   reconnecting: boolean;
   networkBanner: string | null;
@@ -40,6 +42,8 @@ export function usePeerAutoReconnect({
   const lastWifiRef = useRef<boolean | null>(null);
   const onReconnectedRef = useRef(onReconnected);
   onReconnectedRef.current = onReconnected;
+  const onDeviceTransferredRef = useRef(onDeviceTransferred);
+  onDeviceTransferredRef.current = onDeviceTransferred;
 
   const clearRetry = useCallback(() => {
     if (retryTimerRef.current) {
@@ -82,6 +86,13 @@ export function usePeerAutoReconnect({
         clearRetry();
         setReconnectState(false);
         await onReconnectedRef.current?.(result.pulse);
+        return;
+      }
+
+      if (result.terminal === 'transferred') {
+        clearRetry();
+        setReconnectState(false);
+        await onDeviceTransferredRef.current?.();
         return;
       }
 

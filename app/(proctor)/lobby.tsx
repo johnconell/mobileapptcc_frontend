@@ -249,6 +249,10 @@ function ProctorLobbyContent() {
   >('taking');
   const [reconnectCode, setReconnectCode] = useState<string | null>(null);
   const [reconnectExpiresAt, setReconnectExpiresAt] = useState<string | null>(null);
+  const [transferModalStudent, setTransferModalStudent] = useState<LobbyStudent | null>(null);
+  const [transferPin, setTransferPin] = useState<string | null>(null);
+  const [transferExpiresAt, setTransferExpiresAt] = useState<string | null>(null);
+  const [transferRemainingSeconds, setTransferRemainingSeconds] = useState<number>(600);
   const [peerHost, setPeerHost] = useState<string | null>(null);
   const [hosting, setHosting] = useState(PeerExamServer.info());
   const [batteryOptimizationExempt, setBatteryOptimizationExempt] = useState(true);
@@ -343,6 +347,58 @@ function ProctorLobbyContent() {
         },
       ],
     );
+  };
+
+  useEffect(() => {
+    if (!transferExpiresAt || !transferPin) return;
+    const calculateSeconds = () => {
+      const msLeft = new Date(transferExpiresAt).getTime() - Date.now();
+      return Math.max(0, Math.floor(msLeft / 1000));
+    };
+    setTransferRemainingSeconds(calculateSeconds());
+    const interval = setInterval(() => {
+      setTransferRemainingSeconds(calculateSeconds());
+    }, 1000);
+    return () => clearInterval(interval);
+  }, [transferExpiresAt, transferPin]);
+
+  const handleInitiateTransfer = (student: LobbyStudent) => {
+    if (student.status !== 'disconnected') {
+      Alert.alert(
+        'Transfer to new phone?',
+        "This will disconnect the student's current phone. Continue?",
+        [
+          { text: 'Cancel', style: 'cancel' },
+          {
+            text: 'Continue',
+            style: 'default',
+            onPress: () => {
+              void generateTransferPin(student);
+            },
+          },
+        ],
+      );
+    } else {
+      void generateTransferPin(student);
+    }
+  };
+
+  const generateTransferPin = async (student: LobbyStudent) => {
+    setBusy(true);
+    try {
+      const grant = await LobbyRepository.createTransferGrant(student.id);
+      if (!grant) {
+        throw new Error('Transfer grant is only available in peer examination rooms.');
+      }
+      setTransferModalStudent(student);
+      setTransferPin(grant.pin);
+      setTransferExpiresAt(grant.expiresAt);
+      setSelected(null);
+    } catch (err) {
+      Alert.alert('Transfer failed', userFacingError(err, 'Unable to create transfer PIN.'));
+    } finally {
+      setBusy(false);
+    }
   };
 
   // REPLICATION STATES: SWAP MODAL ('Switch Active Room') & SEND MODAL ('Room Access Code')
@@ -1871,6 +1927,23 @@ function ProctorLobbyContent() {
                               <Text style={[styles.examSetChipText, { color: isDark ? themeColors.accent : '#FFFFFF' }]}>{item.examSet || 'Set 1'}</Text>
                             </View>
                           </View>
+                          {item.deviceTransferred && item.approvalStatus === 'pending' ? (
+                            <View
+                              style={[
+                                styles.deviceTransferredRowBadge,
+                                { backgroundColor: isDark ? '#3D2A14' : '#FFF3E0', borderColor: '#F59E0B' },
+                              ]}
+                            >
+                              <Text
+                                style={[
+                                  styles.deviceTransferredRowBadgeText,
+                                  { color: isDark ? '#FBBF24' : '#B45309' },
+                                ]}
+                              >
+                                Device changed - waiting for approval
+                              </Text>
+                            </View>
+                          ) : null}
                         </View>
                         <View
                           style={[styles.statusRowPill, { backgroundColor: currentTab.tone.bg }]}
@@ -2145,16 +2218,39 @@ function ProctorLobbyContent() {
             <View style={[styles.detailSheet, { backgroundColor: themeColors.card }]}>
               <View style={styles.detailHeader}>
                 <View style={{ flex: 1 }}>
-                  <Text style={[styles.detailTitle, { color: themeColors.textPrimary }]}>Student Joining Request</Text>
-                  <Text style={[styles.detailSubtitle, { color: themeColors.textSecondary }]}>A new applicant is waiting for your decision.</Text>
+                  <Text style={[styles.detailTitle, { color: themeColors.textPrimary }]}>
+                    {admissionRequest.deviceTransferred ? 'Device Transfer Request' : 'Student Joining Request'}
+                  </Text>
+                  <Text style={[styles.detailSubtitle, { color: themeColors.textSecondary }]}>
+                    {admissionRequest.deviceTransferred
+                      ? 'Student switched devices and is waiting for your approval to resume.'
+                      : 'A new applicant is waiting for your decision.'}
+                  </Text>
                 </View>
               </View>
+              {admissionRequest.deviceTransferred ? (
+                <View
+                  style={[
+                    styles.deviceTransferredBadge,
+                    { backgroundColor: isDark ? '#3D2A14' : '#FFF3E0', borderColor: '#F59E0B' },
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.deviceTransferredBadgeText,
+                      { color: isDark ? '#FBBF24' : '#B45309' },
+                    ]}
+                  >
+                    Device changed - waiting for approval
+                  </Text>
+                </View>
+              ) : null}
               <DetailRow label="Name" value={admissionRequest.fullName} />
               <DetailRow label="Applicant" value={admissionRequest.studentId || admissionRequest.applicantCode || '—'} />
               <DetailRow label="Program/Course" value={admissionRequest.programName || admissionRequest.programCode || 'Not provided'} />
               <DetailRow label="Room" value={lobby?.roomName || lobby?.session?.roomName || 'Assigned room'} />
               <DetailRow label="Examination Set" value={admissionRequest.examSet || 'Set 1'} />
-              <DetailRow label="Status" value="Waiting for approval" />
+              <DetailRow label="Status" value={admissionRequest.deviceTransferred ? 'Device changed - waiting for approval' : 'Waiting for approval'} />
               <View style={styles.detailActions}>
                 <Button
                   title="Approve Student"
@@ -2199,7 +2295,25 @@ function ProctorLobbyContent() {
           {selected ? (
             <View style={[styles.detailSheet, { backgroundColor: themeColors.card }]}>
               <Text style={[styles.detailTitle, { color: themeColors.textPrimary }]}>{selected.fullName}</Text>
-              <StatusChip status={selected.status} />
+              {selected.deviceTransferred && selected.approvalStatus === 'pending' ? (
+                <View
+                  style={[
+                    styles.deviceTransferredBadge,
+                    { backgroundColor: isDark ? '#3D2A14' : '#FFF3E0', borderColor: '#F59E0B' },
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.deviceTransferredBadgeText,
+                      { color: isDark ? '#FBBF24' : '#B45309' },
+                    ]}
+                  >
+                    Device changed - waiting for approval
+                  </Text>
+                </View>
+              ) : (
+                <StatusChip status={selected.status} />
+              )}
               <DetailRow label="Examination Set" value={selected.examSet || 'Set 1'} />
               <DetailRow label="Applicant ID" value={selected.studentId || selected.applicantCode || '—'} />
               <DetailRow label="Gmail" value={selected.email} />
@@ -2306,6 +2420,40 @@ function ProctorLobbyContent() {
                     }}
                   />
                 ) : null}
+                {selected.deviceTransferred && selected.approvalStatus === 'pending' ? (
+                  <>
+                    <Button
+                      title="Approve Device Transfer"
+                      fullWidth
+                      loading={busy}
+                      onPress={async () => {
+                        await updateApproval(selected, 'approved');
+                        setSelected(null);
+                      }}
+                    />
+                    <Button
+                      title="Decline"
+                      variant="outline"
+                      fullWidth
+                      loading={busy}
+                      onPress={async () => {
+                        await updateApproval(selected, 'declined');
+                        setSelected(null);
+                      }}
+                    />
+                  </>
+                ) : null}
+                {hosting.running &&
+                selected.approvalStatus === 'approved' &&
+                selected.status !== 'finished' &&
+                !selected.submittedAt ? (
+                  <Button
+                    title="Transfer to new phone"
+                    fullWidth
+                    loading={busy}
+                    onPress={() => handleInitiateTransfer(selected)}
+                  />
+                ) : null}
                   {(selected.status === 'waiting' || selected.status === 'connected' || selected.status === 'disconnected') ? (
                     <Button
                       title="Remove from Lobby"
@@ -2377,6 +2525,95 @@ function ProctorLobbyContent() {
         </View>
       </Modal>
 
+      {/* Transfer PIN Modal */}
+      <Modal
+        visible={Boolean(transferModalStudent && transferPin)}
+        animationType="fade"
+        transparent
+        accessibilityViewIsModal
+        onRequestClose={() => {
+          setTransferModalStudent(null);
+          setTransferPin(null);
+          setTransferExpiresAt(null);
+        }}
+      >
+        <View style={styles.detailOverlay}>
+          <PressableBox
+            style={StyleSheet.absoluteFill}
+            onPress={() => {
+              setTransferModalStudent(null);
+              setTransferPin(null);
+              setTransferExpiresAt(null);
+            }}
+          />
+          {transferModalStudent && transferPin ? (
+            <View style={[styles.detailSheet, { backgroundColor: themeColors.card }]}>
+              <View style={styles.detailHeader}>
+                <View style={{ flex: 1 }}>
+                  <Text style={[styles.detailTitle, { color: themeColors.textPrimary }]}>
+                    Transfer to New Phone
+                  </Text>
+                  <Text style={[styles.detailSubtitle, { color: themeColors.textSecondary }]}>
+                    {transferModalStudent.fullName}
+                  </Text>
+                </View>
+              </View>
+
+              <View
+                style={[
+                  styles.reconnectBox,
+                  { backgroundColor: isDark ? '#2A1818' : themeColors.accentMuted },
+                ]}
+              >
+                <Text style={[styles.reconnectLabel, { color: themeColors.textMuted }]}>
+                  Reconnection PIN (tell the student)
+                </Text>
+                <Text style={[styles.reconnectCode, { color: themeColors.accent }]}>
+                  {transferPin}
+                </Text>
+                <Text
+                  style={[
+                    styles.countdownText,
+                    { color: transferRemainingSeconds > 60 ? themeColors.accent : themeColors.danger },
+                  ]}
+                >
+                  {transferRemainingSeconds > 0
+                    ? `Expires in ${Math.floor(transferRemainingSeconds / 60)}:${
+                        transferRemainingSeconds % 60 < 10 ? '0' : ''
+                      }${transferRemainingSeconds % 60}`
+                    : 'PIN Expired'}
+                </Text>
+                <Text style={[styles.reconnectHint, { color: themeColors.textSecondary }]}>
+                  Student scans the room QR on the new phone and types this PIN
+                </Text>
+              </View>
+
+              <View style={styles.detailActions}>
+                <Button
+                  title="Generate new PIN"
+                  fullWidth
+                  loading={busy}
+                  onPress={async () => {
+                    if (!transferModalStudent) return;
+                    await generateTransferPin(transferModalStudent);
+                  }}
+                />
+                <Button
+                  title="Close"
+                  variant="outline"
+                  fullWidth
+                  onPress={() => {
+                    setTransferModalStudent(null);
+                    setTransferPin(null);
+                    setTransferExpiresAt(null);
+                  }}
+                />
+              </View>
+            </View>
+          ) : null}
+        </View>
+      </Modal>
+
       <Modal
         visible={examSetModalVisible}
         transparent
@@ -2428,11 +2665,14 @@ function ProctorLobbyContent() {
                   : student.attendanceStatus === 'absent'
                     ? 'Absent'
                     : 'Not Arrived';
-                const admission = student.approvalStatus === 'approved'
-                  ? 'Admitted'
-                  : student.approvalStatus === 'declined'
-                    ? 'Declined'
-                    : 'Awaiting approval';
+                const isTransferredPending = Boolean(student.deviceTransferred && student.approvalStatus === 'pending');
+                const admission = isTransferredPending
+                  ? 'Device changed - waiting for approval'
+                  : student.approvalStatus === 'approved'
+                    ? 'Admitted'
+                    : student.approvalStatus === 'declined'
+                      ? 'Declined'
+                      : 'Awaiting approval';
                 const status = student.status === 'taking_exam'
                   ? 'Answering'
                   : student.status === 'finished'
@@ -2470,7 +2710,7 @@ function ProctorLobbyContent() {
                       <Text style={[styles.directoryAdmission, { color: student.attendanceStatus === 'present' ? themeColors.success : student.attendanceStatus === 'absent' ? themeColors.danger : themeColors.warning }]}>
                         {attendance}
                       </Text>
-                      <Text style={[styles.directoryStatus, { color: student.approvalStatus === 'approved' ? themeColors.success : student.approvalStatus === 'declined' ? themeColors.danger : themeColors.warning }]}>
+                      <Text style={[styles.directoryStatus, { color: isTransferredPending ? '#F59E0B' : student.approvalStatus === 'approved' ? themeColors.success : student.approvalStatus === 'declined' ? themeColors.danger : themeColors.warning, fontWeight: isTransferredPending ? '700' : '600' }]}>
                         {admission}
                       </Text>
                       <Text style={[styles.directoryStatus, { color: themeColors.textMuted }]}>
@@ -3795,6 +4035,35 @@ const styles = StyleSheet.create({
   directoryAdmission: { fontSize: 10, fontWeight: '800' },
   directoryStatus: { fontSize: 10, fontWeight: '600' },
   directoryEmpty: { textAlign: 'center', paddingVertical: 28, fontSize: 13 },
+  deviceTransferredBadge: {
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 8,
+    borderWidth: 1,
+    alignSelf: 'flex-start',
+    marginVertical: 4,
+  },
+  deviceTransferredBadgeText: {
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  deviceTransferredRowBadge: {
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 6,
+    borderWidth: 1,
+    alignSelf: 'flex-start',
+    marginTop: 4,
+  },
+  deviceTransferredRowBadgeText: {
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  countdownText: {
+    fontSize: 14,
+    fontWeight: '700',
+    marginTop: 2,
+  },
 
   closeFooter: {
     paddingTop: 12,

@@ -180,6 +180,7 @@ export interface LobbyStudent {
   /** Proctor-only: 6-digit PIN shown after disconnect. */
   reconnectCode?: string | null;
   reconnectCodeExpiresAt?: string | null;
+  deviceTransferred?: boolean;
   isReady?: boolean;
   downloadPercent?: number;
   hashVerified?: boolean;

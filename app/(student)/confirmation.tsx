@@ -99,6 +99,7 @@ export function StudentConfirmationScreen({ practiceMode = false }: { practiceMo
   const scannedSessionId = useStudentStore((s) => s.scannedSessionId);
   const verifiedStudent = useStudentStore((s) => s.verifiedStudent);
   const examPasskey = useStudentStore((s) => s.examPasskey);
+  const setExamPasskey = useStudentStore((s) => s.setExamPasskey);
   const agreedAt = useStudentStore((s) => s.agreedAt);
   const setVerifiedStudent = useStudentStore((s) => s.setVerifiedStudent);
   const setAgreedAt = useStudentStore((s) => s.setAgreedAt);
@@ -263,6 +264,10 @@ export function StudentConfirmationScreen({ practiceMode = false }: { practiceMo
       setVerifiedStudent(updatedVerified);
       setSnapshot(lobby);
       await ExamLifecycle.applyFromServer(lobby.status, { sessionId: String(scannedSessionId) });
+      if (/^\d{6}$/.test(effectivePasskey.trim())) {
+        await appStorage.deleteItem('tcc.student.exam.passkey');
+        setExamPasskey(null);
+      }
       setAgreedAt(new Date().toISOString());
       void LobbyRepository.recordAgreement();
       router.replace('/(student)/lobby');

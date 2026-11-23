@@ -139,6 +139,14 @@ async function deliverPendingIncidents(): Promise<void> {
           });
         }
       } catch (error) {
+        if (
+          (error as any)?.code === 'DEVICE_TRANSFERRED' ||
+          (error as any)?.error_code === 'DEVICE_TRANSFERRED' ||
+          (error instanceof Error && error.message.includes('moved to another device'))
+        ) {
+          await updateIncidents(() => []).catch(() => undefined);
+          return;
+        }
         console.warn('[SECURITY INCIDENT] Delivery deferred; incident remains queued.', error);
         return;
       }

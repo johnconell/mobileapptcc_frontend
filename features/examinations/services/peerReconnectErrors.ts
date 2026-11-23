@@ -1,6 +1,9 @@
 export function classifyPeerReconnectError(raw: string): string {
   const text = (raw || '').toLowerCase();
 
+  if (text.includes('moved to another device') || text.includes('device_transferred')) {
+    return 'This examination was moved to another device.';
+  }
   if (text.includes('removed') || text.includes('terminated')) {
     return 'Removed by proctor';
   }

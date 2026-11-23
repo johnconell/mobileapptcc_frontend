@@ -2,6 +2,10 @@ const path = require('path');
 const Module = require('module');
 const origResolve = Module._resolveFilename;
 
+if (typeof process.env.NODE_ENV === 'undefined') {
+  process.env.NODE_ENV = 'test';
+}
+
 if (typeof globalThis.__DEV__ === 'undefined') {
   globalThis.__DEV__ = process.env.NODE_ENV !== 'production';
 }

@@ -28,8 +28,11 @@ import {
   type FinalizedSubmission,
 } from '@/features/examinations/services/examSubmissionStore';
 import { useExamStore } from '@/features/examinations/stores/examStore';
+import { useStudentStore } from '@/features/applicants/stores/studentStore';
 import { useLobbyStore } from '@/features/lobby/stores/lobbyStore';
 import { LobbyRepository } from '@/features/lobby/repositories/LobbyRepository';
+import { releaseExamSessionRestrictions } from '@/features/examinations/services/examSessionRestrictions';
+import { clearApplicantExamMaterial } from '@/features/applicants/services/applicantExamCleanup';
 import { useAppTheme } from '@/shared/hooks/useAppTheme';
 import { userFacingError } from '@/shared/utils/userFacingError';
 
@@ -109,6 +112,22 @@ export default function SubmittingScreen() {
         try {
           await ExamSubmissionCoordinator.deliver();
         } catch (error) {
+          const isTransferred =
+            (error as any)?.code === 'DEVICE_TRANSFERRED' ||
+            (error as any)?.error_code === 'DEVICE_TRANSFERRED' ||
+            (error instanceof Error && error.message.includes('moved to another device'));
+          if (isTransferred) {
+            active = false;
+            ExamSubmissionCoordinator.cancelScheduledRetry();
+            await releaseExamSessionRestrictions('exam_exit').catch(() => undefined);
+            await ExamSubmissionStore.clear().catch(() => undefined);
+            await clearApplicantExamMaterial().catch(() => undefined);
+            useExamStore.getState().reset();
+            useStudentStore.getState().reset();
+            useLobbyStore.getState().reset();
+            router.replace({ pathname: '/', params: { examExitNotice: 'This examination was moved to another device.' } } as any);
+            return;
+          }
           if (active) {
             setOperationError(
               userFacingError(
@@ -154,6 +173,18 @@ export default function SubmittingScreen() {
       inFlight = true;
       try {
         const pulse = await LobbyRepository.sendHeartbeat();
+        if (pulse.transferred || pulse.myStatus === 'transferred') {
+          active = false;
+          ExamSubmissionCoordinator.cancelScheduledRetry();
+          await releaseExamSessionRestrictions('exam_exit').catch(() => undefined);
+          await ExamSubmissionStore.clear().catch(() => undefined);
+          await clearApplicantExamMaterial().catch(() => undefined);
+          useExamStore.getState().reset();
+          useStudentStore.getState().reset();
+          useLobbyStore.getState().reset();
+          router.replace({ pathname: '/', params: { examExitNotice: 'This examination was moved to another device.' } } as any);
+          return;
+        }
         if (active && pulse.submissionConfirmed && pulse.submittedAt) {
           await ExamSubmissionCoordinator.confirmFromPeerAcknowledgement(pulse.submittedAt);
           return;

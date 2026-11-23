@@ -125,6 +125,14 @@ type PeerStudentState = {
   score: number | null;
   reconnectCode: string | null;
   reconnectCodeExpiresAt: string | null;
+  /** Proctor-issued device-transfer grant (6-digit PIN for second-phone join). */
+  transferGrant?: {
+    pin: string;
+    expiresAt: string;
+    used: boolean;
+    failedAttempts: number;
+    extended?: boolean;
+  } | null;
   isReady: boolean;
   packageHash: string | null;
   downloadPercent: number;
@@ -172,6 +180,7 @@ type PeerSessionState = {
   students: Record<number, PeerStudentState>; // Keyed by registrationId (unique)
   tokenMap: Record<string, number>; // Maps token -> registrationId for fast lookup
   removedStudents?: Record<string, { registrationId: number; reason: string; removedAt: string }>;
+  transferredTokens?: Record<string, { registrationId: number; transferredAt: string }>;
   violations: PeerViolation[];
   violationSeq: number;
   peerIdentityPrivateKey?: string;
@@ -254,15 +263,76 @@ function ok(data: unknown, message?: string): JsonResponse {
   };
 }
 
-function fail(status: number, message: string): JsonResponse {
+function fail(status: number, message: string, extra?: Record<string, unknown>): JsonResponse {
   console.warn(`[SERVER REJECT] Status ${status}: ${message}`);
   return {
     status,
     statusCode: status,
     contentType: 'application/json',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ success: false, message }),
+    body: JSON.stringify({ success: false, message, ...extra }),
   };
+}
+
+/** Rate-limit wrong transfer-PIN attempts per deviceId and room-wide. */
+const transferPinAttempts = new Map<string, { count: number; windowStart: number }>();
+const TRANSFER_PIN_MAX_ATTEMPTS = 5;
+const TRANSFER_PIN_WINDOW_MS = 10 * 60_000; // 10 minutes
+
+let roomTransferPinAttempts = { count: 0, windowStart: 0 };
+const ROOM_TRANSFER_PIN_MAX_ATTEMPTS = 30;
+
+function checkTransferPinRateLimit(deviceKey: string): JsonResponse | null {
+  const now = Date.now();
+  // 1. Room-wide limit check (max 30 wrong attempts per 10 minutes)
+  if (now - roomTransferPinAttempts.windowStart > TRANSFER_PIN_WINDOW_MS) {
+    roomTransferPinAttempts = { count: 0, windowStart: 0 };
+  } else if (roomTransferPinAttempts.count >= ROOM_TRANSFER_PIN_MAX_ATTEMPTS) {
+    return fail(429, 'Too many incorrect transfer PIN attempts in this room. Locked out for 10 minutes.', { error_code: 'PIN_LOCKOUT' });
+  }
+
+  // 2. Per-device limit check (max 5 wrong attempts per deviceKey per 10 minutes)
+  const bucket = transferPinAttempts.get(deviceKey);
+  if (bucket) {
+    if (now - bucket.windowStart > TRANSFER_PIN_WINDOW_MS) {
+      transferPinAttempts.delete(deviceKey);
+    } else if (bucket.count >= TRANSFER_PIN_MAX_ATTEMPTS) {
+      return fail(429, 'Too many incorrect transfer PIN attempts. Locked out for 10 minutes.', { error_code: 'PIN_LOCKOUT' });
+    }
+  }
+  return null;
+}
+
+function recordTransferPinFailure(deviceKey: string): JsonResponse | null {
+  const now = Date.now();
+  // 1. Record room-wide failure
+  if (now - roomTransferPinAttempts.windowStart > TRANSFER_PIN_WINDOW_MS) {
+    roomTransferPinAttempts = { count: 1, windowStart: now };
+  } else {
+    if (roomTransferPinAttempts.count === 0) roomTransferPinAttempts.windowStart = now;
+    roomTransferPinAttempts.count++;
+  }
+
+  // 2. Record per-device failure
+  const bucket = transferPinAttempts.get(deviceKey);
+  if (bucket && now - bucket.windowStart <= TRANSFER_PIN_WINDOW_MS) {
+    bucket.count++;
+  } else {
+    transferPinAttempts.set(deviceKey, { count: 1, windowStart: now });
+  }
+
+  if (roomTransferPinAttempts.count >= ROOM_TRANSFER_PIN_MAX_ATTEMPTS) {
+    return fail(429, 'Too many incorrect transfer PIN attempts in this room. Locked out for 10 minutes.', { error_code: 'PIN_LOCKOUT' });
+  }
+  const currentCount = transferPinAttempts.get(deviceKey)?.count ?? 1;
+  if (currentCount >= TRANSFER_PIN_MAX_ATTEMPTS) {
+    return fail(429, 'Too many incorrect transfer PIN attempts. Locked out for 10 minutes.', { error_code: 'PIN_LOCKOUT' });
+  }
+  return null;
+}
+
+function clearTransferPinDeviceLimit(deviceKey: string): void {
+  transferPinAttempts.delete(deviceKey);
 }
 
 function peerAuthority(state: PeerSessionState) {
@@ -517,6 +587,7 @@ function toLobbyStudent(state: PeerStudentState): LobbyStudent {
     approvedAt: state.approvedAt ?? null,
     declinedAt: state.declinedAt ?? null,
     attendanceStatus: state.attendanceStatus ?? (approvalStatus === 'approved' ? 'present' : 'not_arrived'),
+    deviceTransferred: Boolean(state.transferGrant?.used),
     isAssigned: true,
     isConnected: status !== 'disconnected',
   };
@@ -639,6 +710,21 @@ function statusPayload(student: PeerStudentState | null, token?: string) {
       myStatus: 'terminated',
       removed: true,
       removalReason: session.removedStudents[token].reason,
+      startPhase: 'waiting' as const,
+      startSeq: session.startSeq ?? 0,
+      serverTime: Date.now(),
+      v: 0,
+    };
+  }
+  if (token && session.transferredTokens?.[token]) {
+    return {
+      examStarted: false,
+      roomStatus: 'terminated',
+      authorityStatus: 'WAITING' as const,
+      myStatus: 'transferred',
+      removed: true,
+      transferred: true,
+      removalReason: 'This examination was moved to another device.',
       startPhase: 'waiting' as const,
       startSeq: session.startSeq ?? 0,
       serverTime: Date.now(),
@@ -1001,12 +1087,14 @@ export function parsePeerQr(raw: string): PeerQrTarget | null {
   }
 }
 
+let routeHandlers = new Map<string, (request: any) => Promise<JsonResponse>>();
+
 function registerRoutes(mod: HttpServerModule) {
   if (routesRegistered) return;
   routesRegistered = true;
 
   const p = (path: string) => `${PEER_PATH_PREFIX}${path}`;
-  const handlers = new Map<string, (request: any) => Promise<JsonResponse>>();
+  const handlers = routeHandlers;
   const secureRoute = (
     path: string,
     method: string,
@@ -1217,6 +1305,104 @@ function registerRoutes(mod: HttpServerModule) {
       return fail(423, 'This examination is emergency-suspended. Please wait for the proctor.');
     }
     const body = parseBody(request.body);
+    const rawPin = String(body.reconnectPin ?? body.reconnect_pin ?? '').trim();
+    const rawPasskey = String(body.passkey ?? '').trim();
+    const reconnectPin = /^\d{6}$/.test(rawPin) ? rawPin : (/^\d{6}$/.test(rawPasskey) ? rawPasskey : '');
+    const providedDeviceId = String(body.device_id ?? '').trim();
+    const deviceKey = providedDeviceId || 'no-device';
+
+    // ── Transfer-PIN branch: validate 6-digit PIN on passkey step ──────────
+    if (reconnectPin) {
+      const rateLimitError = checkTransferPinRateLimit(deviceKey);
+      if (rateLimitError) return rateLimitError;
+
+      const now = new Date();
+      let grantStudent: PeerStudentState | null = null;
+      for (const s of Object.values(session.students)) {
+        if (
+          s.transferGrant &&
+          !s.transferGrant.used &&
+          s.transferGrant.pin === reconnectPin &&
+          new Date(s.transferGrant.expiresAt) > now
+        ) {
+          grantStudent = s;
+          break;
+        }
+      }
+
+      if (!grantStudent) {
+        const lockoutError = recordTransferPinFailure(deviceKey);
+        if (lockoutError) return lockoutError;
+
+        for (const s of Object.values(session.students)) {
+          if (s.transferGrant && s.transferGrant.pin === reconnectPin) {
+            s.transferGrant.failedAttempts = (s.transferGrant.failedAttempts || 0) + 1;
+            if (s.transferGrant.used) {
+              return fail(403, 'This transfer PIN has already been used.');
+            }
+            if (new Date(s.transferGrant.expiresAt) <= now) {
+              return fail(403, 'This transfer PIN has expired. Ask the proctor for a new PIN.');
+            }
+          }
+        }
+        return fail(403, 'Invalid transfer PIN. Please check the PIN and try again.');
+      }
+
+      // Extend grant's expiresAt to max(current expiresAt, now + 5 minutes), only once per grant
+      if (grantStudent.transferGrant && !grantStudent.transferGrant.extended) {
+        const fiveMinLater = new Date(Date.now() + 5 * 60 * 1000);
+        if (new Date(grantStudent.transferGrant.expiresAt) < fiveMinLater) {
+          grantStudent.transferGrant.expiresAt = fiveMinLater.toISOString();
+        }
+        grantStudent.transferGrant.extended = true;
+      }
+
+      if (grantStudent.submittedAt || grantStudent.status === 'finished') {
+        return ok({
+          classification: 'already_completed',
+          message:
+            'Examination Already Completed\nYou have already taken and submitted this examination. Multiple attempts are not permitted.',
+          student: {
+            id: String(grantStudent.applicantId),
+            studentId: grantStudent.applicantCode,
+            fullName: grantStudent.fullName,
+            email: grantStudent.email,
+            programCode: grantStudent.programCode,
+            programName: grantStudent.programName,
+            avatarInitials: grantStudent.avatarInitials,
+            registration_id: grantStudent.registrationId,
+            examSet: grantStudent.examSet,
+          },
+        });
+      }
+
+      const pack = await OfflineStore.getPack();
+      const sched = pack?.schedules?.find((candidate) => Number(candidate.id) === Number(session!.scheduleId));
+
+      return ok({
+        classification: 'valid',
+        student: {
+          id: String(grantStudent.applicantId),
+          studentId: grantStudent.applicantCode,
+          fullName: grantStudent.fullName,
+          email: grantStudent.email,
+          programCode: grantStudent.programCode,
+          programName: grantStudent.programName,
+          avatarInitials: grantStudent.avatarInitials,
+          registration_id: grantStudent.registrationId,
+          examSet: grantStudent.examSet,
+        },
+        schedule: sched ? {
+          id: sched.id,
+          title: sched.title,
+          exam_date: sched.exam_date,
+          time_slot: sched.time_slot,
+        } : undefined,
+        message: 'Reconnection PIN verified.',
+      });
+    }
+    // ── End of transfer-PIN branch ──────────────────────────────────────────
+
     const passkey = normalizePasskey(body.passkey);
     if (!passkey) return fail(422, 'Enter your examination key.');
 
@@ -1319,45 +1505,89 @@ function registerRoutes(mod: HttpServerModule) {
       return fail(423, 'This examination is emergency-suspended. Please wait for the proctor.');
     }
     const body = parseBody(request.body);
-    const passkey = normalizePasskey(body.passkey);
+    const providedDeviceId = String(body.device_id ?? '').trim();
+    const deviceKey = providedDeviceId || 'no-device';
+    const rawPin = String(body.reconnectPin ?? body.reconnect_pin ?? '').trim();
+    const rawPasskey = String(body.passkey ?? '').trim();
+    const reconnectPin = /^\d{6}$/.test(rawPin) ? rawPin : (/^\d{6}$/.test(rawPasskey) ? rawPasskey : '');
 
-    if (!passkey) return fail(422, 'Enter your examination key before downloading the examination package.');
-    const validated = await OfflineExamRepository.validatePasskey(
-      session.examCode,
-      passkey,
-      peerAuthority(session),
-    );
-    if (validated?.classification === 'wrong_schedule') {
-      return fail(
-        409,
-        validated.message ||
-          'You are not scheduled for this examination session. Please check your assigned examination date and time.',
-      );
-    }
-    if (validated?.classification === 'already_completed') {
-      return fail(403, 'Examination Already Completed: Multiple attempts are not permitted.');
-    }
-    const packageAdmissionFailure = passkeyAdmissionFailure(validated);
-    if (packageAdmissionFailure) return packageAdmissionFailure;
-    const packageRegistrationId = Number(validated?.student?.registration_id ?? 0);
-    const packageExisting = session.students[packageRegistrationId];
-    if (packageExisting?.approvalStatus === 'declined') {
-      return fail(403, 'Your admission request was declined by the proctor. Please contact the proctor before trying again.');
-    }
-    if (session.status === 'in_progress' && packageExisting?.approvalStatus !== 'approved') {
-      return fail(409, LATE_ADMISSION_MESSAGE);
-    }
-    if (validated?.student) {
-      const appCode = (validated.student.studentId || '').trim().toUpperCase();
-      const queued = await OfflineStore.getResults();
-      if (
-        queued.some(
-          (r) =>
-            (r.applicant_code || '').trim().toUpperCase() === appCode &&
-            Number(r.examination_schedule_id) === Number(session!.scheduleId),
-        )
-      ) {
+    if (reconnectPin) {
+      const rateLimitError = checkTransferPinRateLimit(deviceKey);
+      if (rateLimitError) return rateLimitError;
+
+      const now = new Date();
+      let grantStudent: PeerStudentState | null = null;
+      for (const s of Object.values(session.students)) {
+        if (
+          s.transferGrant &&
+          !s.transferGrant.used &&
+          s.transferGrant.pin === reconnectPin &&
+          new Date(s.transferGrant.expiresAt) > now
+        ) {
+          grantStudent = s;
+          break;
+        }
+      }
+      if (!grantStudent) {
+        const lockoutError = recordTransferPinFailure(deviceKey);
+        if (lockoutError) return lockoutError;
+
+        for (const s of Object.values(session.students)) {
+          if (s.transferGrant && s.transferGrant.pin === reconnectPin) {
+            s.transferGrant.failedAttempts = (s.transferGrant.failedAttempts || 0) + 1;
+            if (s.transferGrant.used) {
+              return fail(403, 'This transfer PIN has already been used.');
+            }
+            if (new Date(s.transferGrant.expiresAt) <= now) {
+              return fail(403, 'This transfer PIN has expired. Ask the proctor for a new PIN.');
+            }
+          }
+        }
+        return fail(403, 'Invalid transfer PIN. Please check the PIN and try again.');
+      }
+      if (grantStudent.submittedAt || grantStudent.status === 'finished') {
         return fail(403, 'Examination Already Completed: Multiple attempts are not permitted.');
+      }
+    } else {
+      const passkey = normalizePasskey(body.passkey);
+      if (!passkey) return fail(422, 'Enter your examination key before downloading the examination package.');
+      const validated = await OfflineExamRepository.validatePasskey(
+        session.examCode,
+        passkey,
+        peerAuthority(session),
+      );
+      if (validated?.classification === 'wrong_schedule') {
+        return fail(
+          409,
+          validated.message ||
+            'You are not scheduled for this examination session. Please check your assigned examination date and time.',
+        );
+      }
+      if (validated?.classification === 'already_completed') {
+        return fail(403, 'Examination Already Completed: Multiple attempts are not permitted.');
+      }
+      const packageAdmissionFailure = passkeyAdmissionFailure(validated);
+      if (packageAdmissionFailure) return packageAdmissionFailure;
+      const packageRegistrationId = Number(validated?.student?.registration_id ?? 0);
+      const packageExisting = session.students[packageRegistrationId];
+      if (packageExisting?.approvalStatus === 'declined') {
+        return fail(403, 'Your admission request was declined by the proctor. Please contact the proctor before trying again.');
+      }
+      if (session.status === 'in_progress' && packageExisting?.approvalStatus !== 'approved') {
+        return fail(409, LATE_ADMISSION_MESSAGE);
+      }
+      if (validated?.student) {
+        const appCode = (validated.student.studentId || '').trim().toUpperCase();
+        const queued = await OfflineStore.getResults();
+        if (
+          queued.some(
+            (r) =>
+              (r.applicant_code || '').trim().toUpperCase() === appCode &&
+              Number(r.examination_schedule_id) === Number(session!.scheduleId),
+          )
+        ) {
+          return fail(403, 'Examination Already Completed: Multiple attempts are not permitted.');
+        }
       }
     }
 
@@ -1431,6 +1661,176 @@ function registerRoutes(mod: HttpServerModule) {
     }
 
     const body = parseBody(request.body);
+    const providedToken = String(body.participation_token ?? '').trim();
+    if (providedToken && session.transferredTokens?.[providedToken]) {
+      return fail(403, 'This examination was moved to another device.', {
+        error_code: 'DEVICE_TRANSFERRED',
+        code: 'DEVICE_TRANSFERRED',
+      });
+    }
+
+    const providedDeviceId = String(body.device_id ?? '').trim();
+    const deviceKey = providedDeviceId || 'no-device';
+    const rawPin = String(body.reconnectPin ?? body.reconnect_pin ?? '').trim();
+    const rawPasskey = String(body.passkey ?? '').trim();
+    const reconnectPin = /^\d{6}$/.test(rawPin) ? rawPin : (/^\d{6}$/.test(rawPasskey) ? rawPasskey : '');
+
+    // ── Existing authenticated token rejoin (same-device token rejoin) ───────
+    // If the student already holds a valid participation token in this room,
+    // they are rejoining after a Wi-Fi drop, app restart, or sleep. They must
+    // NOT be required to provide a passkey or PIN.
+    const tokenStudent = providedToken ? studentByToken(providedToken) : null;
+    if (tokenStudent) {
+      if (tokenStudent.approvalStatus === 'declined') {
+        return fail(403, 'Your admission request was declined by the proctor. Please contact the proctor before trying again.');
+      }
+      if (tokenStudent.submittedAt || tokenStudent.status === 'finished') {
+        return fail(403, 'Examination Already Completed: This examination has already been submitted. Multiple attempts are not permitted.');
+      }
+      if (tokenStudent.deviceId && providedDeviceId && tokenStudent.deviceId !== providedDeviceId) {
+        return fail(403, 'This approved examination attempt belongs to another device. Use the saved reconnect flow and PIN to continue.');
+      }
+
+      const now = new Date().toISOString();
+      const studentPackHash = String(body.student_pack_hash || body.package_hash || '').trim();
+      const downloadPercent = Math.max(0, Math.min(100, Number(body.download_percent ?? (body.is_ready === true ? 100 : 0)) || 0));
+      const hashVerified = body.hash_verified === true || (body.is_ready === true && Boolean(studentPackHash));
+      const moduleReady = body.module_ready === true || (hashVerified && downloadPercent >= 100);
+      const isReady = body.is_ready === true && moduleReady;
+
+      tokenStudent.lastActivityAt = now;
+      if (tokenStudent.status === 'disconnected' && session.status === 'lobby_open') {
+        tokenStudent.status = 'waiting';
+      }
+      tokenStudent.isReady = isReady;
+      tokenStudent.deviceId = providedDeviceId || tokenStudent.deviceId;
+      tokenStudent.packageHash = studentPackHash || tokenStudent.packageHash;
+      tokenStudent.downloadPercent = downloadPercent;
+      tokenStudent.hashVerified = hashVerified;
+      tokenStudent.moduleReady = moduleReady;
+      console.log(`[SESSION] Student ${tokenStudent.applicantCode} rejoined via participation token.`);
+
+      invalidateSnapshot();
+      await forcePersist();
+      notify();
+
+      return ok({
+        registration_id: tokenStudent.registrationId,
+        participation_token: tokenStudent.token,
+        lobby: await buildSnapshot(session),
+      });
+    }
+
+    // ── Transfer-PIN branch: second phone joins with a 6-digit PIN ──────────
+    if (reconnectPin) {
+      const rateLimitError = checkTransferPinRateLimit(deviceKey);
+      if (rateLimitError) return rateLimitError;
+
+      // Find the student whose active grant matches this PIN in the current room.
+      const now = new Date();
+      let grantStudent: PeerStudentState | null = null;
+      for (const s of Object.values(session.students)) {
+        if (
+          s.transferGrant &&
+          !s.transferGrant.used &&
+          s.transferGrant.pin === reconnectPin &&
+          new Date(s.transferGrant.expiresAt) > now
+        ) {
+          grantStudent = s;
+          break;
+        }
+      }
+
+      if (!grantStudent) {
+        const lockoutError = recordTransferPinFailure(deviceKey);
+        if (lockoutError) return lockoutError;
+
+        // Check if the PIN exists but is expired or already used
+        for (const s of Object.values(session.students)) {
+          if (s.transferGrant && s.transferGrant.pin === reconnectPin) {
+            s.transferGrant.failedAttempts = (s.transferGrant.failedAttempts || 0) + 1;
+            if (s.transferGrant.used) {
+              return fail(403, 'This transfer PIN has already been used.');
+            }
+            if (new Date(s.transferGrant.expiresAt) <= now) {
+              return fail(403, 'This transfer PIN has expired. Ask the proctor for a new PIN.');
+            }
+          }
+        }
+        return fail(403, 'Invalid transfer PIN. Please check the PIN and try again.');
+      }
+
+      if (grantStudent.submittedAt || grantStudent.status === 'finished') {
+        return fail(403, 'This student has already submitted their examination.');
+      }
+
+      // ── Clear only the per-device bucket on success ──
+      clearTransferPinDeviceLimit(deviceKey);
+
+      // ── Mark grant as used immediately (single-use). ──
+      grantStudent.transferGrant!.used = true;
+
+      // ── Invalidate old token so the old phone can no longer authenticate. ──
+      const oldToken = grantStudent.token;
+      if (session.tokenMap) {
+        delete session.tokenMap[oldToken];
+      }
+      if (!session.transferredTokens) session.transferredTokens = {};
+      session.transferredTokens[oldToken] = {
+        registrationId: grantStudent.registrationId,
+        transferredAt: now.toISOString(),
+      };
+
+      // ── Issue a new token and rebind to the new device. ──
+      const newToken = makeToken(grantStudent.registrationId);
+      grantStudent.token = newToken;
+      session.tokenMap[newToken] = grantStudent.registrationId;
+
+      const previousDeviceId = grantStudent.deviceId;
+      grantStudent.deviceId = providedDeviceId || undefined;
+      grantStudent.approvalStatus = 'pending';
+      grantStudent.approvalRequestedAt = now.toISOString();
+      grantStudent.approvedAt = null;
+      grantStudent.declinedAt = null;
+      grantStudent.lastActivityAt = now.toISOString();
+      if (grantStudent.status === 'disconnected' || grantStudent.status === 'taking_exam') {
+        grantStudent.status = 'waiting';
+      }
+      // Keep startPhase so the student goes straight back to exam if proctor approves
+      // during in_progress. Keep answers, flags, deadline, order, choiceMaps intact.
+
+      // ── Log DEVICE_TRANSFERRED event (not counted as a violation). ──
+      const transferEvent: PeerViolation = {
+        id: ++session.violationSeq,
+        clientEventId: `transfer-${grantStudent.registrationId}-${Date.now().toString(36)}`,
+        registration_id: grantStudent.registrationId,
+        studentName: grantStudent.fullName,
+        studentId: grantStudent.applicantCode,
+        type: 'device_transferred',
+        message: `Device transferred from ${previousDeviceId ? '***' + previousDeviceId.slice(-4) : 'unknown'} to ${providedDeviceId ? '***' + providedDeviceId.slice(-4) : 'unknown'}`,
+        attemptRef: null,
+        deviceId: providedDeviceId || null,
+        violationCount: grantStudent.violationCount, // Not incremented
+        occurredAt: now.toISOString(),
+      };
+      session.violations.push(transferEvent);
+
+      console.log('[SERVER] Device transfer completed for a student.');
+
+      invalidateSnapshot();
+      await forcePersist();
+      notify();
+
+      const pack = await OfflineStore.getPack();
+      return ok({
+        registration_id: grantStudent.registrationId,
+        participation_token: newToken,
+        device_transferred: true,
+        lobby: await buildSnapshot(session),
+      });
+    }
+    // ── End of transfer-PIN branch ──────────────────────────────────────────
+
     const passkey = normalizePasskey(body.passkey);
 
     // Compatibility check: track applicant's module hash without blocking valid examinees
@@ -1469,8 +1869,6 @@ function registerRoutes(mod: HttpServerModule) {
 
     const registrationId = Number(validated.student.registration_id ?? 0);
     const existing = session.students[registrationId];
-    const providedToken = String(body.participation_token ?? '').trim();
-    const providedDeviceId = String(body.device_id ?? '').trim();
 
     if (existing?.approvalStatus === 'declined') {
       return fail(403, 'Your admission request was declined by the proctor. Please contact the proctor before trying again.');
@@ -1654,6 +2052,9 @@ function registerRoutes(mod: HttpServerModule) {
     if (token && session.removedStudents?.[token]) {
       return fail(403, 'You have been removed from this examination session.');
     }
+    if (token && session.transferredTokens?.[token]) {
+      return fail(403, 'This examination was moved to another device.', { error_code: 'DEVICE_TRANSFERRED' });
+    }
     const student = studentByToken(token);
 
     if (!student) {
@@ -1693,6 +2094,9 @@ function registerRoutes(mod: HttpServerModule) {
     if (!session) return fail(503, 'No examination is open on the proctor phone.');
     const body = parseBody(request.body);
     const token = String(body.participation_token ?? '');
+    if (token && session.transferredTokens?.[token]) {
+      return fail(403, 'This examination was moved to another device.', { error_code: 'DEVICE_TRANSFERRED' });
+    }
     const student = studentByToken(token);
     if (student) {
       // Leaving a screen is not surrendering an examination attempt. Preserve
@@ -1704,7 +2108,7 @@ function registerRoutes(mod: HttpServerModule) {
         : 'disconnected';
       student.lastActivityAt = new Date().toISOString();
       invalidateSnapshot();
-      await persist();
+      await forcePersist();
       notify();
     }
     return ok({ left: true, preserved: Boolean(student) });
@@ -1713,7 +2117,11 @@ function registerRoutes(mod: HttpServerModule) {
   secureRoute(p('/questions'), 'GET', async (request) => {
     if (!session) return fail(503, 'No examination is open on the proctor phone.');
     const params = parseParams(request);
-    const student = studentByToken(params.participation_token ?? '');
+    const token = params.participation_token ?? '';
+    if (token && session.transferredTokens?.[token]) {
+      return fail(403, 'This examination was moved to another device.', { error_code: 'DEVICE_TRANSFERRED' });
+    }
+    const student = studentByToken(token);
     if (!student) return fail(404, 'You are no longer joined to this examination.');
     const roomFailure = await enforceStudentRoom(session, student);
     if (roomFailure) return roomFailure;
@@ -1764,6 +2172,9 @@ function registerRoutes(mod: HttpServerModule) {
     if (!session) return fail(503, 'No examination is open on the proctor phone.');
     const body = parseBody(request.body);
     const token = String(body.participation_token ?? parseParams(request).participation_token ?? '');
+    if (token && session.transferredTokens?.[token]) {
+      return fail(403, 'This examination was moved to another device.', { error_code: 'DEVICE_TRANSFERRED' });
+    }
     const student = studentByToken(token);
     if (!student) return fail(404, 'You are no longer joined to this examination.');
     const roomFailure = await enforceStudentRoom(session, student);
@@ -1806,7 +2217,11 @@ function registerRoutes(mod: HttpServerModule) {
   secureRoute(p('/answers'), 'POST', async (request) => {
     if (!session) return fail(503, 'No examination is open on the proctor phone.');
     const body = parseBody(request.body);
-    const student = studentByToken(String(body.participation_token ?? ''));
+    const token = String(body.participation_token ?? '');
+    if (token && session.transferredTokens?.[token]) {
+      return fail(403, 'This examination was moved to another device.', { error_code: 'DEVICE_TRANSFERRED' });
+    }
+    const student = studentByToken(token);
     if (!student) return fail(404, 'You are no longer joined to this examination.');
     const roomFailure = await enforceStudentRoom(session, student);
     if (roomFailure) return roomFailure;
@@ -1862,7 +2277,7 @@ function registerRoutes(mod: HttpServerModule) {
     student.answersUpdatedAt = checkpoint.savedAt ?? new Date().toISOString();
     student.lastActivityAt = new Date().toISOString();
     invalidateSnapshot();
-    await persist();
+    scheduleCoalescedPersist();
     notify();
 
     return ok({ saved: Object.keys(student.answers).length });
@@ -1871,7 +2286,11 @@ function registerRoutes(mod: HttpServerModule) {
   secureRoute(p('/submit'), 'POST', async (request) => {
     if (!session) return fail(503, 'No examination is open on the proctor phone.');
     const body = parseBody(request.body);
-    const student = studentByToken(String(body.participation_token ?? ''));
+    const token = String(body.participation_token ?? '');
+    if (token && session.transferredTokens?.[token]) {
+      return fail(403, 'This examination was moved to another device.', { error_code: 'DEVICE_TRANSFERRED' });
+    }
+    const student = studentByToken(token);
     if (!student) return fail(404, 'You are no longer joined to this examination.');
 
     if (body.choice_maps && typeof body.choice_maps === 'object' && (!student.choiceMaps || Object.keys(student.choiceMaps).length === 0)) {
@@ -2010,7 +2429,7 @@ function registerRoutes(mod: HttpServerModule) {
     if (!student.terminationReason) student.terminationReason = 'submitted';
 
     invalidateSnapshot();
-    await persist();
+    await forcePersist();
     notify();
 
     console.log(`[SUBMISSION] Student ${student.applicantCode} submitted successfully.`);
@@ -2022,7 +2441,11 @@ function registerRoutes(mod: HttpServerModule) {
   secureRoute(p('/violation'), 'POST', async (request) => {
     if (!session) return fail(503, 'No examination is open on the proctor phone.');
     const body = parseBody(request.body);
-    const student = studentByToken(String(body.participation_token ?? ''));
+    const token = String(body.participation_token ?? '');
+    if (token && session.transferredTokens?.[token]) {
+      return fail(403, 'This examination was moved to another device.', { error_code: 'DEVICE_TRANSFERRED' });
+    }
+    const student = studentByToken(token);
     if (!student) return fail(404, 'You are no longer joined to this examination.');
 
     const clientEventId = typeof body.local_event_id === 'string'
@@ -2099,7 +2522,7 @@ function registerRoutes(mod: HttpServerModule) {
     student.lastActivityAt = violation.occurredAt;
     session.violations.push(violation);
     invalidateSnapshot();
-    await persist();
+    await forcePersist();
     notify();
 
     return ok({
@@ -2118,6 +2541,9 @@ function registerRoutes(mod: HttpServerModule) {
     const providedDeviceId = String(body.device_id ?? '').trim();
     if (token && session.removedStudents?.[token]) {
       return fail(403, 'You have been removed from this examination session.');
+    }
+    if (token && session.transferredTokens?.[token]) {
+      return fail(403, 'This examination was moved to another device.', { error_code: 'DEVICE_TRANSFERRED' });
     }
     const student = studentByToken(token);
     if (__DEV__) {
@@ -2138,6 +2564,9 @@ function registerRoutes(mod: HttpServerModule) {
       if (roomFailure) return roomFailure;
     }
     if (providedDeviceId && student.deviceId && providedDeviceId !== student.deviceId) {
+      if (student.transferGrant?.used) {
+        return fail(403, 'This examination was moved to another device.', { error_code: 'DEVICE_TRANSFERRED' });
+      }
       return fail(403, 'This examination participation is reserved for another device.');
     }
     if (student.status === 'terminated' && !student.submissionConfirmed) {
@@ -2224,7 +2653,11 @@ function registerRoutes(mod: HttpServerModule) {
   secureRoute(p('/ack-start'), 'POST', async (request) => {
     if (!session) return fail(503, 'No examination is open on the proctor phone.');
     const body = parseBody(request.body);
-    const student = studentByToken(String(body.participation_token ?? ''));
+    const token = String(body.participation_token ?? '');
+    if (token && session.transferredTokens?.[token]) {
+      return fail(403, 'This examination was moved to another device.', { error_code: 'DEVICE_TRANSFERRED' });
+    }
+    const student = studentByToken(token);
     if (!student) return fail(404, 'You are no longer joined to this examination.');
     if ((student.approvalStatus ?? 'approved') !== 'approved') {
       return fail(403, 'Your admission request has not been approved by the proctor.');
@@ -2263,7 +2696,7 @@ function registerRoutes(mod: HttpServerModule) {
     console.log('[SERVER] Issued reconnect PIN for a participation.');
 
     invalidateSnapshot();
-    await persist();
+    await forcePersist();
     notify();
 
     return ok({
@@ -2271,6 +2704,28 @@ function registerRoutes(mod: HttpServerModule) {
       expires_at: expiresAt,
       student_name: student.fullName
     });
+  });
+
+  /**
+   * Proctor-only: issue a 6-digit device-transfer PIN so a student can join on
+   * a NEW phone via the passkey screen. The PIN is unique among active grants
+   * in this room, expires after 10 minutes, and is single-use.
+   */
+  secureRoute(p('/transfer-grant'), 'POST', async (request) => {
+    if (!session) return fail(503, 'No examination is open on the proctor phone.');
+    const body = parseBody(request.body);
+    const registrationId = Number(body.registration_id ?? 0);
+    try {
+      const grant = await PeerExamServer.createTransferGrant(registrationId);
+      if (!grant) return fail(404, 'Student not found in this room.');
+      return ok({
+        pin: grant.pin,
+        expires_at: grant.expiresAt,
+        student_name: grant.studentName,
+      });
+    } catch (err: any) {
+      return fail(403, err?.message || 'Unable to create transfer grant.');
+    }
   });
 
   secureRoute(p('/reconnect'), 'POST', async (request) => {
@@ -3109,7 +3564,8 @@ export const PeerExamServer = {
     if (!session) return null;
     const student = session.students[Number(registrationId)];
     if (!student) return null;
-    if (session.status === 'in_progress' && approvalStatus === 'approved' && student.approvalStatus !== 'approved') {
+    const isTransferred = Boolean(student.transferGrant?.used);
+    if (session.status === 'in_progress' && approvalStatus === 'approved' && student.approvalStatus !== 'approved' && !isTransferred) {
       throw new Error(LATE_ADMISSION_MESSAGE);
     }
     const now = new Date().toISOString();
@@ -3118,7 +3574,7 @@ export const PeerExamServer = {
     student.declinedAt = approvalStatus === 'declined' ? now : null;
     student.lastActivityAt = now;
     invalidateSnapshot();
-    await persist();
+    await forcePersist();
     notify();
     return buildSnapshot(session);
   },
@@ -3146,6 +3602,58 @@ export const PeerExamServer = {
       reconnectCode: pin,
       expiresAt: expiresAt,
       studentName: student.fullName
+    };
+  },
+
+  async createTransferGrant(registrationId: string | number): Promise<{ pin: string; expiresAt: string; studentName?: string } | null> {
+    if (!session) return null;
+    const student = session.students[Number(registrationId)];
+    if (!student) return null;
+    const roomDecision = await OfflineExamRepository.validateRegistrationRoom(
+      student.registrationId,
+      peerAuthority(session),
+    );
+    if (!roomDecision.ok) throw new Error(roomDecision.message);
+
+    if (student.submittedAt || student.status === 'finished') {
+      throw new Error('Cannot transfer a student who has already submitted.');
+    }
+
+    // Collect active (unused, unexpired) PINs from all students in this room for uniqueness.
+    const now = new Date();
+    const activePins = new Set<string>();
+    for (const s of Object.values(session.students)) {
+      if (s.transferGrant && !s.transferGrant.used && new Date(s.transferGrant.expiresAt) > now) {
+        activePins.add(s.transferGrant.pin);
+      }
+    }
+
+    // Generate a unique 6-digit PIN using crypto random bytes.
+    let pin: string;
+    let attempts = 0;
+    do {
+      const bytes = await Crypto.getRandomBytesAsync(4);
+      const num = ((bytes[0] << 24) | (bytes[1] << 16) | (bytes[2] << 8) | bytes[3]) >>> 0;
+      pin = String(100000 + (num % 900000));
+      attempts++;
+      if (attempts > 50) throw new Error('Unable to generate unique transfer PIN.');
+    } while (activePins.has(pin));
+
+    const expiresAt = new Date(Date.now() + 10 * 60_000).toISOString(); // 10 minutes
+
+    // Issuing a new PIN invalidates any previous unused PIN for this student.
+    student.transferGrant = { pin, expiresAt, used: false, failedAttempts: 0 };
+
+    console.log('[SERVER] Issued device-transfer PIN for a student.');
+
+    invalidateSnapshot();
+    await forcePersist();
+    notify();
+
+    return {
+      pin,
+      expiresAt,
+      studentName: student.fullName,
     };
   },
 
@@ -3189,7 +3697,6 @@ export const PeerExamServer = {
     // Do not let an in-flight checkpoint finish after an intentional reset
     // and recreate the protected session that was just closed.
     await forcePersist().catch(() => undefined);
-    await persistQueue.catch(() => undefined);
     const mod = loadHttpServer();
     try {
       mod?.stop();
@@ -3208,6 +3715,8 @@ export const PeerExamServer = {
     await this.stop();
     session = null;
     activePeerSessions.clear();
+    transferPinAttempts.clear();
+    roomTransferPinAttempts = { count: 0, windowStart: 0 };
     hostIp = null;
     hostNetworkKey = null;
     invalidateSnapshot();
@@ -3276,3 +3785,43 @@ export const PeerExamServer = {
     notify();
   },
 };
+
+export const __peerTestHarness =
+  process.env.NODE_ENV === 'test'
+    ? {
+        ensureRoutes: () => {
+          registerRoutes({
+            route: () => {},
+            start: () => {},
+            stop: () => {},
+          } as any);
+        },
+        dispatch: async (method: string, path: string, body: any = {}, params: any = {}) => {
+          const fullPath = path.startsWith('/p2p') ? path : `${PEER_PATH_PREFIX}${path}`;
+          const key = `${method.toUpperCase()}:${fullPath}`;
+          const handler = routeHandlers.get(key);
+          if (!handler) throw new Error(`No route registered for ${key}`);
+          const req = {
+            body: typeof body === 'string' ? body : JSON.stringify(body),
+            queryParams: params,
+            query: params,
+            params,
+            headers: {},
+          };
+          const res = await handler(req);
+          const parsedBody = res.body ? JSON.parse(res.body) : null;
+          return { status: res.status ?? res.statusCode ?? 200, body: parsedBody };
+        },
+        setSession: (s: PeerSessionState | null) => {
+          session = s;
+        },
+        getSession: () => session,
+        resetRateLimits: () => {
+          transferPinAttempts.clear();
+          roomTransferPinAttempts = { count: 0, windowStart: 0 };
+        },
+        checkTransferPinRateLimit,
+        recordTransferPinFailure,
+        clearTransferPinDeviceLimit,
+      }
+    : undefined;

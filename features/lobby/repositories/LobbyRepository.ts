@@ -53,6 +53,7 @@ export type StudentHeartbeat = {
   emergencySuspendedAt?: string | null;
   emergencyReason?: string | null;
   removed?: boolean;
+  transferred?: boolean;
   sessionNotFound?: boolean;
   myStatus?: string;
   submissionConfirmed?: boolean;
@@ -68,7 +69,7 @@ export type PeerRejoinResult = {
   ok: boolean;
   pulse?: StudentHeartbeat;
   message?: string;
-  terminal?: 'removed' | 'ended';
+  terminal?: 'removed' | 'ended' | 'transferred';
 };
 
 export type CloudExamSession = {
@@ -965,7 +966,10 @@ export const LobbyRepository = {
     }
   },
 
-  async validatePasskey(passkey: string): Promise<{
+  async validatePasskey(
+    passkey: string,
+    options?: { reconnectPin?: string; deviceId?: string },
+  ): Promise<{
     classification: 'valid' | 'wrong_schedule' | 'already_completed' | 'already_in_lobby';
     message?: string;
     student?: StudentRecord;
@@ -988,6 +992,9 @@ export const LobbyRepository = {
         throw new Error('No examination is open on the proctor phone.');
       }
 
+      const isPin = /^\d{6}$/.test(passkey.trim()) || Boolean(options?.reconnectPin);
+      const deviceId = options?.deviceId || (await DeviceService.getDeviceId().catch(() => ''));
+
       const response = await PeerExamClient.request<{
         classification?: 'valid' | 'wrong_schedule' | 'already_completed' | 'already_in_lobby';
         message?: string;
@@ -997,7 +1004,9 @@ export const LobbyRepository = {
         method: 'POST',
         body: {
           code,
-          passkey: normalizePasskey(passkey),
+          passkey: isPin ? undefined : normalizePasskey(passkey),
+          reconnectPin: isPin ? (options?.reconnectPin || passkey.trim()) : undefined,
+          device_id: deviceId,
         },
       });
       if (response.classification === 'wrong_schedule') {
@@ -1155,6 +1164,7 @@ export const LobbyRepository = {
     const deviceId = await DeviceService.getDeviceId();
 
     if (await PeerExamClient.isActive()) {
+      const isPin = /^\d{6}$/.test(passkey.trim());
       const preloadedHash = (await appStorage.getItem('tcc.student.preload.sha256')) || '';
       const existingToken = (await appStorage.getItem(STORAGE_KEYS.participationToken)) || '';
       const joined = await PeerExamClient.request<{
@@ -1165,7 +1175,8 @@ export const LobbyRepository = {
         method: 'POST',
         body: {
           code,
-          passkey: normalizePasskey(passkey),
+          passkey: isPin ? undefined : normalizePasskey(passkey),
+          reconnectPin: isPin ? passkey.trim() : undefined,
           gmail: student.email || undefined,
           student_pack_hash: preloadedHash,
           package_hash: preloadedHash,
@@ -1177,6 +1188,12 @@ export const LobbyRepository = {
           device_id: deviceId,
         },
       });
+
+      if (isPin) {
+        await appStorage.deleteItem('tcc.student.exam.passkey');
+        const { useStudentStore } = await import('@/features/applicants/stores/studentStore');
+        useStudentStore.getState().setExamPasskey(null);
+      }
 
       await appStorage.setItem(
         STORAGE_KEYS.participationToken,
@@ -1491,6 +1508,17 @@ export const LobbyRepository = {
     return null;
   },
 
+  /**
+   * Create a 6-digit device-transfer grant PIN for a student attempt on peer-hosted room.
+   */
+  async createTransferGrant(registrationId: string | number): Promise<{ pin: string; expiresAt: string } | null> {
+    const peer = await PeerExamServer.snapshot();
+    if (peer) {
+      return PeerExamServer.createTransferGrant(registrationId);
+    }
+    return null;
+  },
+
   async setStudentApproval(
     studentId: string,
     approvalStatus: 'approved' | 'declined',
@@ -1674,6 +1702,7 @@ export const LobbyRepository = {
           emergencySuspendedAt: pulse?.emergencySuspendedAt,
           emergencyReason: pulse?.emergencyReason,
           removed: pulse?.removed,
+          transferred: (pulse as any)?.transferred || pulse?.myStatus === 'transferred',
           myStatus: pulse?.myStatus,
           submissionConfirmed: pulse?.submissionConfirmed,
           submittedAt: pulse?.submittedAt,
@@ -1685,18 +1714,26 @@ export const LobbyRepository = {
         };
       } catch (e) {
         const msg = e instanceof Error ? e.message : 'Lost the proctor phone.';
+        const isTransferred =
+          (e as any)?.code === 'DEVICE_TRANSFERRED' ||
+          (e as any)?.error_code === 'DEVICE_TRANSFERRED' ||
+          msg.includes('moved to another device');
         const isRemoved =
+          isTransferred ||
           msg.toLowerCase().includes('removed') ||
           msg.toLowerCase().includes('terminated');
         const sessionNotFound =
-          msg.toLowerCase().includes('no longer joined') ||
-          msg.toLowerCase().includes('session not found') ||
-          msg.toLowerCase().includes('no examination is open') ||
-          msg.toLowerCase().includes('invalid participation token');
+          !isTransferred && (
+            msg.toLowerCase().includes('no longer joined') ||
+            msg.toLowerCase().includes('session not found') ||
+            msg.toLowerCase().includes('no examination is open') ||
+            msg.toLowerCase().includes('invalid participation token')
+          );
         return {
           ok: false,
           removed: isRemoved,
-          myStatus: isRemoved ? 'terminated' : undefined,
+          transferred: isTransferred,
+          myStatus: isTransferred ? 'transferred' : isRemoved ? 'terminated' : undefined,
           sessionNotFound,
           message: classifyPeerReconnectError(msg),
         };
@@ -1766,8 +1803,15 @@ export const LobbyRepository = {
 
     const token = await appStorage.getItem(STORAGE_KEYS.participationToken);
     const code = await getStoredCode();
-    const passkey = await appStorage.getItem('tcc.student.exam.passkey');
-    if (!token || !code || !passkey) {
+    const rawPasskey = (await appStorage.getItem('tcc.student.exam.passkey')) || '';
+    const isPin = /^\d{6}$/.test(rawPasskey.trim());
+    if (isPin) {
+      await appStorage.deleteItem('tcc.student.exam.passkey');
+      const { useStudentStore } = await import('@/features/applicants/stores/studentStore');
+      useStudentStore.getState().setExamPasskey(null);
+    }
+    const passkey = isPin ? '' : rawPasskey;
+    if (!token || !code) {
       return { ok: false, message: 'Saved examination participation is incomplete.' };
     }
 
@@ -1792,7 +1836,7 @@ export const LobbyRepository = {
         method: 'POST',
         body: {
           code,
-          passkey: normalizePasskey(passkey),
+          passkey: passkey ? normalizePasskey(passkey) : undefined,
           gmail: savedProgress.student?.email || undefined,
           student_pack_hash: hash,
           package_hash: hash,
@@ -1820,6 +1864,9 @@ export const LobbyRepository = {
       }
 
       const pulse = await this.sendHeartbeat();
+      if (pulse.transferred || pulse.myStatus === 'transferred') {
+        return { ok: false, pulse, terminal: 'transferred', message: 'This examination was moved to another device.' };
+      }
       if (pulse.removed || pulse.myStatus === 'terminated') {
         return { ok: false, pulse, terminal: 'removed', message: 'Removed by proctor' };
       }
@@ -1830,16 +1877,24 @@ export const LobbyRepository = {
         ? { ok: true, pulse }
         : { ok: false, pulse, message: pulse.message || 'Cannot reach the proctor' };
     } catch (error) {
-      const message = classifyPeerReconnectError(
-        error instanceof Error ? error.message : 'Reconnect failed.',
-      );
+      const isTransferred =
+        (error as any)?.code === 'DEVICE_TRANSFERRED' ||
+        (error as any)?.error_code === 'DEVICE_TRANSFERRED' ||
+        (error instanceof Error && error.message.includes('moved to another device'));
+      const message = isTransferred
+        ? 'This examination was moved to another device.'
+        : classifyPeerReconnectError(
+            error instanceof Error ? error.message : 'Reconnect failed.',
+          );
       return {
         ok: false,
-        terminal: message === 'Removed by proctor'
-          ? 'removed'
-          : message === 'Session ended'
-            ? 'ended'
-            : undefined,
+        terminal: isTransferred
+          ? 'transferred'
+          : message === 'Removed by proctor'
+            ? 'removed'
+            : message === 'Session ended'
+              ? 'ended'
+              : undefined,
         message,
       };
     }

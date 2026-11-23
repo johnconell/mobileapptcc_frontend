@@ -349,6 +349,14 @@ function ExamScreenInner() {
           timeSync: state.timeSync ?? undefined,
           choiceMaps: state.choiceMaps,
         }).catch((error) => {
+          const isTransferred =
+            (error as any)?.code === 'DEVICE_TRANSFERRED' ||
+            (error as any)?.error_code === 'DEVICE_TRANSFERRED' ||
+            (error instanceof Error && error.message.includes('moved to another device'));
+          if (isTransferred) {
+            void exitToLandingRef.current?.('proctor_removed', 'This examination was moved to another device.');
+            return;
+          }
           console.warn('[EXAM CHECKPOINT] Lifecycle flush unavailable:', {
             errorName: error instanceof Error ? error.name : 'UnknownError',
           });
@@ -439,6 +447,8 @@ function ExamScreenInner() {
     gracePeriodSeconds,
   });
 
+  const exitToLandingRef = useRef<((reason: StudentDisconnectReason, message: string) => Promise<void>) | null>(null);
+
   const { networkBanner } = usePeerAutoReconnect({
     enabled: securityEnabled && !isLeavingExam,
     onReconnected: async () => {
@@ -448,6 +458,9 @@ function ExamScreenInner() {
         setReconnectError(null);
         setManualReconnectFailed(false);
       }
+    },
+    onDeviceTransferred: async () => {
+      await exitToLandingRef.current?.('proctor_removed', 'This examination was moved to another device.');
     },
   });
 
@@ -483,6 +496,7 @@ function ExamScreenInner() {
     },
     [router, sessionId],
   );
+  exitToLandingRef.current = exitToLanding;
 
   const [isInactiveOrBackground, setIsInactiveOrBackground] = useState(
     Platform.OS === 'ios' && AppState.currentState !== 'active',
@@ -518,6 +532,14 @@ function ExamScreenInner() {
         timeSync: state.timeSync ?? undefined,
         choiceMaps: state.choiceMaps,
       }).catch((error) => {
+        const isTransferred =
+          (error as any)?.code === 'DEVICE_TRANSFERRED' ||
+          (error as any)?.error_code === 'DEVICE_TRANSFERRED' ||
+          (error instanceof Error && error.message.includes('moved to another device'));
+        if (isTransferred) {
+          void exitToLandingRef.current?.('proctor_removed', 'This examination was moved to another device.');
+          return;
+        }
         console.warn('[EXAM CHECKPOINT] Server autosave unavailable:', {
           errorName: error instanceof Error ? error.name : 'UnknownError',
         });
@@ -647,6 +669,11 @@ function ExamScreenInner() {
       if (typeof pulse.emergencySuspended === 'boolean') {
         setEmergencySuspended(pulse.emergencySuspended);
         setEmergencyReason(pulse.emergencySuspended ? pulse.emergencyReason ?? null : null);
+      }
+      if (pulse.transferred || pulse.myStatus === 'transferred') {
+        cancelled = true;
+        await exitToLanding('proctor_removed', 'This examination was moved to another device.');
+        return;
       }
       if (pulse.removed || pulse.myStatus === 'terminated') {
         cancelled = true;

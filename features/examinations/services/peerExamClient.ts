@@ -223,6 +223,8 @@ async function performSecureRequest<T>(
       const err = new Error(classifyPeerStartupError(rawMessage, path));
       (err as any).status = result.status;
       (err as any).statusCode = result.status;
+      (err as any).code = json?.code ?? json?.error_code;
+      (err as any).error_code = json?.error_code ?? json?.code;
       throw err;
     }
     debugEvent('peer.request.result', {

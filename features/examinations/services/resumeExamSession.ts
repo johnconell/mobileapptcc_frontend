@@ -263,6 +263,10 @@ export async function tryResumeStudentExam(): Promise<ResumeExamResult> {
   }
 
   const heartbeat = await readRecoveryHeartbeat();
+  if ((heartbeat as any)?.transferred || (heartbeat as any)?.myStatus === 'transferred') {
+    await wipeEndedLocalSession('This examination was moved to another device.');
+    return { ok: false, reason: 'device_transferred' };
+  }
   const heartbeatStatus = heartbeat?.ok ? heartbeat.roomStatus : undefined;
   const effectiveRoomStatus: LiveRoomStatus =
     heartbeat?.sessionNotFound

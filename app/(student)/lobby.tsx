@@ -13,6 +13,7 @@ import { LobbyRepository } from '@/features/lobby/repositories/LobbyRepository';
 import { useStudentStore } from '@/features/applicants/stores/studentStore';
 import { useExamStore } from '@/features/examinations/stores/examStore';
 import { releaseExamSessionRestrictions } from '@/features/examinations/services/examSessionRestrictions';
+import { clearApplicantExamMaterial } from '@/features/applicants/services/applicantExamCleanup';
 import { useLobbyStore } from '@/features/lobby/stores/lobbyStore';
 import { colors } from '@/shared/theme';
 import type { Question } from '@/shared/types';
@@ -224,6 +225,35 @@ function useLobbyController() {
       try {
         let beat = await LobbyRepository.sendHeartbeat();
         if (beat.approvalStatus) setApprovalStatus(beat.approvalStatus);
+
+        if (
+          beat.transferred ||
+          beat.myStatus === 'transferred' ||
+          beat.message?.includes('moved to another device')
+        ) {
+          if (isRemovedRef.current) return;
+          isRemovedRef.current = true;
+          cancelled = true;
+          await appStorage.deleteItem(STORAGE_KEYS.participationToken);
+          await clearApplicantExamMaterial().catch(() => undefined);
+          useExamStore.getState().reset();
+          useStudentStore.getState().reset();
+          useLobbyStore.getState().reset();
+          Alert.alert(
+            'Device Changed',
+            'This examination was moved to another device.',
+            [
+              {
+                text: 'OK',
+                onPress: () => {
+                  router.replace('/' as any);
+                },
+              },
+            ],
+            { cancelable: false },
+          );
+          return;
+        }
 
         // REAL-TIME REMOVAL EVENT: proctor kicked or terminated examinee
         if (

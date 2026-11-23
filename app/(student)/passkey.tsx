@@ -28,12 +28,18 @@ import { PracticeModeChip } from '@/features/practice/components/PracticeModeChi
 import { DEMO_PASSKEY, MOCK_APPLICANT, usePracticeStore } from '@/features/practice/practiceStore';
 import type { StudentRecord } from '@/shared/types';
 import { usePracticeTutorialTarget } from '@/features/practice/components/PracticeTutorialProvider';
+import { DeviceService } from '@/shared/services/DeviceService';
+
+export const isReconnectPin = (v: string) => /^\d{6}$/.test(v.trim());
 
 const schema = z.object({
   passkey: z
     .string()
     .trim()
-    .refine(isValidPasskey, 'Use the 8-letter or number examination key'),
+    .refine(
+      (v) => isValidPasskey(v) || isReconnectPin(v),
+      'Enter the 8-character examination key or the 6-digit reconnection PIN',
+    ),
 });
 
 type FormValues = z.infer<typeof schema>;
@@ -117,7 +123,17 @@ export function StudentPasskeyScreen({ practiceMode = false }: { practiceMode?: 
       return;
     }
     try {
-      const result = await LobbyRepository.validatePasskey(normalizePasskey(values.passkey));
+      const isPin = isReconnectPin(values.passkey);
+      const rawValue = values.passkey.trim();
+      const deviceId = await DeviceService.getDeviceId();
+
+      const result = await LobbyRepository.validatePasskey(
+        isPin ? rawValue : normalizePasskey(values.passkey),
+        {
+          reconnectPin: isPin ? rawValue : undefined,
+          deviceId,
+        },
+      );
       if (result.classification === 'already_completed') {
         setError(
           result.message ||
@@ -147,7 +163,7 @@ export function StudentPasskeyScreen({ practiceMode = false }: { practiceMode?: 
         }
         return;
       }
-      const upperKey = formatPasskey(values.passkey);
+      const upperKey = isPin ? rawValue : formatPasskey(values.passkey);
       if (!result.student) {
         throw new Error(result.message || 'Unable to continue with this examination key.');
       }
@@ -261,13 +277,23 @@ export function StudentPasskeyScreen({ practiceMode = false }: { practiceMode?: 
               autoCorrect={false}
               autoComplete="off"
               value={value}
-              onChangeText={(text) => onChange(formatPasskey(text))}
+              onChangeText={(text) => {
+                const cleaned = text.replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+                if (/^\d+$/.test(cleaned) && cleaned.length <= 6) {
+                  onChange(cleaned);
+                } else {
+                  onChange(formatPasskey(text));
+                }
+              }}
               onBlur={onBlur}
               maxLength={9}
               onSubmitEditing={onContinue}
             />
           )}
         />
+        <Text style={[styles.helperText, { color: theme.secondaryText }]}>
+          Replacing a phone? Enter the 6-digit PIN from your proctor.
+        </Text>
         {errors.passkey?.message ? <Text style={[styles.error, { color: theme.error }]}>{errors.passkey.message}</Text> : null}
         {error ? <Text style={[styles.error, { color: theme.error }]}>{error}</Text> : null}
 
@@ -340,6 +366,14 @@ const styles = StyleSheet.create({
     marginTop: -6,
     fontFamily: 'Poppins_500Medium',
     lineHeight: 18,
+  },
+  helperText: {
+    fontSize: 13,
+    lineHeight: 18,
+    fontFamily: 'Poppins_400Regular',
+    marginTop: -4,
+    marginBottom: 4,
+    textAlign: 'center',
   },
   helpCard: {
     borderWidth: 1,

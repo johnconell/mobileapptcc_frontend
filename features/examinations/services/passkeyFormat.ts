@@ -12,3 +12,7 @@ export function formatPasskey(value: unknown): string {
 export function isValidPasskey(value: unknown): boolean {
   return /^[A-Z0-9]{8}$/.test(normalizePasskey(value));
 }
+
+export function isReconnectPin(value: unknown): boolean {
+  return /^\d{6}$/.test(String(value ?? '').trim());
+}

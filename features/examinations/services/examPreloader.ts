@@ -3,6 +3,7 @@ import * as Crypto from 'expo-crypto';
 import { Platform } from 'react-native';
 import { STORAGE_KEYS } from '@/shared/constants';
 import { appStorage } from '@/shared/services/storage';
+import { DeviceService } from '@/shared/services/DeviceService';
 import { PeerExamClient } from '@/features/examinations/services/peerExamClient';
 import { normalizePasskey } from '@/features/examinations/services/passkeyFormat';
 import { OfflineStore, encryptJson, decryptJson } from '@/features/synchronization/services/offlineStore';
@@ -236,6 +237,7 @@ export const ExamPreloader = {
 
       for (let attempt = 1; attempt <= 3; attempt++) {
         try {
+          const isPin = /^\d{6}$/.test(input.passkey.trim());
           packageRes = await PeerExamClient.request<{
             questions: Question[];
             packageHash?: string;
@@ -254,7 +256,9 @@ export const ExamPreloader = {
             method: 'POST',
             body: {
               code: input.code || (await appStorage.getItem(STORAGE_KEYS.examinationCode)),
-              passkey: normalizePasskey(input.passkey),
+              passkey: isPin ? undefined : normalizePasskey(input.passkey),
+              reconnectPin: isPin ? input.passkey.trim() : undefined,
+              device_id: await DeviceService.getDeviceId().catch(() => ''),
             },
             timeoutMs: 25000,
           });

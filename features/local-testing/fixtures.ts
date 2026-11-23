@@ -263,6 +263,8 @@ export function makeOfflinePackFromLocalState(state: LocalApiState, proctorId = 
         applicant_id: Number(student.id),
         assigned_room_id: roomId,
         exam_passkey: passkey,
+        passkey_status: 'sent',
+        passkey_expires_at: '2099-01-01T00:00:00.000Z',
       };
     })
     .filter((reg) => authorizedScheduleIds.has(reg.examination_schedule_id) && authorizedRooms.some((r) => Number(r.id) === reg.assigned_room_id));
