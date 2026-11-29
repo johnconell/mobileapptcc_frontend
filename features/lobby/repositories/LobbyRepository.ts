@@ -56,6 +56,8 @@ export type StudentHeartbeat = {
   transferred?: boolean;
   sessionNotFound?: boolean;
   myStatus?: string;
+  violationCount?: number;
+  violationLimit?: number;
   submissionConfirmed?: boolean;
   submittedAt?: string | null;
   serverTime?: string;
@@ -63,13 +65,14 @@ export type StudentHeartbeat = {
   endsAt?: string;
   durationMinutes?: number;
   approvalStatus?: 'pending' | 'approved' | 'declined';
+  isDeclined?: boolean;
 };
 
 export type PeerRejoinResult = {
   ok: boolean;
   pulse?: StudentHeartbeat;
   message?: string;
-  terminal?: 'removed' | 'ended' | 'transferred';
+  terminal?: 'removed' | 'ended' | 'transferred' | 'declined';
 };
 
 export type CloudExamSession = {
@@ -547,6 +550,8 @@ export const LobbyRepository = {
             roomStatus?: string;
             authorityStatus?: string;
             myStatus?: string;
+            violationCount?: number;
+            violationLimit?: number;
           }>('/status', {
             method: 'POST',
             body: { participation_token: participation },
@@ -557,6 +562,10 @@ export const LobbyRepository = {
           await ExamLifecycle.applyFromServer(roomStatus);
           const { useLobbyStore } = await import('@/features/lobby/stores/lobbyStore');
           const cached = useLobbyStore.getState().snapshot;
+          const violationLimit = pulse?.violationLimit ?? cached?.violationLimit;
+          if (pulse?.violationLimit != null) {
+            await persistViolationLimit(pulse.violationLimit);
+          }
           const status =
             ExamLifecycle.peek().status === 'ACTIVE'
               ? 'in_progress'
@@ -568,7 +577,7 @@ export const LobbyRepository = {
                     ? 'ended'
                     : cached?.status ?? 'lobby_open';
           if (cached) {
-            return { ...cached, status, my_status: pulse?.myStatus as any };
+            return { ...cached, status, my_status: pulse?.myStatus as any, violationLimit };
           }
           return {
             status,
@@ -581,6 +590,7 @@ export const LobbyRepository = {
             warningCount: 0,
             terminatedCount: 0,
             violationsDetected: 0,
+            violationLimit,
             notYetConnectedCount: 0,
           } as unknown as LobbySnapshot;
         } catch (err) {
@@ -1191,8 +1201,11 @@ export const LobbyRepository = {
 
       if (isPin) {
         await appStorage.deleteItem('tcc.student.exam.passkey');
+        await appStorage.setItem('tcc.student.transferred_restored_notice_pending', 'true');
         const { useStudentStore } = await import('@/features/applicants/stores/studentStore');
         useStudentStore.getState().setExamPasskey(null);
+      } else {
+        await appStorage.deleteItem('tcc.student.transferred_restored_notice_pending');
       }
 
       await appStorage.setItem(
@@ -1519,6 +1532,14 @@ export const LobbyRepository = {
     return null;
   },
 
+  async clearTransferPinLockout(): Promise<LobbySnapshot | null> {
+    const peer = await PeerExamServer.snapshot();
+    if (peer) {
+      return PeerExamServer.clearTransferPinLockout();
+    }
+    return null;
+  },
+
   async setStudentApproval(
     studentId: string,
     approvalStatus: 'approved' | 'declined',
@@ -1665,6 +1686,8 @@ export const LobbyRepository = {
         const pulse = await PeerExamClient.request<{
           status?: string;
           authorityStatus?: string;
+          violationCount?: number;
+          violationLimit?: number;
           startSeq?: number;
           remainingSeconds?: number;
           emergencySuspended?: boolean;
@@ -1691,8 +1714,12 @@ export const LobbyRepository = {
           },
           timeoutMs: 3000,
         });
+        if (pulse?.violationLimit != null) {
+          await persistViolationLimit(pulse.violationLimit);
+        }
+        const isDeclined = pulse?.approvalStatus === 'declined' || pulse?.myStatus === 'declined';
         return {
-          ok: true,
+          ok: !isDeclined,
           status: pulse?.status,
           roomStatus: pulse?.status,
           authorityStatus: pulse?.authorityStatus,
@@ -1701,9 +1728,9 @@ export const LobbyRepository = {
           emergencySuspended: pulse?.emergencySuspended,
           emergencySuspendedAt: pulse?.emergencySuspendedAt,
           emergencyReason: pulse?.emergencyReason,
-          removed: pulse?.removed,
+          removed: pulse?.removed || isDeclined,
           transferred: (pulse as any)?.transferred || pulse?.myStatus === 'transferred',
-          myStatus: pulse?.myStatus,
+          myStatus: isDeclined ? 'declined' : pulse?.myStatus,
           submissionConfirmed: pulse?.submissionConfirmed,
           submittedAt: pulse?.submittedAt,
           serverTime: pulse?.serverTime,
@@ -1711,6 +1738,9 @@ export const LobbyRepository = {
           endsAt: pulse?.endsAt,
           durationMinutes: pulse?.durationMinutes,
           approvalStatus: pulse?.approvalStatus,
+          violationCount: pulse?.violationCount,
+          violationLimit: pulse?.violationLimit,
+          isDeclined,
         };
       } catch (e) {
         const msg = e instanceof Error ? e.message : 'Lost the proctor phone.';
@@ -1718,12 +1748,18 @@ export const LobbyRepository = {
           (e as any)?.code === 'DEVICE_TRANSFERRED' ||
           (e as any)?.error_code === 'DEVICE_TRANSFERRED' ||
           msg.includes('moved to another device');
+        const isDeclined =
+          (e as any)?.code === 'ADMISSION_DECLINED' ||
+          (e as any)?.error_code === 'ADMISSION_DECLINED' ||
+          msg.toLowerCase().includes('declined');
         const isRemoved =
           isTransferred ||
+          isDeclined ||
           msg.toLowerCase().includes('removed') ||
           msg.toLowerCase().includes('terminated');
         const sessionNotFound =
-          !isTransferred && (
+          !isTransferred &&
+          !isDeclined && (
             msg.toLowerCase().includes('no longer joined') ||
             msg.toLowerCase().includes('session not found') ||
             msg.toLowerCase().includes('no examination is open') ||
@@ -1733,7 +1769,8 @@ export const LobbyRepository = {
           ok: false,
           removed: isRemoved,
           transferred: isTransferred,
-          myStatus: isTransferred ? 'transferred' : isRemoved ? 'terminated' : undefined,
+          isDeclined,
+          myStatus: isTransferred ? 'transferred' : isDeclined ? 'declined' : isRemoved ? 'terminated' : undefined,
           sessionNotFound,
           message: classifyPeerReconnectError(msg),
         };
@@ -1755,6 +1792,8 @@ export const LobbyRepository = {
           approval_status?: 'pending' | 'approved' | 'declined';
           status?: string;
           last_heartbeat_at?: string | null;
+          violation_count?: number;
+          violation_limit?: number;
         };
       }>('/exam/heartbeat', {
         method: 'POST',
@@ -1762,12 +1801,17 @@ export const LobbyRepository = {
         body: { participation_token: token },
       });
       const status = pulse.data?.status;
+      if (pulse.data?.violation_limit != null) {
+        await persistViolationLimit(pulse.data.violation_limit);
+      }
       return {
         ok: true,
         status,
         roomStatus: status,
         approvalStatus: pulse.data?.approval_status,
         myStatus: pulse.data?.lobby_status ?? undefined,
+        violationCount: pulse.data?.violation_count,
+        violationLimit: pulse.data?.violation_limit,
       };
     } catch (e) {
       const msg = e instanceof Error ? e.message : 'Heartbeat failed.';
@@ -1867,6 +1911,9 @@ export const LobbyRepository = {
       if (pulse.transferred || pulse.myStatus === 'transferred') {
         return { ok: false, pulse, terminal: 'transferred', message: 'This examination was moved to another device.' };
       }
+      if (pulse.isDeclined || pulse.approvalStatus === 'declined' || pulse.myStatus === 'declined') {
+        return { ok: false, pulse, terminal: 'declined', message: 'Admission declined by proctor.' };
+      }
       if (pulse.removed || pulse.myStatus === 'terminated') {
         return { ok: false, pulse, terminal: 'removed', message: 'Removed by proctor' };
       }
@@ -1881,20 +1928,28 @@ export const LobbyRepository = {
         (error as any)?.code === 'DEVICE_TRANSFERRED' ||
         (error as any)?.error_code === 'DEVICE_TRANSFERRED' ||
         (error instanceof Error && error.message.includes('moved to another device'));
+      const isDeclined =
+        (error as any)?.code === 'ADMISSION_DECLINED' ||
+        (error as any)?.error_code === 'ADMISSION_DECLINED' ||
+        (error instanceof Error && error.message.toLowerCase().includes('declined'));
       const message = isTransferred
         ? 'This examination was moved to another device.'
-        : classifyPeerReconnectError(
-            error instanceof Error ? error.message : 'Reconnect failed.',
-          );
+        : isDeclined
+          ? 'Admission declined by proctor.'
+          : classifyPeerReconnectError(
+              error instanceof Error ? error.message : 'Reconnect failed.',
+            );
       return {
         ok: false,
         terminal: isTransferred
           ? 'transferred'
-          : message === 'Removed by proctor'
-            ? 'removed'
-            : message === 'Session ended'
-              ? 'ended'
-              : undefined,
+          : isDeclined
+            ? 'declined'
+            : message === 'Removed by proctor'
+              ? 'removed'
+              : message === 'Session ended'
+                ? 'ended'
+                : undefined,
         message,
       };
     }

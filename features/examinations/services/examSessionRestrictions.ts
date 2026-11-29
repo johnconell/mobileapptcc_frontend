@@ -31,6 +31,15 @@ export type ExamRestrictionReleaseReason =
   | 'submission_confirmed'
   | 'session_ended';
 
+export type ExamEndPath =
+  | 'submit'
+  | 'timeout'
+  | 'proctor_end'
+  | 'force_submit'
+  | 'kick'
+  | 'reconnect_ended'
+  | 'startup_cleanup';
+
 /**
  * Releases only app-owned examination restrictions. Android may still show an
  * OS unlock screen when the device owner enabled "lock device on unpin"; the
@@ -57,4 +66,18 @@ export async function releaseExamSessionRestrictions(
       'Android screen pinning is still active. Use the system unpin gesture before joining another examination.',
     );
   }
+}
+
+/** Route every legitimate exam ending through the same verified unpin path. */
+export async function releaseForExamEnd(
+  path: ExamEndPath,
+  release: (reason: ExamRestrictionReleaseReason) => Promise<void> = releaseExamSessionRestrictions,
+): Promise<void> {
+  const reason: ExamRestrictionReleaseReason =
+    path === 'kick' || path === 'reconnect_ended'
+      ? 'exam_exit'
+      : path === 'startup_cleanup'
+        ? 'session_ended'
+        : 'submission_confirmed';
+  await release(reason);
 }

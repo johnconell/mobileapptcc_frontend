@@ -5,8 +5,6 @@ interface UseKioskModeOptions {
   enabled: boolean;
   /** Fired when the student presses Android Back (blocked). */
   onBackAttempt?: () => void;
-  /** Fired when a screenshot is detected. */
-  onScreenshot?: () => void;
   /** Fired when the window shrinks into split-screen / freeform. */
   onMultiWindow?: () => void;
 }
@@ -22,12 +20,10 @@ interface UseKioskModeOptions {
  * Device Owner Lock Task (Recent Apps / status bar) is still a future bridge.
  */
 export function useKioskMode(options: UseKioskModeOptions) {
-  const { enabled, onBackAttempt, onScreenshot, onMultiWindow } = options;
+  const { enabled, onBackAttempt, onMultiWindow } = options;
   const backAttemptRef = useRef(onBackAttempt);
-  const screenshotRef = useRef(onScreenshot);
   const multiWindowRef = useRef(onMultiWindow);
   backAttemptRef.current = onBackAttempt;
-  screenshotRef.current = onScreenshot;
   multiWindowRef.current = onMultiWindow;
 
   useEffect(() => {
@@ -37,7 +33,6 @@ export function useKioskMode(options: UseKioskModeOptions) {
     }
 
     let backLock: { remove: () => void } | null = null;
-    let screenshotSub: { remove: () => void } | null = null;
     let multiWindowSub: { remove: () => void } | null = null;
     let cancelled = false;
 
@@ -47,10 +42,6 @@ export function useKioskMode(options: UseKioskModeOptions) {
 
       backLock = ExamSecurityService.lockBackButton(() => {
         backAttemptRef.current?.();
-      });
-
-      screenshotSub = ExamSecurityService.addScreenshotListener(() => {
-        screenshotRef.current?.();
       });
 
       multiWindowSub = ExamSecurityService.addMultiWindowListener(() => {
@@ -63,7 +54,6 @@ export function useKioskMode(options: UseKioskModeOptions) {
     return () => {
       cancelled = true;
       backLock?.remove();
-      screenshotSub?.remove();
       multiWindowSub?.remove();
       void ExamSecurityService.disableSecureExamMode();
     };

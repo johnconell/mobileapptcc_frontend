@@ -7,7 +7,7 @@ import { clearApplicantExamMaterial } from '@/features/applicants/services/appli
 import { useStudentStore } from '@/features/applicants/stores/studentStore';
 import { useExamStore } from '@/features/examinations/stores/examStore';
 import { ExamSubmissionStore } from '@/features/examinations/services/examSubmissionStore';
-import { releaseExamSessionRestrictions } from '@/features/examinations/services/examSessionRestrictions';
+import { releaseForExamEnd } from '@/features/examinations/services/examSessionRestrictions';
 import { ExamineeRedesignChrome } from '@/features/examinations/components/ExamineeRedesignChrome';
 import {
   examineeRedesignLayout,
@@ -24,6 +24,7 @@ export default function CompletedScreen() {
 
   const terminated =
     terminationReason === 'policy_violation' || terminationReason === 'proctor_terminated';
+  const violationLimitReached = terminationReason === 'policy_violation';
   const mustAcknowledgeTermination = terminationReason === 'policy_violation';
   const timeExpired = terminationReason === 'time_expired';
   const gmailHint =
@@ -52,12 +53,14 @@ export default function CompletedScreen() {
         resetStudent();
         router.replace('/');
       } finally {
-        await releaseExamSessionRestrictions('session_ended').catch(() => undefined);
+        await releaseForExamEnd('startup_cleanup').catch(() => undefined);
       }
     })();
   }, [resetExam, resetStudent, router]);
 
-  const title = terminated
+  const title = violationLimitReached
+    ? 'Your Examination Was Submitted'
+    : terminated
     ? terminationReason === 'proctor_terminated'
       ? 'Your Examination Was Ended by the Proctor'
       : 'Your Examination Was Terminated'
@@ -65,7 +68,9 @@ export default function CompletedScreen() {
       ? 'Time Is Up — Examination Submitted'
       : 'Exam Submitted';
 
-  const subtitle = terminated
+  const subtitle = violationLimitReached
+    ? 'Your examination was submitted because you reached the maximum number of violations.'
+    : terminated
     ? null
     : timeExpired
       ? 'Your answers were saved and submitted when the timer reached zero.'
@@ -135,7 +140,9 @@ export default function CompletedScreen() {
           >
             <Text style={[styles.noticeTitle, { color: theme.error }]}>Important notice</Text>
             <Text style={[styles.noticeBody, { color: theme.text }]}>
-              The proctor ended your examination session. Your answers on this phone were saved for review.
+              {violationLimitReached
+                ? 'Your examination was submitted because you reached the maximum number of violations. Your answers were saved for review.'
+                : 'The proctor ended your examination session. Your answers on this phone were saved for review.'}
             </Text>
             <Text style={[styles.noticeBody, { color: theme.text }]}>
               Pakibasa nang mabuti: tapos na ang inyong pagsusulit sa device na ito. Hindi na kayo

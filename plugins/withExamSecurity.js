@@ -97,6 +97,11 @@ class ExamKioskModule(private val reactContext: ReactApplicationContext) :
     }
 
     @ReactMethod
+    fun pin(promise: Promise) {
+        startLockTask(promise)
+    }
+
+    @ReactMethod
     fun stopLockTask(promise: Promise) {
         val activity = reactContext.currentActivity
         if (activity == null) {
@@ -117,6 +122,11 @@ class ExamKioskModule(private val reactContext: ReactApplicationContext) :
                 promise.reject("LOCK_TASK_STOP_FAILED", e)
             }
         }
+    }
+
+    @ReactMethod
+    fun unpin(promise: Promise) {
+        stopLockTask(promise)
     }
 
     @ReactMethod
@@ -190,6 +200,11 @@ class ExamKioskModule(private val reactContext: ReactApplicationContext) :
         } catch (e: Exception) {
             promise.resolve(false)
         }
+    }
+
+    @ReactMethod
+    fun isPinned(promise: Promise) {
+        isLocked(promise)
     }
 
     @ReactMethod

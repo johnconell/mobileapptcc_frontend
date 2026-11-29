@@ -33,6 +33,7 @@ import { userFacingError } from '@/shared/utils/userFacingError';
 import { PracticeModeChip } from '@/features/practice/components/PracticeModeChip';
 import { usePracticeStore } from '@/features/practice/practiceStore';
 import { usePracticeTutorialTarget } from '@/features/practice/components/PracticeTutorialProvider';
+import { useApplicantTutorialTarget } from '@/features/tutorial/components/ApplicantExamTutorialProvider';
 
 const gmailSchema = z.object({
   email: z
@@ -108,6 +109,9 @@ export function StudentConfirmationScreen({ practiceMode = false }: { practiceMo
   const practiceAgreed = usePracticeStore((s) => s.agreed);
   const setPracticeAgreed = usePracticeStore((s) => s.setAgreed);
   const agreeTutorial = usePracticeTutorialTarget('tutorial-agree');
+  const continueTutorial = usePracticeTutorialTarget('tutorial-agree-continue');
+  const applicantAgreeTutorial = useApplicantTutorialTarget('live-tutorial-agree');
+  const applicantContinueTutorial = useApplicantTutorialTarget('live-tutorial-continue');
   const [joinError, setJoinError] = React.useState<string | null>(null);
   const [joining, setJoining] = React.useState(false);
   const [statusMessage, setStatusMessage] = React.useState<string | null>(null);
@@ -267,6 +271,8 @@ export function StudentConfirmationScreen({ practiceMode = false }: { practiceMo
       if (/^\d{6}$/.test(effectivePasskey.trim())) {
         await appStorage.deleteItem('tcc.student.exam.passkey');
         setExamPasskey(null);
+      } else {
+        await appStorage.deleteItem('tcc.student.transferred_restored_notice_pending').catch(() => undefined);
       }
       setAgreedAt(new Date().toISOString());
       void LobbyRepository.recordAgreement();
@@ -338,37 +344,57 @@ export function StudentConfirmationScreen({ practiceMode = false }: { practiceMo
         step={2}
         title="Is this you?"
         stepLabel="Step 3 of 6 · Confirm"
+        stickyFooter
         onBack={goBack}
         footer={
-          <View style={styles.actions}>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Not me"
-              disabled={joining || isSubmitting}
-              onPress={goBack}
-              style={[
-                styles.secondaryButton,
-                { backgroundColor: theme.secondaryCard },
-                (joining || isSubmitting) && styles.disabledButton,
-              ]}
-            >
-              <Text style={[styles.secondaryButtonText, { color: theme.text }]}>Not me</Text>
-            </Pressable>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Agree and continue"
-              disabled={submitDisabled}
-              onPress={handleAgreementPress}
-              style={[
-                styles.primaryButton,
-                { backgroundColor: theme.primary },
-                submitDisabled && styles.disabledButton,
-              ]}
-            >
-              <Text style={[styles.primaryButtonText, { color: theme.white }]}>
-                {joining ? statusMessage || 'Please wait...' : 'Agree & Continue'}
-              </Text>
-            </Pressable>
+          <View>
+            <AgreementCheckbox
+              agreed={isAgreed}
+              onToggle={() => {
+                const toggle = () => {
+                  if (practiceMode) setPracticeAgreed(!practiceAgreed);
+                  else setAgreed((value) => !value);
+                };
+                if (practiceMode) agreeTutorial.run(toggle);
+                else applicantAgreeTutorial.run(toggle);
+              }}
+              agreementRef={practiceMode ? agreeTutorial.ref : applicantAgreeTutorial.ref}
+              theme={theme}
+            />
+            <View style={styles.actions}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Not me"
+                disabled={joining || isSubmitting}
+                onPress={goBack}
+                style={[
+                  styles.secondaryButton,
+                  { backgroundColor: theme.secondaryCard },
+                  (joining || isSubmitting) && styles.disabledButton,
+                ]}
+              >
+                <Text style={[styles.secondaryButtonText, { color: theme.text }]}>Not me</Text>
+              </Pressable>
+              <Pressable
+                ref={practiceMode ? continueTutorial.ref : applicantContinueTutorial.ref}
+                testID={practiceMode ? 'tutorial-agree-continue' : 'live-tutorial-continue'}
+                accessibilityRole="button"
+                accessibilityLabel="Agree and continue"
+                disabled={submitDisabled}
+                onPress={practiceMode
+                  ? () => continueTutorial.run(handleAgreementPress)
+                  : () => applicantContinueTutorial.run(handleAgreementPress)}
+                style={[
+                  styles.primaryButton,
+                  { backgroundColor: theme.primary },
+                  submitDisabled && styles.disabledButton,
+                ]}
+              >
+                <Text style={[styles.primaryButtonText, { color: theme.white }]}>
+                  {joining ? statusMessage || 'Please wait...' : 'Agree & Continue'}
+                </Text>
+              </Pressable>
+            </View>
           </View>
         }
       >
@@ -390,19 +416,8 @@ export function StudentConfirmationScreen({ practiceMode = false }: { practiceMo
         </Text>
 
         <AgreementContent
-          agreed={isAgreed}
-          proceeding={joining}
           pinStatusText={statusMessage}
           progress={downloadProgress}
-          onToggle={() => {
-            const toggle = () => {
-              if (practiceMode) setPracticeAgreed(!practiceAgreed);
-              else setAgreed((value) => !value);
-            };
-            if (practiceMode) agreeTutorial.run(toggle);
-            else toggle();
-          }}
-          agreementRef={practiceMode ? agreeTutorial.ref : undefined}
           joinError={joinError}
           theme={theme}
         />
@@ -435,22 +450,14 @@ function IdentityRow({
 }
 
 function AgreementContent({
-  agreed,
-  proceeding,
   pinStatusText,
   progress,
   joinError,
-  onToggle,
-  agreementRef,
   theme,
 }: {
-  agreed: boolean;
-  proceeding: boolean;
   pinStatusText: string | null;
   progress: ExamPackProgress;
   joinError: string | null;
-  onToggle: () => void;
-  agreementRef?: React.Ref<View>;
   theme: ExamineeRedesignTheme;
 }) {
   return (
@@ -463,27 +470,6 @@ function AgreementContent({
           <RuleLine text="The timer auto-submits at 00:00." theme={theme} />
           <RuleLine text="Results are sent to your Gmail." theme={theme} />
         </View>
-        <Pressable
-          testID={agreementRef ? 'tutorial-agree' : undefined}
-          ref={agreementRef}
-          style={styles.checkboxRow}
-          onPress={onToggle}
-          accessibilityRole="checkbox"
-          accessibilityState={{ checked: agreed }}
-        >
-          <View
-            style={[
-              styles.checkbox,
-              {
-                backgroundColor: agreed ? theme.primary : 'transparent',
-                borderColor: agreed ? theme.primary : theme.cardBorder,
-              },
-            ]}
-          >
-            {agreed ? <Check size={16} color={theme.white} strokeWidth={3} /> : null}
-          </View>
-          <Text style={[styles.checkboxLabel, { color: theme.text }]}>I understand and agree</Text>
-        </Pressable>
       </View>
 
       {pinStatusText ? (
@@ -497,6 +483,42 @@ function AgreementContent({
       ) : null}
       {joinError ? <Text style={[styles.error, { color: theme.error }]}>{joinError}</Text> : null}
     </>
+  );
+}
+
+function AgreementCheckbox({
+  agreed,
+  onToggle,
+  agreementRef,
+  theme,
+}: {
+  agreed: boolean;
+  onToggle: () => void;
+  agreementRef?: React.Ref<View>;
+  theme: ExamineeRedesignTheme;
+}) {
+  return (
+    <Pressable
+      testID={agreementRef ? 'tutorial-agree' : undefined}
+      ref={agreementRef}
+      style={styles.checkboxRow}
+      onPress={onToggle}
+      accessibilityRole="checkbox"
+      accessibilityState={{ checked: agreed }}
+    >
+      <View
+        style={[
+          styles.checkbox,
+          {
+            backgroundColor: agreed ? theme.primary : 'transparent',
+            borderColor: agreed ? theme.primary : theme.cardBorder,
+          },
+        ]}
+      >
+        {agreed ? <Check size={16} color={theme.white} strokeWidth={3} /> : null}
+      </View>
+      <Text style={[styles.checkboxLabel, { color: theme.text }]}>I understand and agree</Text>
+    </Pressable>
   );
 }
 

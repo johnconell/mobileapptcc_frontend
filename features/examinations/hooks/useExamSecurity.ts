@@ -1,12 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { AppState, DeviceEventEmitter } from 'react-native';
+import type { MutableRefObject } from 'react';
+import { AppState, Platform } from 'react-native';
 import * as Network from 'expo-network';
-import { ExamSecurityService } from '@/features/examinations/services/ExamSecurityService';
+import { ExamSecurityService, isPinned } from '@/features/examinations/services/ExamSecurityService';
+import { ExamLifecycle } from '@/features/examinations/services/examLifecycle';
 import { SecurityRepository } from '@/features/examinations/repositories/SecurityRepository';
-import { useAppState } from '@/shared/hooks/useAppState';
 import { useKioskMode } from '@/features/examinations/hooks/useKioskMode';
 import { useViolationMonitor } from '@/features/monitoring/hooks/useViolationMonitor';
-import type { ExamSecurityCapabilities, SecurityViolationType } from '@/shared/types';
+import {
+  clampViolationLimit,
+  formatViolationCounter,
+  shouldAutoSubmitForViolation,
+} from '@/shared/utils/violationLimit';
+import type { ExamSecurityCapabilities } from '@/shared/types';
 
 interface UseExamSecurityOptions {
   enabled: boolean;
@@ -14,11 +20,13 @@ interface UseExamSecurityOptions {
   studentId: string | null;
   studentName: string | null;
   onMaxViolations?: () => void;
+  isEndingExamRef?: MutableRefObject<boolean>;
   /** Optional: open submit confirmation from the security overlay */
   onRequestSubmit?: () => void;
 }
 
 const LEAVE_MESSAGE = 'Remain in the examination. Leaving the app may be detected and reported.';
+const EXIT_EVENT_DEDUPE_MS = 1000;
 
 /**
  * Orchestrates best-effort exam restrictions and records detected security events.
@@ -26,7 +34,9 @@ const LEAVE_MESSAGE = 'Remain in the examination. Leaving the app may be detecte
 export function useExamSecurity(options: UseExamSecurityOptions) {
   const {
     enabled,
+    onMaxViolations,
     onRequestSubmit,
+    isEndingExamRef,
   } = options;
 
   const [paused, setPaused] = useState(false);
@@ -34,8 +44,12 @@ export function useExamSecurity(options: UseExamSecurityOptions) {
   const [warningMessage, setWarningMessage] = useState(LEAVE_MESSAGE);
   const [capabilities, setCapabilities] = useState<ExamSecurityCapabilities | null>(null);
   const armedRef = useRef(false);
+  const maxViolationsHandledRef = useRef(false);
   const suppressUntilRef = useRef(0);
   const pausedRef = useRef(false);
+  const exitInFlightRef = useRef(false);
+  const backgroundExitRecordedRef = useRef(false);
+  const lastExitRecordedAtRef = useRef(0);
   const incidentMonitor = useViolationMonitor({
     enabled,
     sessionId: options.sessionId,
@@ -44,27 +58,79 @@ export function useExamSecurity(options: UseExamSecurityOptions) {
   });
   const recordViolation = incidentMonitor.recordViolation;
 
+  const syncViolationCount = useCallback(async (serverCount: number, serverLimit?: number) => {
+    const count = await incidentMonitor.syncServerCount(serverCount, serverLimit);
+    const limit = serverLimit == null
+      ? incidentMonitor.maxViolations
+      : clampViolationLimit(serverLimit);
+    if (
+      shouldAutoSubmitForViolation(count, limit) &&
+      !maxViolationsHandledRef.current &&
+      !isEndingExamRef?.current
+    ) {
+      maxViolationsHandledRef.current = true;
+      armedRef.current = false;
+      setWarningVisible(false);
+      setPaused(true);
+      onMaxViolations?.();
+    }
+    return { violationCount: count, maxViolations: limit };
+  }, [incidentMonitor.maxViolations, incidentMonitor.syncServerCount, isEndingExamRef, onMaxViolations]);
+
   useEffect(() => {
     pausedRef.current = paused;
   }, [paused]);
 
-  const handleSecurityEvent = useCallback(
-    (type: SecurityViolationType) => {
-      if (!enabled || !armedRef.current) return;
-      if (Date.now() < suppressUntilRef.current) return;
-      void recordViolation(type).catch((error) =>
-        console.error('[SECURITY INCIDENT] Could not record detected event.', error),
-      );
-      if (!pausedRef.current) {
+  const handleExitAttempt = useCallback(() => {
+    if (
+      !enabled ||
+      isEndingExamRef?.current ||
+      !armedRef.current ||
+      ExamLifecycle.peek().status !== 'ACTIVE' ||
+      exitInFlightRef.current ||
+      Date.now() < suppressUntilRef.current ||
+      Date.now() - lastExitRecordedAtRef.current < EXIT_EVENT_DEDUPE_MS
+    ) {
+      return;
+    }
+
+    exitInFlightRef.current = true;
+    void (async () => {
+      try {
+        // Let the pin-state transition own this action if the app is already
+        // unpinned; otherwise leaving the app and unpinning would double count.
+        if (Platform.OS === 'android' && !(await isPinned().catch(() => false))) return;
+
+        lastExitRecordedAtRef.current = Date.now();
+        const result = await recordViolation(
+          'EXIT_EXAMINATION',
+          'The examinee left the examination app.',
+        );
+        if (!result || !enabled || maxViolationsHandledRef.current) return;
+
+        const counter = formatViolationCounter(result.violationCount, result.maxViolations);
+        if (shouldAutoSubmitForViolation(result.violationCount, result.maxViolations)) {
+          maxViolationsHandledRef.current = true;
+          armedRef.current = false;
+          setPaused(true);
+          setWarningVisible(false);
+          onMaxViolations?.();
+          return;
+        }
+
+        pausedRef.current = true;
         setPaused(true);
         setWarningVisible(true);
         setWarningMessage(
-          'A security-related event was detected and recorded for proctor review. Detection does not prevent leaving the app.'
+          `${counter}. You left the examination. Return to the examination to continue.`,
         );
+      } catch (error) {
+        console.error('[SECURITY INCIDENT] Could not record exit event.', error);
+      } finally {
+        exitInFlightRef.current = false;
       }
-    },
-    [enabled, recordViolation],
-  );
+    })();
+  }, [enabled, isEndingExamRef, onMaxViolations, recordViolation]);
 
   const handleReturnToExam = useCallback(() => {
     if (pausedRef.current) {
@@ -75,31 +141,7 @@ export function useExamSecurity(options: UseExamSecurityOptions) {
   useKioskMode({
     enabled,
     onBackAttempt: () => {
-      handleSecurityEvent('leave_attempt');
-    },
-    onScreenshot: () => {
-      handleSecurityEvent('screenshot');
-    },
-    onMultiWindow: () => {
-      handleSecurityEvent('app_inactive');
-    },
-  });
-
-  useAppState({
-    enabled,
-    onChange: (event) => {
-      if (!armedRef.current) return;
-      if (event === 'background') {
-        handleSecurityEvent('app_background');
-        return;
-      }
-      if (event === 'inactive') {
-        handleSecurityEvent('app_inactive');
-        return;
-      }
-      if (event === 'active') {
-        handleReturnToExam();
-      }
+      handleExitAttempt();
     },
   });
 
@@ -133,72 +175,49 @@ export function useExamSecurity(options: UseExamSecurityOptions) {
   useEffect(() => {
     if (!enabled) {
       armedRef.current = false;
+      maxViolationsHandledRef.current = false;
+      backgroundExitRecordedRef.current = false;
       void ExamSecurityService.getCapabilities().then(setCapabilities);
       return;
     }
 
     let cancelled = false;
-
-    async function arm() {
-      const caps = await ExamSecurityService.getCapabilities();
+    void ExamSecurityService.getCapabilities().then((caps) => {
       if (cancelled) return;
       setCapabilities(caps);
       suppressUntilRef.current = Date.now() + 1500;
       armedRef.current = true;
-    }
-
-    void arm();
-
-    // On Web: detect tab blur, window blur, contextmenu (right-click), and copy-paste
-    let cleanupWeb: (() => void) | undefined;
-    if (typeof window !== 'undefined' && typeof document !== 'undefined') {
-      const handleBlur = () => {
-        handleSecurityEvent('app_inactive');
-      };
-      const handleFocus = () => {
-        handleReturnToExam();
-      };
-      const handleContextMenu = (e: MouseEvent) => {
-        e.preventDefault();
-        handleSecurityEvent('app_inactive');
-      };
-      const handleCopy = (e: ClipboardEvent) => {
-        e.preventDefault();
-        handleSecurityEvent('app_inactive');
-      };
-      window.addEventListener('blur', handleBlur);
-      window.addEventListener('focus', handleFocus);
-      document.addEventListener('contextmenu', handleContextMenu);
-      document.addEventListener('copy', handleCopy);
-      cleanupWeb = () => {
-        window.removeEventListener('blur', handleBlur);
-        window.removeEventListener('focus', handleFocus);
-        document.removeEventListener('contextmenu', handleContextMenu);
-        document.removeEventListener('copy', handleCopy);
-      };
-    }
-
-    // Native window focus loss & gain (floating screens, chatheads, overlays)
-    const focusLostSub = DeviceEventEmitter.addListener('onWindowFocusLost', () => {
-      handleSecurityEvent('app_blur');
     });
-    const focusGainedSub = DeviceEventEmitter.addListener('onWindowFocusGained', () => {
-      handleReturnToExam();
+
+    const appStateSub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') {
+        backgroundExitRecordedRef.current = false;
+        handleReturnToExam();
+        return;
+      }
+
+      // 'inactive' / 'background' changes are caused by our own UI (Jump to
+      // Question sheet, Settings popup, submit-confirm modal), keyboard,
+      // permission/system dialogs, or OS-level app switching. None of these
+      // are a deliberate student exit, so they must NOT record a violation.
+      // The only deliberate exit path is the Android hardware back button
+      // (handled by useKioskMode onBackAttempt → handleExitAttempt) and the
+      // UNPINNED transition (handled by useUnpinnedViolationMonitor).
+      return;
     });
 
     return () => {
       cancelled = true;
       armedRef.current = false;
-      focusLostSub.remove();
-      focusGainedSub.remove();
-      cleanupWeb?.();
+      appStateSub.remove();
     };
-  }, [enabled, handleReturnToExam, handleSecurityEvent]);
+  }, [enabled, handleExitAttempt, handleReturnToExam]);
 
   const acknowledgeWarning = useCallback(() => {
     setWarningVisible(false);
     setPaused(false);
     suppressUntilRef.current = Date.now() + 1000;
+    lastExitRecordedAtRef.current = Date.now();
   }, []);
 
   const requestSubmitFromWarning = useCallback(() => {
@@ -218,6 +237,7 @@ export function useExamSecurity(options: UseExamSecurityOptions) {
     acknowledgeWarning,
     requestSubmitFromWarning,
     recordViolation,
+    syncViolationCount,
     setViolationCount: incidentMonitor.setViolationCount,
   };
 }

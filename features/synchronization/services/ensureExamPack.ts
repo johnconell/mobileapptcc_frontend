@@ -96,3 +96,48 @@ export async function ensureExamPackCached(options?: {
     };
   }
 }
+
+export type ProctorPackUpdateAction =
+  | { status: 'no_internet'; title: string; message: string }
+  | { status: 'already_latest'; title: string; message: string }
+  | { status: 'should_download'; reason?: string };
+
+/**
+ * Check if the proctor has internet access and whether their examination pack is already latest.
+ */
+export async function evaluateProctorPackUpdate(options?: {
+  isConnected?: boolean | null;
+  isInternetReachable?: boolean | null;
+}): Promise<ProctorPackUpdateAction> {
+  const isOnline = options?.isConnected !== false && options?.isInternetReachable !== false;
+  if (!isOnline) {
+    return {
+      status: 'no_internet',
+      title: 'No Internet Access',
+      message: 'You are not connected to internet access. Please connect to the internet to update the examination pack.',
+    };
+  }
+
+  const currentToday = await OfflineStore.isPackDownloadedToday();
+  const hasPack = await OfflineStore.hasPack();
+
+  if (hasPack && currentToday.downloadedToday) {
+    const freshness = await OfflineExamRepository.checkPackUpdateStatus();
+    if (!freshness.updateRequired) {
+      return {
+        status: 'already_latest',
+        title: 'Exam Pack is Latest',
+        message: 'Your Examination Pack is already up to date. You have the latest version of schedules, questions, and examinee assignments.',
+      };
+    }
+    return {
+      status: 'should_download',
+      reason: freshness.reason ?? undefined,
+    };
+  }
+
+  return {
+    status: 'should_download',
+    reason: !hasPack ? 'no_pack' : 'stale_date',
+  };
+}

@@ -151,6 +151,7 @@ export type OfflinePack = {
   }>;
   examination_settings?: {
     duration_minutes?: number;
+    max_violations?: number;
     allow_late_entry?: false;
     disconnect_grace_seconds?: number;
     room_student_limit?: number;
@@ -393,7 +394,7 @@ export function normalizePackForHashing(pack: OfflinePack | null): string {
 
   const settings = pack.examination_settings;
   const settingsSig = settings
-    ? `${settings.duration_minutes ?? 60}:${Math.min(30, settings.room_student_limit ?? 30)}:${Boolean(settings.shuffle_questions)}:${Boolean(settings.shuffle_categories)}:${Boolean(settings.shuffle_both)}`
+    ? `${settings.duration_minutes ?? 60}:${settings.max_violations ?? 3}:${Math.min(30, settings.room_student_limit ?? 30)}:${Boolean(settings.shuffle_questions)}:${Boolean(settings.shuffle_categories)}:${Boolean(settings.shuffle_both)}`
     : 'default-settings';
 
   const scheduleSig = (pack.schedules ?? [])
@@ -513,7 +514,7 @@ function buildDashboardSnapshot(
   const gradingSettings = (pack as OfflinePack & {
     grading_settings?: Array<{ passing_percentage?: number }>;
   }).grading_settings;
-  const rawPassingPercentage = Number(gradingSettings?.[0]?.passing_percentage ?? 75);
+  const rawPassingPercentage = Number(gradingSettings?.[0]?.passing_percentage ?? 50);
 
   return {
     actorId: Number(pack.authorization?.actor_id ?? 0),

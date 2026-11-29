@@ -7,6 +7,7 @@ import {
   buildStudentExamPaper,
   grade,
   OfflineExamRepository,
+  resolvePackQuestionBankId,
   toOriginalAnswerLetter,
   type ChoiceDisplayMap,
 } from '@/features/synchronization/services/offlineExamRepository';
@@ -20,7 +21,10 @@ import {
 } from '@/features/examinations/services/peerTransportCrypto';
 import { resolveWifiLanIp } from '@/features/monitoring/services/wifiLanIp';
 import { peerListenerRecoveryAction } from '@/features/examinations/services/peerListenerRecovery';
-import { clampViolationLimit } from '@/shared/utils/violationLimit';
+import {
+  clampViolationLimit,
+  resolveRoomViolationLimit,
+} from '@/shared/utils/violationLimit';
 import { ExamSecurityService } from '@/features/examinations/services/ExamSecurityService';
 import { normalizePasskey } from '@/features/examinations/services/passkeyFormat';
 import { attendanceAtSnapshot, closeAttendanceAtStart, recordAdmissionAttendance } from '@/features/examinations/services/attendance';
@@ -48,6 +52,7 @@ import type {
 export const PEER_PORT = 9777;
 export const PEER_PATH_PREFIX = '/p2p';
 export const MAX_ROOM_CAPACITY = 30;
+const COUNTED_VIOLATION_TYPES = new Set(['UNPINNED', 'EXIT_EXAMINATION']);
 /** A missed heartbeat is reflected in the proctor roster quickly, without
  * changing the persisted attempt or deleting the student's seat. */
 export const PEER_HEARTBEAT_TIMEOUT_MS = 20_000;
@@ -147,6 +152,8 @@ type PeerStudentState = {
   approvedAt?: string | null;
   declinedAt?: string | null;
   attendanceStatus?: 'not_arrived' | 'present' | 'absent';
+  /** Forces the very first /answers submission after a transfer to immediately forcePersist. */
+  pendingTransferPersist?: boolean;
 };
 
 type PeerViolation = {
@@ -156,6 +163,7 @@ type PeerViolation = {
   studentName: string;
   studentId: string;
   type: string;
+  kind?: 'violation' | 'audit';
   message?: string | null;
   attemptRef?: string | null;
   deviceId?: string | null;
@@ -321,11 +329,43 @@ function recordTransferPinFailure(deviceKey: string): JsonResponse | null {
     transferPinAttempts.set(deviceKey, { count: 1, windowStart: now });
   }
 
-  if (roomTransferPinAttempts.count >= ROOM_TRANSFER_PIN_MAX_ATTEMPTS) {
+  const isRoomLockout = roomTransferPinAttempts.count >= ROOM_TRANSFER_PIN_MAX_ATTEMPTS;
+  const currentCount = transferPinAttempts.get(deviceKey)?.count ?? 1;
+  const isDeviceLockout = currentCount >= TRANSFER_PIN_MAX_ATTEMPTS;
+  const isLockout = isRoomLockout || isDeviceLockout;
+
+  if (session) {
+    session.violations.push({
+      id: ++session.violationSeq,
+      clientEventId: `pin-${isLockout ? 'lockout' : 'fail'}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      registration_id: 0,
+      studentName: 'Unknown',
+      studentId: 'Unknown',
+      type: isLockout ? 'transfer_pin_lockout' : 'transfer_pin_failed',
+      kind: 'audit',
+      message: isLockout
+        ? `Transfer PIN locked out for device ${deviceKey === 'no-device' ? 'unknown' : '***' + deviceKey.slice(-4)}.`
+        : `Failed transfer PIN attempt from device ${deviceKey === 'no-device' ? 'unknown' : '***' + deviceKey.slice(-4)}.`,
+      attemptRef: null,
+      deviceId: deviceKey !== 'no-device' ? deviceKey : null,
+      violationCount: 0,
+      occurredAt: new Date().toISOString(),
+    });
+
+    // Cap transfer_pin_failed entries in session.violations to the last 50
+    const failedEvents = session.violations.filter((v) => v.type === 'transfer_pin_failed');
+    if (failedEvents.length > 50) {
+      const toRemove = failedEvents.slice(0, failedEvents.length - 50);
+      const removeIds = new Set(toRemove.map((v) => v.id));
+      session.violations = session.violations.filter((v) => !removeIds.has(v.id));
+    }
+    invalidateSnapshot();
+  }
+
+  if (isRoomLockout) {
     return fail(429, 'Too many incorrect transfer PIN attempts in this room. Locked out for 10 minutes.', { error_code: 'PIN_LOCKOUT' });
   }
-  const currentCount = transferPinAttempts.get(deviceKey)?.count ?? 1;
-  if (currentCount >= TRANSFER_PIN_MAX_ATTEMPTS) {
+  if (isDeviceLockout) {
     return fail(429, 'Too many incorrect transfer PIN attempts. Locked out for 10 minutes.', { error_code: 'PIN_LOCKOUT' });
   }
   return null;
@@ -333,6 +373,40 @@ function recordTransferPinFailure(deviceKey: string): JsonResponse | null {
 
 function clearTransferPinDeviceLimit(deviceKey: string): void {
   transferPinAttempts.delete(deviceKey);
+}
+
+function isTransferPinLocked(): boolean {
+  const now = Date.now();
+  if (roomTransferPinAttempts.count >= ROOM_TRANSFER_PIN_MAX_ATTEMPTS && (now - roomTransferPinAttempts.windowStart <= TRANSFER_PIN_WINDOW_MS)) {
+    return true;
+  }
+  for (const bucket of transferPinAttempts.values()) {
+    if (bucket.count >= TRANSFER_PIN_MAX_ATTEMPTS && (now - bucket.windowStart <= TRANSFER_PIN_WINDOW_MS)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function clearTransferPinLockout(): void {
+  transferPinAttempts.clear();
+  roomTransferPinAttempts = { count: 0, windowStart: 0 };
+  if (session) {
+    session.violations.push({
+      id: ++session.violationSeq,
+      clientEventId: `pin-unlock-${Date.now().toString(36)}`,
+      registration_id: 0,
+      studentName: 'Proctor',
+      studentId: 'Proctor',
+      type: 'transfer_pin_lockout_cleared',
+      kind: 'audit',
+      message: 'Proctor cleared transfer PIN lockout.',
+      attemptRef: null,
+      deviceId: null,
+      violationCount: 0,
+      occurredAt: new Date().toISOString(),
+    });
+  }
 }
 
 function peerAuthority(state: PeerSessionState) {
@@ -545,9 +619,9 @@ function studentByToken(token: string): PeerStudentState | null {
 function toLobbyStudent(state: PeerStudentState): LobbyStudent {
   let status = state.status;
 
-  // Keep a short monitoring grace for a missed heartbeat. The attempt itself
-  // remains persisted and recoverable; this only changes the proctor roster.
-  if (status !== 'finished' && status !== 'terminated') {
+  if (state.approvalStatus === 'declined' || status === 'declined') {
+    status = 'declined';
+  } else if (status !== 'finished' && status !== 'terminated') {
     const lastSeen = new Date(state.lastActivityAt).getTime();
     const idleSeconds = (Date.now() - lastSeen) / 1000;
     if (Date.now() - lastSeen > PEER_HEARTBEAT_TIMEOUT_MS) {
@@ -710,6 +784,8 @@ function statusPayload(student: PeerStudentState | null, token?: string) {
       myStatus: 'terminated',
       removed: true,
       removalReason: session.removedStudents[token].reason,
+      violationCount: student?.violationCount ?? 0,
+      violationLimit: clampViolationLimit(session.violationLimit),
       startPhase: 'waiting' as const,
       startSeq: session.startSeq ?? 0,
       serverTime: Date.now(),
@@ -725,6 +801,8 @@ function statusPayload(student: PeerStudentState | null, token?: string) {
       removed: true,
       transferred: true,
       removalReason: 'This examination was moved to another device.',
+      violationCount: student?.violationCount ?? 0,
+      violationLimit: clampViolationLimit(session.violationLimit),
       startPhase: 'waiting' as const,
       startSeq: session.startSeq ?? 0,
       serverTime: Date.now(),
@@ -741,6 +819,8 @@ function statusPayload(student: PeerStudentState | null, token?: string) {
     myStatus: student?.status ?? 'anonymous',
     submissionConfirmed: Boolean(student?.submissionConfirmed && student?.submittedAt),
     submittedAt: student?.submissionConfirmed ? student.submittedAt : null,
+    violationCount: student?.violationCount ?? 0,
+    violationLimit: clampViolationLimit(session.violationLimit),
     startPhase: student?.startPhase ?? 'waiting',
     startSeq: session.startSeq ?? 0,
     serverTime: Date.now(),
@@ -906,7 +986,9 @@ async function buildSnapshot(state: PeerSessionState): Promise<LobbySnapshot> {
       notReadyCount++;
     }
 
-    if (student.status === 'waiting') waiting++;
+    if (student.status === 'declined' || s.approvalStatus === 'declined') {
+      // Declined students are not part of the active examination roster
+    } else if (student.status === 'waiting') waiting++;
     else if (student.status === 'taking_exam') taking++;
     else if (student.status === 'finished') finished++;
     else if (student.status === 'warning') {
@@ -930,7 +1012,10 @@ async function buildSnapshot(state: PeerSessionState): Promise<LobbySnapshot> {
   const absentCount = students.filter((student) => student.attendanceStatus === 'absent').length;
   const notArrivedCount = students.filter((student) => student.attendanceStatus === 'not_arrived').length;
   const connectedCount = Object.values(state.students)
-    .filter((student) => toLobbyStudent(student).status !== 'disconnected').length;
+    .filter((student) => {
+      const lobbyS = toLobbyStudent(student);
+      return lobbyS.status !== 'disconnected' && lobbyS.status !== 'declined';
+    }).length;
 
   _cachedSnapshot = {
     schedule: resolved?.schedule as LobbySnapshot['schedule'],
@@ -971,8 +1056,15 @@ async function buildSnapshot(state: PeerSessionState): Promise<LobbySnapshot> {
     warningCount: warning,
     terminatedCount: terminated,
     disconnectedCount: disconnected,
-    violationsDetected: state.violations.length,
-    recentViolations: state.violations.slice(-20).reverse(),
+    violationsDetected: state.violations.filter(
+      (v) => v.kind !== 'audit' && COUNTED_VIOLATION_TYPES.has(v.type),
+    ).length,
+    violationLimit: clampViolationLimit(state.violationLimit),
+    recentViolations: state.violations
+      .filter((v) => v.kind !== 'audit' && COUNTED_VIOLATION_TYPES.has(v.type))
+      .slice(-20)
+      .reverse(),
+    transferPinLocked: isTransferPinLocked(),
     students,
     can_control: true,
     is_owner: true,
@@ -1319,13 +1411,27 @@ function registerRoutes(mod: HttpServerModule) {
       const now = new Date();
       let grantStudent: PeerStudentState | null = null;
       for (const s of Object.values(session.students)) {
-        if (
+        const hasActiveGrant = Boolean(
           s.transferGrant &&
           !s.transferGrant.used &&
           s.transferGrant.pin === reconnectPin &&
           new Date(s.transferGrant.expiresAt) > now
-        ) {
+        );
+        const hasActiveReconnectCode = Boolean(
+          s.reconnectCode &&
+          s.reconnectCode === reconnectPin &&
+          (!s.reconnectCodeExpiresAt || new Date(s.reconnectCodeExpiresAt) > now)
+        );
+        if (hasActiveGrant || hasActiveReconnectCode) {
           grantStudent = s;
+          if (!grantStudent.transferGrant || grantStudent.transferGrant.pin !== reconnectPin) {
+            grantStudent.transferGrant = {
+              pin: reconnectPin,
+              expiresAt: s.reconnectCodeExpiresAt || new Date(Date.now() + 15 * 60_000).toISOString(),
+              used: false,
+              failedAttempts: 0,
+            };
+          }
           break;
         }
       }
@@ -1335,12 +1441,14 @@ function registerRoutes(mod: HttpServerModule) {
         if (lockoutError) return lockoutError;
 
         for (const s of Object.values(session.students)) {
-          if (s.transferGrant && s.transferGrant.pin === reconnectPin) {
-            s.transferGrant.failedAttempts = (s.transferGrant.failedAttempts || 0) + 1;
-            if (s.transferGrant.used) {
+          const matchGrant = s.transferGrant && s.transferGrant.pin === reconnectPin;
+          const matchCode = s.reconnectCode && s.reconnectCode === reconnectPin;
+          if (matchGrant || matchCode) {
+            if (s.transferGrant?.used) {
               return fail(403, 'This transfer PIN has already been used.');
             }
-            if (new Date(s.transferGrant.expiresAt) <= now) {
+            const exp = s.transferGrant?.expiresAt || s.reconnectCodeExpiresAt;
+            if (exp && new Date(exp) <= now) {
               return fail(403, 'This transfer PIN has expired. Ask the proctor for a new PIN.');
             }
           }
@@ -1451,6 +1559,16 @@ function registerRoutes(mod: HttpServerModule) {
       });
     }
 
+    if (
+      existing &&
+      existing.approvalStatus === 'approved' &&
+      existing.deviceId &&
+      providedDeviceId &&
+      existing.deviceId !== providedDeviceId
+    ) {
+      return fail(403, 'This approved examination attempt belongs to another device. Use the saved reconnect flow and PIN to continue.');
+    }
+
     // Check if another student / device is already active in the lobby with this passkey
     if (
       existing &&
@@ -1518,13 +1636,27 @@ function registerRoutes(mod: HttpServerModule) {
       const now = new Date();
       let grantStudent: PeerStudentState | null = null;
       for (const s of Object.values(session.students)) {
-        if (
+        const hasActiveGrant = Boolean(
           s.transferGrant &&
           !s.transferGrant.used &&
           s.transferGrant.pin === reconnectPin &&
           new Date(s.transferGrant.expiresAt) > now
-        ) {
+        );
+        const hasActiveReconnectCode = Boolean(
+          s.reconnectCode &&
+          s.reconnectCode === reconnectPin &&
+          (!s.reconnectCodeExpiresAt || new Date(s.reconnectCodeExpiresAt) > now)
+        );
+        if (hasActiveGrant || hasActiveReconnectCode) {
           grantStudent = s;
+          if (!grantStudent.transferGrant || grantStudent.transferGrant.pin !== reconnectPin) {
+            grantStudent.transferGrant = {
+              pin: reconnectPin,
+              expiresAt: s.reconnectCodeExpiresAt || new Date(Date.now() + 15 * 60_000).toISOString(),
+              used: false,
+              failedAttempts: 0,
+            };
+          }
           break;
         }
       }
@@ -1533,12 +1665,14 @@ function registerRoutes(mod: HttpServerModule) {
         if (lockoutError) return lockoutError;
 
         for (const s of Object.values(session.students)) {
-          if (s.transferGrant && s.transferGrant.pin === reconnectPin) {
-            s.transferGrant.failedAttempts = (s.transferGrant.failedAttempts || 0) + 1;
-            if (s.transferGrant.used) {
+          const matchGrant = s.transferGrant && s.transferGrant.pin === reconnectPin;
+          const matchCode = s.reconnectCode && s.reconnectCode === reconnectPin;
+          if (matchGrant || matchCode) {
+            if (s.transferGrant?.used) {
               return fail(403, 'This transfer PIN has already been used.');
             }
-            if (new Date(s.transferGrant.expiresAt) <= now) {
+            const exp = s.transferGrant?.expiresAt || s.reconnectCodeExpiresAt;
+            if (exp && new Date(exp) <= now) {
               return fail(403, 'This transfer PIN has expired. Ask the proctor for a new PIN.');
             }
           }
@@ -1641,11 +1775,12 @@ function registerRoutes(mod: HttpServerModule) {
             }
           : undefined;
       })(),
-      violationLimit: 0,
+      violationLimit: clampViolationLimit(session.violationLimit),
       packageHash,
       packageVersion: pack.pack_version || 1,
       examinationSettings: {
         ...(pack.examination_settings ?? {}),
+        max_violations: clampViolationLimit(session.violationLimit),
         shuffle_answers: pack.examination_settings?.shuffle_answers ?? false,
       },
     });
@@ -1687,8 +1822,11 @@ function registerRoutes(mod: HttpServerModule) {
       if (tokenStudent.submittedAt || tokenStudent.status === 'finished') {
         return fail(403, 'Examination Already Completed: This examination has already been submitted. Multiple attempts are not permitted.');
       }
-      if (tokenStudent.deviceId && providedDeviceId && tokenStudent.deviceId !== providedDeviceId) {
-        return fail(403, 'This approved examination attempt belongs to another device. Use the saved reconnect flow and PIN to continue.');
+      if (tokenStudent.deviceId && (!providedDeviceId || tokenStudent.deviceId !== providedDeviceId)) {
+        return fail(403, 'This approved examination attempt belongs to another device. Use the saved reconnect flow and PIN to continue.', {
+          error_code: 'DEVICE_MISMATCH',
+          code: 'DEVICE_MISMATCH',
+        });
       }
 
       const now = new Date().toISOString();
@@ -1730,13 +1868,27 @@ function registerRoutes(mod: HttpServerModule) {
       const now = new Date();
       let grantStudent: PeerStudentState | null = null;
       for (const s of Object.values(session.students)) {
-        if (
+        const hasActiveGrant = Boolean(
           s.transferGrant &&
           !s.transferGrant.used &&
           s.transferGrant.pin === reconnectPin &&
           new Date(s.transferGrant.expiresAt) > now
-        ) {
+        );
+        const hasActiveReconnectCode = Boolean(
+          s.reconnectCode &&
+          s.reconnectCode === reconnectPin &&
+          (!s.reconnectCodeExpiresAt || new Date(s.reconnectCodeExpiresAt) > now)
+        );
+        if (hasActiveGrant || hasActiveReconnectCode) {
           grantStudent = s;
+          if (!grantStudent.transferGrant || grantStudent.transferGrant.pin !== reconnectPin) {
+            grantStudent.transferGrant = {
+              pin: reconnectPin,
+              expiresAt: s.reconnectCodeExpiresAt || new Date(Date.now() + 15 * 60_000).toISOString(),
+              used: false,
+              failedAttempts: 0,
+            };
+          }
           break;
         }
       }
@@ -1747,12 +1899,14 @@ function registerRoutes(mod: HttpServerModule) {
 
         // Check if the PIN exists but is expired or already used
         for (const s of Object.values(session.students)) {
-          if (s.transferGrant && s.transferGrant.pin === reconnectPin) {
-            s.transferGrant.failedAttempts = (s.transferGrant.failedAttempts || 0) + 1;
-            if (s.transferGrant.used) {
+          const matchGrant = s.transferGrant && s.transferGrant.pin === reconnectPin;
+          const matchCode = s.reconnectCode && s.reconnectCode === reconnectPin;
+          if (matchGrant || matchCode) {
+            if (s.transferGrant?.used) {
               return fail(403, 'This transfer PIN has already been used.');
             }
-            if (new Date(s.transferGrant.expiresAt) <= now) {
+            const exp = s.transferGrant?.expiresAt || s.reconnectCodeExpiresAt;
+            if (exp && new Date(exp) <= now) {
               return fail(403, 'This transfer PIN has expired. Ask the proctor for a new PIN.');
             }
           }
@@ -1769,6 +1923,8 @@ function registerRoutes(mod: HttpServerModule) {
 
       // ── Mark grant as used immediately (single-use). ──
       grantStudent.transferGrant!.used = true;
+      grantStudent.reconnectCode = null;
+      grantStudent.reconnectCodeExpiresAt = null;
 
       // ── Invalidate old token so the old phone can no longer authenticate. ──
       const oldToken = grantStudent.token;
@@ -1796,6 +1952,7 @@ function registerRoutes(mod: HttpServerModule) {
       if (grantStudent.status === 'disconnected' || grantStudent.status === 'taking_exam') {
         grantStudent.status = 'waiting';
       }
+      grantStudent.pendingTransferPersist = true;
       // Keep startPhase so the student goes straight back to exam if proctor approves
       // during in_progress. Keep answers, flags, deadline, order, choiceMaps intact.
 
@@ -1807,6 +1964,7 @@ function registerRoutes(mod: HttpServerModule) {
         studentName: grantStudent.fullName,
         studentId: grantStudent.applicantCode,
         type: 'device_transferred',
+        kind: 'audit',
         message: `Device transferred from ${previousDeviceId ? '***' + previousDeviceId.slice(-4) : 'unknown'} to ${providedDeviceId ? '***' + providedDeviceId.slice(-4) : 'unknown'}`,
         attemptRef: null,
         deviceId: providedDeviceId || null,
@@ -2050,7 +2208,12 @@ function registerRoutes(mod: HttpServerModule) {
     const params = parseParams(request);
     const token = params.participation_token ?? '';
     if (token && session.removedStudents?.[token]) {
-      return fail(403, 'You have been removed from this examination session.');
+      const removedInfo = session.removedStudents[token];
+      const isDeclined = removedInfo.reason.toLowerCase().includes('declined');
+      return fail(403, isDeclined ? 'Your admission request was declined by the proctor.' : 'You have been removed from this examination session.', {
+        error_code: isDeclined ? 'ADMISSION_DECLINED' : 'STUDENT_REMOVED',
+        code: isDeclined ? 'ADMISSION_DECLINED' : 'STUDENT_REMOVED',
+      });
     }
     if (token && session.transferredTokens?.[token]) {
       return fail(403, 'This examination was moved to another device.', { error_code: 'DEVICE_TRANSFERRED' });
@@ -2060,6 +2223,12 @@ function registerRoutes(mod: HttpServerModule) {
     if (!student) {
       console.warn(`[SERVER] Token not found: ${token.slice(0, 10)}...`);
       return fail(403, 'You are no longer joined to this examination.');
+    }
+    if (student.approvalStatus === 'declined' || student.status === 'declined') {
+      return fail(403, 'Your admission request was declined by the proctor.', {
+        error_code: 'ADMISSION_DECLINED',
+        code: 'ADMISSION_DECLINED',
+      });
     }
     const roomFailure = await enforceStudentRoom(session, student);
     if (roomFailure) return roomFailure;
@@ -2117,12 +2286,23 @@ function registerRoutes(mod: HttpServerModule) {
   secureRoute(p('/questions'), 'GET', async (request) => {
     if (!session) return fail(503, 'No examination is open on the proctor phone.');
     const params = parseParams(request);
-    const token = params.participation_token ?? '';
+    const token = params.participation_token ?? parseBody(request.body).participation_token ?? '';
     if (token && session.transferredTokens?.[token]) {
       return fail(403, 'This examination was moved to another device.', { error_code: 'DEVICE_TRANSFERRED' });
     }
+    if (token && session.removedStudents?.[token]) {
+      const removedInfo = session.removedStudents[token];
+      const isDeclined = removedInfo.reason.toLowerCase().includes('declined');
+      return fail(403, isDeclined ? 'Your admission request was declined by the proctor.' : 'You have been removed from this examination session.', {
+        error_code: isDeclined ? 'ADMISSION_DECLINED' : 'STUDENT_REMOVED',
+        code: isDeclined ? 'ADMISSION_DECLINED' : 'STUDENT_REMOVED',
+      });
+    }
     const student = studentByToken(token);
     if (!student) return fail(404, 'You are no longer joined to this examination.');
+    if (student.approvalStatus === 'declined' || student.status === 'declined') {
+      return fail(403, 'Your admission request was declined by the proctor.');
+    }
     const roomFailure = await enforceStudentRoom(session, student);
     if (roomFailure) return roomFailure;
     if (student.submittedAt || student.status === 'finished') {
@@ -2153,7 +2333,7 @@ function registerRoutes(mod: HttpServerModule) {
     return ok({
       questions: outgoing,
       durationMinutes: session.durationMinutes,
-      violationLimit: 0,
+      violationLimit: clampViolationLimit(session.violationLimit),
       answers: student.answers,
       flags: student.flags ?? {},
       currentIndex: student.currentIndex ?? 0,
@@ -2175,8 +2355,19 @@ function registerRoutes(mod: HttpServerModule) {
     if (token && session.transferredTokens?.[token]) {
       return fail(403, 'This examination was moved to another device.', { error_code: 'DEVICE_TRANSFERRED' });
     }
+    if (token && session.removedStudents?.[token]) {
+      const removedInfo = session.removedStudents[token];
+      const isDeclined = removedInfo.reason.toLowerCase().includes('declined');
+      return fail(403, isDeclined ? 'Your admission request was declined by the proctor.' : 'You have been removed from this examination session.', {
+        error_code: isDeclined ? 'ADMISSION_DECLINED' : 'STUDENT_REMOVED',
+        code: isDeclined ? 'ADMISSION_DECLINED' : 'STUDENT_REMOVED',
+      });
+    }
     const student = studentByToken(token);
     if (!student) return fail(404, 'You are no longer joined to this examination.');
+    if (student.approvalStatus === 'declined' || student.status === 'declined') {
+      return fail(403, 'Your admission request was declined by the proctor.');
+    }
     const roomFailure = await enforceStudentRoom(session, student);
     if (roomFailure) return roomFailure;
     if (student.submittedAt || student.status === 'finished') {
@@ -2199,7 +2390,7 @@ function registerRoutes(mod: HttpServerModule) {
     return ok({
       questions: outgoing,
       durationMinutes: session.durationMinutes,
-      violationLimit: 0,
+      violationLimit: clampViolationLimit(session.violationLimit),
       answers: student.answers,
       flags: student.flags ?? {},
       currentIndex: student.currentIndex ?? 0,
@@ -2221,8 +2412,19 @@ function registerRoutes(mod: HttpServerModule) {
     if (token && session.transferredTokens?.[token]) {
       return fail(403, 'This examination was moved to another device.', { error_code: 'DEVICE_TRANSFERRED' });
     }
+    if (token && session.removedStudents?.[token]) {
+      const removedInfo = session.removedStudents[token];
+      const isDeclined = removedInfo.reason.toLowerCase().includes('declined');
+      return fail(403, isDeclined ? 'Your admission request was declined by the proctor.' : 'You have been removed from this examination session.', {
+        error_code: isDeclined ? 'ADMISSION_DECLINED' : 'STUDENT_REMOVED',
+        code: isDeclined ? 'ADMISSION_DECLINED' : 'STUDENT_REMOVED',
+      });
+    }
     const student = studentByToken(token);
     if (!student) return fail(404, 'You are no longer joined to this examination.');
+    if (student.approvalStatus === 'declined' || student.status === 'declined') {
+      return fail(403, 'Your admission request was declined by the proctor.');
+    }
     const roomFailure = await enforceStudentRoom(session, student);
     if (roomFailure) return roomFailure;
     if (student.submittedAt || student.status === 'finished') {
@@ -2276,9 +2478,17 @@ function registerRoutes(mod: HttpServerModule) {
     }
     student.answersUpdatedAt = checkpoint.savedAt ?? new Date().toISOString();
     student.lastActivityAt = new Date().toISOString();
-    invalidateSnapshot();
-    scheduleCoalescedPersist();
-    notify();
+    const isFirstAnswersAfterTransfer = Boolean(student.pendingTransferPersist);
+    if (isFirstAnswersAfterTransfer) {
+      student.pendingTransferPersist = false;
+      invalidateSnapshot();
+      await forcePersist();
+      notify();
+    } else {
+      invalidateSnapshot();
+      scheduleCoalescedPersist();
+      notify();
+    }
 
     return ok({ saved: Object.keys(student.answers).length });
   });
@@ -2290,8 +2500,19 @@ function registerRoutes(mod: HttpServerModule) {
     if (token && session.transferredTokens?.[token]) {
       return fail(403, 'This examination was moved to another device.', { error_code: 'DEVICE_TRANSFERRED' });
     }
+    if (token && session.removedStudents?.[token]) {
+      const removedInfo = session.removedStudents[token];
+      const isDeclined = removedInfo.reason.toLowerCase().includes('declined');
+      return fail(403, isDeclined ? 'Your admission request was declined by the proctor.' : 'You have been removed from this examination session.', {
+        error_code: isDeclined ? 'ADMISSION_DECLINED' : 'STUDENT_REMOVED',
+        code: isDeclined ? 'ADMISSION_DECLINED' : 'STUDENT_REMOVED',
+      });
+    }
     const student = studentByToken(token);
     if (!student) return fail(404, 'You are no longer joined to this examination.');
+    if (student.approvalStatus === 'declined' || student.status === 'declined') {
+      return fail(403, 'Your admission request was declined by the proctor.');
+    }
 
     if (body.choice_maps && typeof body.choice_maps === 'object' && (!student.choiceMaps || Object.keys(student.choiceMaps).length === 0)) {
       student.choiceMaps = body.choice_maps as Record<string, ChoiceDisplayMap>;
@@ -2400,7 +2621,7 @@ function registerRoutes(mod: HttpServerModule) {
       applicant_code: student.applicantCode.trim(),
       examination_schedule_id: numericScheduleId,
       examination_room_id: session.roomId,
-      question_bank_id: pack.active_question_bank_id ?? null,
+      question_bank_id: resolvePackQuestionBankId(pack),
       applicant_name: student.fullName,
       attendance_status: 'present',
       exam_set: assignedExamSet,
@@ -2455,19 +2676,7 @@ function registerRoutes(mod: HttpServerModule) {
     const rawMessage = body.message;
     const rawAttemptRef = body.attempt_ref;
     const rawDeviceId = body.device_id;
-    const validTypes = new Set([
-      'app_background',
-      'app_inactive',
-      'app_blur',
-      'screen_lock',
-      'screenshot',
-      'screen_recording',
-      'leave_attempt',
-      'kiosk_lock_failed',
-      'lock_task_state_lost',
-      'app_exit_during_lock',
-      'guided_access_lost',
-    ]);
+    const validTypes = COUNTED_VIOLATION_TYPES;
     if (
       !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(clientEventId) ||
       !validTypes.has(type) ||
@@ -2512,6 +2721,7 @@ function registerRoutes(mod: HttpServerModule) {
       studentName: student.fullName,
       studentId: student.applicantCode,
       type,
+      kind: 'violation',
       message,
       attemptRef,
       deviceId: providedDeviceId || student.deviceId || null,
@@ -2540,7 +2750,12 @@ function registerRoutes(mod: HttpServerModule) {
     const token = String(body.participation_token ?? '');
     const providedDeviceId = String(body.device_id ?? '').trim();
     if (token && session.removedStudents?.[token]) {
-      return fail(403, 'You have been removed from this examination session.');
+      const removedInfo = session.removedStudents[token];
+      const isDeclined = removedInfo.reason.toLowerCase().includes('declined');
+      return fail(403, isDeclined ? 'Your admission request was declined by the proctor.' : 'You have been removed from this examination session.', {
+        error_code: isDeclined ? 'ADMISSION_DECLINED' : 'STUDENT_REMOVED',
+        code: isDeclined ? 'ADMISSION_DECLINED' : 'STUDENT_REMOVED',
+      });
     }
     if (token && session.transferredTokens?.[token]) {
       return fail(403, 'This examination was moved to another device.', { error_code: 'DEVICE_TRANSFERRED' });
@@ -2571,6 +2786,12 @@ function registerRoutes(mod: HttpServerModule) {
     }
     if (student.status === 'terminated' && !student.submissionConfirmed) {
       return fail(403, 'You have been removed from this examination session.');
+    }
+    if ((student.status === 'declined' || student.approvalStatus === 'declined') && !student.submissionConfirmed) {
+      return fail(403, 'Your admission request was declined by the proctor.', {
+        error_code: 'ADMISSION_DECLINED',
+        code: 'ADMISSION_DECLINED',
+      });
     }
     const heartbeatNow = new Date().toISOString();
     // A valid heartbeat from the original device is enough to resume the
@@ -2643,6 +2864,8 @@ function registerRoutes(mod: HttpServerModule) {
       startSeq: session.startSeq ?? 0,
       myStatus: student.status,
       approvalStatus: student.approvalStatus ?? 'approved',
+      violationCount: student.violationCount,
+      violationLimit: clampViolationLimit(session.violationLimit),
       serverTime: serverNow,
       startedAt: session.startedAt,
       endsAt: effectiveEndsAt,
@@ -2692,6 +2915,13 @@ function registerRoutes(mod: HttpServerModule) {
 
     student.reconnectCode = pin;
     student.reconnectCodeExpiresAt = expiresAt;
+    student.transferGrant = {
+      pin,
+      expiresAt,
+      used: false,
+      failedAttempts: 0,
+    };
+    clearTransferPinLockout();
 
     console.log('[SERVER] Issued reconnect PIN for a participation.');
 
@@ -2728,6 +2958,12 @@ function registerRoutes(mod: HttpServerModule) {
     }
   });
 
+  secureRoute(p('/clear-transfer-lockout'), 'POST', async () => {
+    if (!session) return fail(503, 'No examination is open on the proctor phone.');
+    const snap = await PeerExamServer.clearTransferPinLockout();
+    return ok({ success: true, lobby: snap });
+  });
+
   secureRoute(p('/reconnect'), 'POST', async (request) => {
     if (!session) return fail(503, 'No examination is open on the proctor phone.');
     const body = parseBody(request.body);
@@ -2754,6 +2990,9 @@ function registerRoutes(mod: HttpServerModule) {
     // Clear PIN and resume status
     student.reconnectCode = null;
     student.reconnectCodeExpiresAt = null;
+    if (student.transferGrant) {
+      student.transferGrant.used = true;
+    }
     student.lastActivityAt = now;
     if (student.status === 'disconnected') {
       student.status = 'taking_exam';
@@ -3014,11 +3253,15 @@ export const PeerExamServer = {
       if (!saved) return false;
       session = saved;
       delete (session as PeerSessionState & { hostIp?: string | null }).hostIp;
+      session.violationLimit = clampViolationLimit(session.violationLimit);
       session.startSeq = Number(session.startSeq ?? (session.status === 'in_progress' ? 1 : 0));
       // Keep the values captured when the room started. In particular, the
       // timer is derived from the original startedAt + durationMinutes.
       session.students = session.students ?? {};
       session.violations = session.violations ?? [];
+      session.violations = session.violations.filter(
+        (violation) => violation.kind === 'audit' || COUNTED_VIOLATION_TYPES.has(violation.type),
+      );
       session.violationSeq = Math.max(
         Number(session.violationSeq ?? 0),
         ...session.violations.map((violation) => Number(violation.id) || 0),
@@ -3027,6 +3270,12 @@ export const PeerExamServer = {
         Object.values(session.students).map((student) => [student.token, student.registrationId]),
       );
       for (const student of Object.values(session.students || {})) {
+        student.violationCount = session.violations.filter(
+          (violation) =>
+            violation.kind !== 'audit' &&
+            COUNTED_VIOLATION_TYPES.has(violation.type) &&
+            violation.registration_id === student.registrationId,
+        ).length;
         student.answers = student.answers ?? {};
         student.flags = student.flags ?? {};
         student.currentIndex = Number.isInteger(student.currentIndex) ? student.currentIndex : 0;
@@ -3292,6 +3541,10 @@ export const PeerExamServer = {
 
     if (reopening && session) {
       session.startSeq = Number(session.startSeq ?? 0);
+      session.violationLimit = resolveRoomViolationLimit(
+        pack.examination_settings?.max_violations,
+        session.violationLimit,
+      );
       if (session.status === 'lobby_open') {
         session.durationMinutes =
           pack.examination_settings?.duration_minutes ?? session.durationMinutes;
@@ -3309,7 +3562,7 @@ export const PeerExamServer = {
         startedAt: null,
         endedAt: null,
         durationMinutes: pack.examination_settings?.duration_minutes ?? 60,
-        violationLimit: 0,
+        violationLimit: resolveRoomViolationLimit(pack.examination_settings?.max_violations),
         students: {},
         tokenMap: {},
         violations: [],
@@ -3495,7 +3748,7 @@ export const PeerExamServer = {
           applicant_code: student.applicantCode.trim(),
           examination_schedule_id: numericScheduleId,
           examination_room_id: session.roomId,
-          question_bank_id: pack.active_question_bank_id ?? null,
+          question_bank_id: resolvePackQuestionBankId(pack),
           applicant_name: student.fullName,
           attendance_status: 'present',
           exam_set: assignedExamSet,
@@ -3573,6 +3826,62 @@ export const PeerExamServer = {
     student.approvedAt = approvalStatus === 'approved' ? now : null;
     student.declinedAt = approvalStatus === 'declined' ? now : null;
     student.lastActivityAt = now;
+
+    if (approvalStatus === 'declined') {
+      student.status = 'declined';
+      if (student.token) {
+        if (!session.removedStudents) session.removedStudents = {};
+        session.removedStudents[student.token] = {
+          registrationId: student.registrationId,
+          reason: isTransferred ? 'Device transfer declined by proctor' : 'Admission request declined by proctor',
+          removedAt: now,
+        };
+        if (session.tokenMap) {
+          delete session.tokenMap[student.token];
+        }
+      }
+    }
+
+    if (isTransferred) {
+      // A device transfer during an active examination keeps the existing
+      // attempt. Once approved, restore its actual phase instead of putting
+      // an applicant who already entered the exam back in the waiting queue.
+      if (approvalStatus === 'approved' && session.status === 'in_progress' && student.startPhase === 'entered') {
+        student.status = 'taking_exam';
+      } else if (approvalStatus === 'approved' && student.status === 'disconnected') {
+        student.status = 'waiting';
+      }
+      session.violations.push({
+        id: ++session.violationSeq,
+        clientEventId: `transfer-${approvalStatus}-${student.registrationId}-${Date.now().toString(36)}`,
+        registration_id: student.registrationId,
+        studentName: student.fullName,
+        studentId: student.applicantCode,
+        type: approvalStatus === 'approved' ? 'transfer_approved' : 'transfer_declined',
+        kind: 'audit',
+        message: `Proctor ${approvalStatus} device transfer for ${student.fullName}.`,
+        attemptRef: null,
+        deviceId: student.deviceId || null,
+        violationCount: student.violationCount, // NOT incremented
+        occurredAt: now,
+      });
+    } else if (approvalStatus === 'declined') {
+      session.violations.push({
+        id: ++session.violationSeq,
+        clientEventId: `admission-declined-${student.registrationId}-${Date.now().toString(36)}`,
+        registration_id: student.registrationId,
+        studentName: student.fullName,
+        studentId: student.applicantCode,
+        type: 'admission_declined',
+        kind: 'audit',
+        message: `Proctor declined admission request for ${student.fullName}.`,
+        attemptRef: null,
+        deviceId: student.deviceId || null,
+        violationCount: student.violationCount,
+        occurredAt: now,
+      });
+    }
+
     invalidateSnapshot();
     await forcePersist();
     notify();
@@ -3594,6 +3903,13 @@ export const PeerExamServer = {
 
     student.reconnectCode = pin;
     student.reconnectCodeExpiresAt = expiresAt;
+    student.transferGrant = {
+      pin,
+      expiresAt,
+      used: false,
+      failedAttempts: 0,
+    };
+    clearTransferPinLockout();
 
     await forcePersist();
     notify();
@@ -3626,6 +3942,9 @@ export const PeerExamServer = {
       if (s.transferGrant && !s.transferGrant.used && new Date(s.transferGrant.expiresAt) > now) {
         activePins.add(s.transferGrant.pin);
       }
+      if (s.reconnectCode && (!s.reconnectCodeExpiresAt || new Date(s.reconnectCodeExpiresAt) > now)) {
+        activePins.add(s.reconnectCode);
+      }
     }
 
     // Generate a unique 6-digit PIN using crypto random bytes.
@@ -3641,8 +3960,28 @@ export const PeerExamServer = {
 
     const expiresAt = new Date(Date.now() + 10 * 60_000).toISOString(); // 10 minutes
 
-    // Issuing a new PIN invalidates any previous unused PIN for this student.
+    const isRegen = Boolean(student.transferGrant && !student.transferGrant.used);
     student.transferGrant = { pin, expiresAt, used: false, failedAttempts: 0 };
+    student.reconnectCode = pin;
+    student.reconnectCodeExpiresAt = expiresAt;
+    clearTransferPinLockout();
+
+    session.violations.push({
+      id: ++session.violationSeq,
+      clientEventId: `grant-${student.registrationId}-${Date.now().toString(36)}`,
+      registration_id: student.registrationId,
+      studentName: student.fullName,
+      studentId: student.applicantCode,
+      type: isRegen ? 'transfer_grant_regenerated' : 'transfer_grant_created',
+      kind: 'audit',
+      message: isRegen
+        ? `Proctor regenerated transfer PIN for ${student.fullName}.`
+        : `Proctor issued transfer PIN for ${student.fullName}.`,
+      attemptRef: null,
+      deviceId: student.deviceId || null,
+      violationCount: student.violationCount, // NOT incremented
+      occurredAt: now.toISOString(),
+    });
 
     console.log('[SERVER] Issued device-transfer PIN for a student.');
 
@@ -3784,6 +4123,14 @@ export const PeerExamServer = {
     await persist();
     notify();
   },
+
+  async clearTransferPinLockout(): Promise<LobbySnapshot | null> {
+    clearTransferPinLockout();
+    invalidateSnapshot();
+    await forcePersist();
+    notify();
+    return session ? buildSnapshot(session) : null;
+  },
 };
 
 export const __peerTestHarness =
@@ -3823,5 +4170,13 @@ export const __peerTestHarness =
         checkTransferPinRateLimit,
         recordTransferPinFailure,
         clearTransferPinDeviceLimit,
+        isTransferPinLocked,
+        clearTransferPinLockout,
+        getCoalescedPersistDelay: (startedAt?: number, currentTime?: number) => {
+          const now = currentTime ?? Date.now();
+          const start = startedAt ?? coalescedPersistStartedAt;
+          return Math.max(0, Math.min(700, 2000 - (now - (start || now))));
+        },
+        forcePersist,
       }
     : undefined;

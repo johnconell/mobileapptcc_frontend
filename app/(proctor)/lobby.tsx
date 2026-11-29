@@ -31,6 +31,7 @@ import { startProctorHostIpSync } from '@/features/monitoring/services/proctorHo
 import { useLobbyStore } from '@/features/lobby/stores/lobbyStore';
 import { useProctorStore } from '@/features/proctors/stores/proctorStore';
 import { useAppTheme } from '@/shared/hooks/useAppTheme';
+import { DEFAULT_MAX_VIOLATIONS } from '@/shared/utils/violationLimit';
 import { colors } from '@/shared/theme';
 import type { LobbyStudent } from '@/shared/types';
 import { safeBack } from '@/shared/utils';
@@ -62,6 +63,7 @@ import {
   Clock,
   MapPin,
   DoorOpen,
+  ShieldAlert,
 } from 'lucide-react-native';
 
 type PressableBoxProps = Omit<PressableProps, 'style'> & { style?: StyleProp<ViewStyle> };
@@ -309,8 +311,7 @@ function ProctorLobbyContent() {
   ) => {
     try {
       const snapshot = await LobbyRepository.setStudentApproval(student.id, approvalStatus);
-      const updated = snapshot?.students.find((entry) => entry.id === student.id);
-      if (updated) setSelected(updated);
+      setSelected(null);
       if (snapshot) {
         setSnapshot(snapshot);
       }
@@ -942,23 +943,47 @@ function ProctorLobbyContent() {
     [lobby?.students],
   );
   const waitingStudents = useMemo(
-    () => studentsList.filter((s) => s.status === 'waiting' || s.status === 'connected'),
+    () =>
+      studentsList.filter(
+        (s) =>
+          (s.status === 'waiting' || s.status === 'connected') &&
+          s.approvalStatus !== 'declined',
+      ),
     [studentsList],
   );
   const takingStudents = useMemo(
-    () => studentsList.filter((s) => s.status === 'taking_exam' || s.status === 'warning'),
+    () =>
+      studentsList.filter(
+        (s) =>
+          (s.status === 'taking_exam' || s.status === 'warning') &&
+          s.approvalStatus !== 'declined',
+      ),
     [studentsList],
   );
   const completedStudents = useMemo(
-    () => studentsList.filter((s) => s.status === 'finished'),
+    () =>
+      studentsList.filter(
+        (s) =>
+          s.status === 'finished' &&
+          s.approvalStatus !== 'declined',
+      ),
     [studentsList],
   );
   const disconnectedStudents = useMemo(
-    () => studentsList.filter((s) => s.status === 'disconnected'),
+    () =>
+      studentsList.filter(
+        (s) =>
+          s.status === 'disconnected' &&
+          s.approvalStatus !== 'declined',
+      ),
     [studentsList],
   );
   const pendingApprovalCount = useMemo(
-    () => studentsList.filter((student) => student.approvalStatus === 'pending').length,
+    () =>
+      studentsList.filter(
+        (student) =>
+          student.approvalStatus === 'pending' && student.status !== 'declined',
+      ).length,
     [studentsList],
   );
   const searchableExamSetStudents = useMemo(() => {
@@ -1654,6 +1679,58 @@ function ProctorLobbyContent() {
                   </Text>
                 </View>
               ) : null}
+              {lobby.transferPinLocked ? (
+                <View
+                  accessibilityRole="alert"
+                  style={{
+                    marginTop: 12,
+                    padding: 12,
+                    borderRadius: 10,
+                    borderWidth: 1,
+                    borderColor: '#B54708',
+                    backgroundColor: '#FFF4E5',
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 9,
+                  }}
+                >
+                  <AlertTriangle size={18} color="#B54708" />
+                  <View style={{ flex: 1 }}>
+                    <Text style={{ color: '#663C00', fontSize: 13, fontWeight: '600' }}>
+                      PIN Attempts Locked
+                    </Text>
+                    <Text style={{ color: '#663C00', fontSize: 12, lineHeight: 16 }}>
+                      Transfer PIN attempts are temporarily locked due to excessive failed attempts.
+                    </Text>
+                  </View>
+                  <PressableBox
+                    accessibilityRole="button"
+                    accessibilityLabel="Unlock PIN attempts"
+                    onPress={async () => {
+                      setBusy(true);
+                      try {
+                        await LobbyRepository.clearTransferPinLockout();
+                        await refresh();
+                        Alert.alert('PIN Lockout Cleared', 'Students may now retry entering reconnection PINs.');
+                      } catch (error) {
+                        Alert.alert('Unable to clear lockout', userFacingError(error, 'Could not reset PIN lockout.'));
+                      } finally {
+                        setBusy(false);
+                      }
+                    }}
+                    style={{
+                      paddingVertical: 6,
+                      paddingHorizontal: 10,
+                      borderRadius: 6,
+                      backgroundColor: '#B54708',
+                    }}
+                  >
+                    <Text style={{ color: '#FFFFFF', fontSize: 12, fontWeight: '600' }}>
+                      Unlock PINs
+                    </Text>
+                  </PressableBox>
+                </View>
+              ) : null}
               <Button
                 title={lobby.emergencySuspended ? 'Resume after emergency' : 'Emergency suspension'}
                 variant={lobby.emergencySuspended ? 'outline' : 'danger'}
@@ -1838,13 +1915,11 @@ function ProctorLobbyContent() {
                 })}
               </View>
 
-              {/* Security evidence continues to be recorded and synced, but is
-                  intentionally not displayed in the proctor lobby. */}
-              {/* <View style={styles.incidentCard}>
+              <View style={styles.incidentCard}>
                 <View style={styles.incidentHeader}>
                   <ShieldAlert size={18} color={LOBBY.danger} />
                   <Text style={styles.incidentTitle} maxFontSizeMultiplier={1.2}>
-                    Security incidents ({lobby.violationsDetected})
+                    Security incidents ({lobby.violationsDetected}) · Maximum {lobby.violationLimit ?? DEFAULT_MAX_VIOLATIONS} per examinee
                   </Text>
                 </View>
                 <Text style={styles.incidentNote} maxFontSizeMultiplier={1.15}>
@@ -1854,7 +1929,7 @@ function ProctorLobbyContent() {
                   <View key={incident.id} style={styles.incidentRow}>
                     <View style={styles.incidentText}>
                       <Text style={styles.incidentStudent} maxFontSizeMultiplier={1.15}>
-                        {incident.studentName} · {incident.type.replace(/_/g, ' ')}
+                        {incident.studentName}: {incident.type === 'UNPINNED' ? 'Unpinned' : 'Exit examination'} ({incident.violationCount}/{lobby.violationLimit ?? DEFAULT_MAX_VIOLATIONS})
                       </Text>
                       {incident.message ? (
                         <Text style={styles.incidentMessage} maxFontSizeMultiplier={1.15}>
@@ -1872,7 +1947,7 @@ function ProctorLobbyContent() {
                     No incidents have been reported for this session.
                   </Text>
                 ) : null}
-              </View> */}
+              </View>
 
               {activeStatusFilter && currentTab ? (
                 <View style={styles.statusListBlock}>
@@ -2212,62 +2287,64 @@ function ProctorLobbyContent() {
         accessibilityViewIsModal
         onRequestClose={() => undefined}
       >
-        <View style={styles.detailOverlay}>
+        <View style={[styles.modalOverlay, { backgroundColor: themeColors.overlay }]}>
           <PressableBox style={StyleSheet.absoluteFill} onPress={() => undefined} />
           {admissionRequest ? (
-            <View style={[styles.detailSheet, { backgroundColor: themeColors.card }]}>
-              <View style={styles.detailHeader}>
-                <View style={{ flex: 1 }}>
-                  <Text style={[styles.detailTitle, { color: themeColors.textPrimary }]}>
-                    {admissionRequest.deviceTransferred ? 'Device Transfer Request' : 'Student Joining Request'}
-                  </Text>
-                  <Text style={[styles.detailSubtitle, { color: themeColors.textSecondary }]}>
-                    {admissionRequest.deviceTransferred
-                      ? 'Student switched devices and is waiting for your approval to resume.'
-                      : 'A new applicant is waiting for your decision.'}
-                  </Text>
+            <View style={[styles.floatingModalCard, { backgroundColor: isDark ? themeColors.modal : '#FFFFFF', borderColor: themeColors.cardBorder }]}>
+              <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ gap: 10 }}>
+                <View style={styles.detailHeader}>
+                  <View style={{ flex: 1 }}>
+                    <Text style={[styles.detailTitle, { color: themeColors.textPrimary }]}>
+                      {admissionRequest.deviceTransferred ? 'Device Transfer Request' : 'Student Joining Request'}
+                    </Text>
+                    <Text style={[styles.detailSubtitle, { color: themeColors.textSecondary }]}>
+                      {admissionRequest.deviceTransferred
+                        ? 'Student switched devices and is waiting for your approval to resume.'
+                        : 'A new applicant is waiting for your decision.'}
+                    </Text>
+                  </View>
                 </View>
-              </View>
-              {admissionRequest.deviceTransferred ? (
-                <View
-                  style={[
-                    styles.deviceTransferredBadge,
-                    { backgroundColor: isDark ? '#3D2A14' : '#FFF3E0', borderColor: '#F59E0B' },
-                  ]}
-                >
-                  <Text
+                {admissionRequest.deviceTransferred ? (
+                  <View
                     style={[
-                      styles.deviceTransferredBadgeText,
-                      { color: isDark ? '#FBBF24' : '#B45309' },
+                      styles.deviceTransferredBadge,
+                      { backgroundColor: isDark ? '#3D2A14' : '#FFF3E0', borderColor: '#F59E0B' },
                     ]}
                   >
-                    Device changed - waiting for approval
-                  </Text>
+                    <Text
+                      style={[
+                        styles.deviceTransferredBadgeText,
+                        { color: isDark ? '#FBBF24' : '#B45309' },
+                      ]}
+                    >
+                      Device changed - waiting for approval
+                    </Text>
+                  </View>
+                ) : null}
+                <DetailRow label="Name" value={admissionRequest.fullName} />
+                <DetailRow label="Applicant" value={admissionRequest.studentId || admissionRequest.applicantCode || '—'} />
+                <DetailRow label="Program/Course" value={admissionRequest.programName || admissionRequest.programCode || 'Not provided'} />
+                <DetailRow label="Room" value={lobby?.roomName || lobby?.session?.roomName || 'Assigned room'} />
+                <DetailRow label="Examination Set" value={admissionRequest.examSet || 'Set 1'} />
+                <DetailRow label="Status" value={admissionRequest.deviceTransferred ? 'Device changed - waiting for approval' : 'Waiting for approval'} />
+                <View style={styles.detailActions}>
+                  <Button
+                    title="Approve Student"
+                    onPress={async () => {
+                      const request = admissionRequest;
+                      await updateApproval(request, 'approved');
+                    }}
+                  />
+                  <Button
+                    title="Decline"
+                    variant="outline"
+                    onPress={async () => {
+                      const request = admissionRequest;
+                      await updateApproval(request, 'declined');
+                    }}
+                  />
                 </View>
-              ) : null}
-              <DetailRow label="Name" value={admissionRequest.fullName} />
-              <DetailRow label="Applicant" value={admissionRequest.studentId || admissionRequest.applicantCode || '—'} />
-              <DetailRow label="Program/Course" value={admissionRequest.programName || admissionRequest.programCode || 'Not provided'} />
-              <DetailRow label="Room" value={lobby?.roomName || lobby?.session?.roomName || 'Assigned room'} />
-              <DetailRow label="Examination Set" value={admissionRequest.examSet || 'Set 1'} />
-              <DetailRow label="Status" value={admissionRequest.deviceTransferred ? 'Device changed - waiting for approval' : 'Waiting for approval'} />
-              <View style={styles.detailActions}>
-                <Button
-                  title="Approve Student"
-                  onPress={async () => {
-                    const request = admissionRequest;
-                    await updateApproval(request, 'approved');
-                  }}
-                />
-                <Button
-                  title="Decline"
-                  variant="outline"
-                  onPress={async () => {
-                    const request = admissionRequest;
-                    await updateApproval(request, 'declined');
-                  }}
-                />
-              </View>
+              </ScrollView>
             </View>
           ) : null}
         </View>
@@ -2294,7 +2371,8 @@ function ProctorLobbyContent() {
           />
           {selected ? (
             <View style={[styles.detailSheet, { backgroundColor: themeColors.card }]}>
-              <Text style={[styles.detailTitle, { color: themeColors.textPrimary }]}>{selected.fullName}</Text>
+              <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ gap: 10, paddingBottom: 24 }}>
+                <Text style={[styles.detailTitle, { color: themeColors.textPrimary }]}>{selected.fullName}</Text>
               {selected.deviceTransferred && selected.approvalStatus === 'pending' ? (
                 <View
                   style={[
@@ -2357,7 +2435,7 @@ function ProctorLobbyContent() {
                   </Text>
                   <Text style={[styles.reconnectHint, { color: themeColors.textSecondary }]}>
                     6-digit PIN only — never the examination / QR code. Student enters it on the
-                    lock screen after Wi‑Fi is back.
+                    lock screen after Wi‑Fi is back, or on the Examination Key screen if replacing phone.
                     {(reconnectExpiresAt || selected.reconnectCodeExpiresAt)
                       ? ` Expires ${formatTime(reconnectExpiresAt || selected.reconnectCodeExpiresAt)}.`
                       : ''}
@@ -2443,8 +2521,7 @@ function ProctorLobbyContent() {
                     />
                   </>
                 ) : null}
-                {hosting.running &&
-                selected.approvalStatus === 'approved' &&
+                {selected.approvalStatus === 'approved' &&
                 selected.status !== 'finished' &&
                 !selected.submittedAt ? (
                   <Button
@@ -2520,7 +2597,8 @@ function ProctorLobbyContent() {
                   }}
                 />
               </View>
-            </View>
+            </ScrollView>
+          </View>
           ) : null}
         </View>
       </Modal>
@@ -2683,7 +2761,9 @@ function ProctorLobbyContent() {
                         ? 'Absent'
                         : student.status === 'not_arrived'
                           ? 'Not Arrived'
-                          : 'Waiting';
+                          : student.status === 'waiting'
+                            ? 'Waiting'
+                            : student.status.replace(/_/g, ' ');
                 return (
                   <PressableBox
                     key={student.id}
@@ -3702,6 +3782,19 @@ const styles = StyleSheet.create({
     padding: 22,
     gap: 10,
     maxHeight: '85%',
+  },
+  floatingModalCard: {
+    width: '100%',
+    maxWidth: 420,
+    maxHeight: '90%',
+    borderRadius: 24,
+    padding: 22,
+    borderWidth: 1,
+    shadowColor: '#000000',
+    shadowOffset: { width: 0, height: 8 },
+    shadowOpacity: 0.2,
+    shadowRadius: 24,
+    elevation: 10,
   },
   detailHeader: { flexDirection: 'row', alignItems: 'flex-start', gap: 12, marginBottom: 4 },
   detailTitle: { fontSize: 20, fontWeight: '800', color: colors.ink },

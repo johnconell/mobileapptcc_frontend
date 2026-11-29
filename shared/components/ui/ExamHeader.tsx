@@ -1,6 +1,6 @@
 import React, { memo, useState } from 'react';
 import { Modal, Pressable, StyleSheet, Text, View } from 'react-native';
-import { Moon, RotateCcw, Settings, Sun, X } from 'lucide-react-native';
+import { Moon, RotateCcw, Settings, ShieldAlert, Sun, X } from 'lucide-react-native';
 import {
   FONT_SCALE_MAX,
   FONT_SCALE_MIN,
@@ -20,6 +20,8 @@ export interface ExamHeaderProps {
   selectedCategory?: string | null;
   onSelectCategory?: (key: string | null) => void;
   disabled?: boolean;
+  violationCount?: number;
+  maxViolations?: number;
   timerTutorialRef?: React.Ref<View>;
   timerTestID?: string;
 }
@@ -28,6 +30,8 @@ function ExamHeaderComponent({
   remainingSeconds,
   totalDurationSeconds = 3600,
   disabled = false,
+  violationCount,
+  maxViolations,
   timerTutorialRef,
   timerTestID,
 }: ExamHeaderProps) {
@@ -39,6 +43,22 @@ function ExamHeaderComponent({
   const isAtMin = fontScale <= FONT_SCALE_MIN + 0.01;
   const isAtMax = fontScale >= FONT_SCALE_MAX - 0.01;
   const isDefault = Math.abs(fontScale - 1.0) < 0.02;
+  const showViolationChip = violationCount != null && maxViolations != null;
+  const currentViolationCount = violationCount ?? 0;
+  const currentViolationLimit = maxViolations ?? 1;
+  const isCriticalViolationCount =
+    currentViolationCount > 0 && currentViolationCount >= Math.max(1, currentViolationLimit - 1);
+  const violationPalette = isCriticalViolationCount
+    ? isDark
+      ? { background: '#3A2326', border: '#98434A', text: '#FFB9C0' }
+      : { background: '#FDEAEA', border: '#D9534F', text: '#9F2420' }
+    : currentViolationCount > 0
+      ? isDark
+        ? { background: '#3A301E', border: '#8E6D2F', text: '#F6D98A' }
+        : { background: '#FFF3D7', border: '#D99A26', text: '#785000' }
+      : isDark
+        ? { background: '#272B32', border: '#4A5063', text: '#D6DAE3' }
+        : { background: '#F4F3ED', border: '#D7D0C5', text: '#5E5A50' };
 
   return (
     <View
@@ -85,6 +105,25 @@ function ExamHeaderComponent({
               <Sun size={20} color={theme.accentText} strokeWidth={2.2} />
             )}
           </Pressable>
+
+          {showViolationChip ? (
+            <View
+              accessibilityRole="text"
+              accessibilityLabel={`${currentViolationCount} of ${currentViolationLimit} violations`}
+              style={[
+                styles.violationChip,
+                {
+                  backgroundColor: violationPalette.background,
+                  borderColor: violationPalette.border,
+                },
+              ]}
+            >
+              <ShieldAlert size={14} color={violationPalette.text} strokeWidth={2.2} />
+              <Text style={[styles.violationChipText, { color: violationPalette.text }]}>
+                {currentViolationCount}/{currentViolationLimit}
+              </Text>
+            </View>
+          ) : null}
 
           {/* Settings Menu Button */}
           <Pressable
@@ -385,6 +424,22 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  violationChip: {
+    height: 30,
+    minWidth: 58,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 4,
+    paddingHorizontal: 7,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  violationChipText: {
+    fontSize: 11,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
   },
   timerWrapper: {
     marginTop: 12,

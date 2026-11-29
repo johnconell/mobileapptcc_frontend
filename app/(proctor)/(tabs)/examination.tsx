@@ -11,6 +11,7 @@ import {
   Modal,
   Pressable,
   TextInput,
+  ActivityIndicator,
 } from 'react-native';
 import { useRouter, useFocusEffect } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -25,6 +26,7 @@ import {
   DoorOpen,
   LockKeyhole,
   LogOut,
+  RefreshCw,
   Search,
   X,
 } from 'lucide-react-native';
@@ -45,7 +47,10 @@ import { QUERY_KEYS } from '@/shared/constants';
 import { useProctorStore } from '@/features/proctors/stores/proctorStore';
 import { isLocalApiMode } from '@/features/local-testing/localMode';
 import { seedLocalTestData } from '@/features/local-testing/localApiStore';
-import { ensureExamPackCached } from '@/features/synchronization/services/ensureExamPack';
+import {
+  ensureExamPackCached,
+  evaluateProctorPackUpdate,
+} from '@/features/synchronization/services/ensureExamPack';
 import { OfflineStore } from '@/features/synchronization/services/offlineStore';
 import { OfflineExamRepository } from '@/features/synchronization/services/offlineExamRepository';
 import { assertCampusWifiForJoin } from '@/features/monitoring/services/campusWifiGate';
@@ -317,28 +322,57 @@ export default function ProctorExaminationTabScreen() {
   });
 
   const downloadPack = async () => {
+    // 1. Evaluate connectivity and pack status
+    try {
+      const netState = await Network.getNetworkStateAsync().catch(() => null);
+      const decision = await evaluateProctorPackUpdate({
+        isConnected: netState?.isConnected,
+        isInternetReachable: netState?.isInternetReachable,
+      });
+
+      if (decision.status === 'no_internet') {
+        Alert.alert(decision.title, decision.message, [{ text: 'OK', style: 'default' }]);
+        return;
+      }
+
+      if (decision.status === 'already_latest') {
+        Alert.alert(decision.title, decision.message, [{ text: 'OK', style: 'default' }]);
+        await refreshPackData();
+        return;
+      }
+    } catch {
+      Alert.alert(
+        'No Internet Access',
+        'You are not connected to internet access. Please connect to the internet to update the examination pack.',
+        [{ text: 'OK', style: 'default' }]
+      );
+      return;
+    }
+
     setRefreshing(true);
     try {
-      const currentToday = await OfflineStore.isPackDownloadedToday();
-      if (currentToday.downloadedToday && internetAvailable === true) {
-        const freshness = await OfflineExamRepository.checkPackUpdateStatus();
-        if (!freshness.updateRequired) {
-          Alert.alert('Exam Pack Up to Date', 'Your Exam Pack is already up to date.');
-          await refreshPackData();
-          return;
-        }
-      }
+
+      // 3. Download/refresh the pack from cloud
       const result = await ensureExamPackCached({
         force: true,
         includeAuth: true,
         allowCacheFallback: false,
       });
+
       await queryClient.invalidateQueries({ queryKey: QUERY_KEYS.schedules });
       await refreshPackData();
       const summary = await OfflineStore.getPackSummary();
 
       if (!result.ok) {
-        Alert.alert('Download Failed', result.message);
+        if (/internet|network|connect|timeout|timed out|reach server/i.test(result.message)) {
+          Alert.alert(
+            'No Internet Access',
+            'You are not connected to internet access. Please connect to the internet to update the examination pack.',
+            [{ text: 'OK', style: 'default' }]
+          );
+        } else {
+          Alert.alert('Download Failed', result.message);
+        }
       } else if (result.fromCache) {
         Alert.alert(
           'Using Cached Exam Pack',
@@ -357,17 +391,27 @@ export default function ProctorExaminationTabScreen() {
       } else {
         Alert.alert(
           'Exam Pack Updated Successfully',
-          'Exam Pack Updated Successfully. Your examination schedules, rooms, and student assignments are up to date.',
+          `The Examination Pack has been updated to the latest version.\n\n${summary.students} student(s) and ${summary.questions} question(s) are ready on this device.`,
+          [{ text: 'OK', style: 'default' }]
         );
       }
     } catch (error) {
-      Alert.alert(
-        'Download failed',
-        userFacingError(
-          error,
-          'Unable to download the examination pack. Check your internet connection and try again.',
-        ),
-      );
+      const msg = error instanceof Error ? error.message : String(error);
+      if (/internet|network|connect|timeout|timed out|reach server/i.test(msg)) {
+        Alert.alert(
+          'No Internet Access',
+          'You are not connected to internet access. Please connect to the internet to update the examination pack.',
+          [{ text: 'OK', style: 'default' }]
+        );
+      } else {
+        Alert.alert(
+          'Update Failed',
+          userFacingError(
+            error,
+            'Unable to download the examination pack. Check your internet connection and try again.',
+          ),
+        );
+      }
     } finally {
       setRefreshing(false);
     }
@@ -715,8 +759,27 @@ export default function ProctorExaminationTabScreen() {
           </Text>
         </View>
 
-        {/* Right Icon Actions: Search & Logout */}
+        {/* Right Icon Actions: Update Pack, Search & Logout */}
         <View style={styles.navRightRow}>
+          <Pressable
+            accessibilityRole="button"
+            style={[
+              styles.navIconBtn,
+              { backgroundColor: scheduleTheme.surface, borderColor: scheduleTheme.border },
+              refreshing && { opacity: 0.6 },
+            ]}
+            onPress={() => void downloadPack()}
+            accessibilityLabel="Update Examination Pack"
+            hitSlop={8}
+            disabled={refreshing}
+          >
+            {refreshing ? (
+              <ActivityIndicator size="small" color={scheduleTheme.primary} />
+            ) : (
+              <RefreshCw size={17} color={scheduleTheme.text} />
+            )}
+          </Pressable>
+
           <Pressable
             accessibilityRole="button"
             style={[
@@ -797,7 +860,9 @@ export default function ProctorExaminationTabScreen() {
               </View>
               <View style={[styles.connectionChip, { backgroundColor: internetAvailable ? scheduleTheme.successBackground : scheduleTheme.dangerBackground }]}>
                 <View style={[styles.connectionDot, { backgroundColor: internetAvailable ? scheduleTheme.successText : scheduleTheme.dangerText }]} />
-                <Text style={[styles.connectionText, { color: internetAvailable ? scheduleTheme.successText : scheduleTheme.dangerText }]}>Online</Text>
+                <Text style={[styles.connectionText, { color: internetAvailable ? scheduleTheme.successText : scheduleTheme.dangerText }]}>
+                  {internetAvailable ? 'Online' : 'Offline'}
+                </Text>
               </View>
             </View>
 
@@ -822,172 +887,118 @@ export default function ProctorExaminationTabScreen() {
               </View>
             )}
 
-            {/* COMPACT OFFLINE EXAM PACK CARD */}
+            {/* TOP ACTION CARD: UPDATE EXAMINATION PACK */}
             <View
               style={[
-                styles.packCard,
+                styles.topPackActionCard,
                 {
-                  backgroundColor:
-                    packNotice.updateRequired || !todayStatus.downloadedToday
-                      ? isDark
-                        ? colors.dangerMuted
-                        : '#FFF5F5'
-                      : colors.card,
+                  backgroundColor: scheduleTheme.surface,
                   borderColor:
                     packNotice.updateRequired || !todayStatus.downloadedToday
                       ? isDark
                         ? colors.cardBorder
                         : '#FECACA'
-                      : colors.cardBorder,
+                      : scheduleTheme.border,
                 },
               ]}
             >
-              {(packNotice.updateRequired || !todayStatus.downloadedToday) && (
-                <Pressable
+              <View style={styles.topPackActionHeader}>
+                <View
                   style={[
-                    styles.packNoticeBtn,
+                    styles.topPackActionIconWrap,
                     {
-                      backgroundColor: isDark ? colors.dangerMuted : '#FEE2E2',
-                      borderColor: isDark ? colors.cardBorder : '#FECACA',
+                      backgroundColor:
+                        todayStatus.downloadedToday && !packNotice.updateRequired
+                          ? scheduleTheme.successBackground
+                          : isDark
+                            ? colors.dangerMuted
+                            : '#FEE2E2',
                     },
                   ]}
-                  onPress={() =>
-                    Alert.alert(
-                      packNotice.reason === 'reschedule'
-                        ? 'Reschedule Update Needed'
-                        : packNotice.reason === 'questions'
-                          ? 'Question Bank Updated'
-                          : 'Update Examination Pack',
-                      packNotice.message ||
-                        'Tap Update Examination to refresh today\'s roster, passkeys, and questions.',
-                      [
-                        { text: 'Later', style: 'cancel' },
-                        { text: 'Update Now', onPress: () => void downloadPack() },
-                      ],
-                    )
-                  }
-                  accessibilityRole="button"
-                  accessibilityLabel="Pack update notification"
                 >
-                  <View style={styles.packNoticeIcon}>
-                    <Bell size={16} color={colors.danger} />
-                    {(packNotice.rescheduledSince > 0 ||
-                      packNotice.rescheduledToday > 0 ||
-                      packNotice.questionsChangedSince > 0 ||
-                      packNotice.questionsChangedToday > 0) && (
-                      <View style={styles.packNoticeBadge}>
-                        <Text style={styles.packNoticeBadgeText}>
-                          {Math.min(
-                            99,
-                            packNotice.rescheduledSince ||
-                              packNotice.rescheduledToday ||
-                              packNotice.questionsChangedSince ||
-                              packNotice.questionsChangedToday,
-                          )}
-                        </Text>
+                  <Database
+                    size={20}
+                    color={
+                      todayStatus.downloadedToday && !packNotice.updateRequired
+                        ? scheduleTheme.successText
+                        : colors.danger
+                    }
+                  />
+                </View>
+                <View style={styles.topPackActionInfo}>
+                  <View style={styles.topPackActionTitleRow}>
+                    <Text style={[styles.topPackActionTitle, { color: scheduleTheme.text }]}>
+                      Examination Pack
+                    </Text>
+                    {todayStatus.downloadedToday && !packNotice.updateRequired ? (
+                      <View style={[styles.packStatusPill, { backgroundColor: scheduleTheme.successBackground }]}>
+                        <CheckCircle2 size={12} color={scheduleTheme.successText} />
+                        <Text style={[styles.packStatusPillText, { color: scheduleTheme.successText }]}>Latest</Text>
+                      </View>
+                    ) : (
+                      <View style={[styles.packStatusPill, { backgroundColor: isDark ? colors.dangerMuted : '#FEE2E2' }]}>
+                        <AlertTriangle size={12} color={colors.danger} />
+                        <Text style={[styles.packStatusPillText, { color: colors.danger }]}>Update Needed</Text>
                       </View>
                     )}
                   </View>
-                  <View style={{ flex: 1, minWidth: 0 }}>
-                    <Text style={[styles.packNoticeTitle, { color: colors.danger }]}>
-                      {packNotice.reason === 'reschedule' || packNotice.rescheduledSince > 0
-                        ? 'Students were rescheduled'
-                        : packNotice.reason === 'questions' ||
-                            packNotice.questionsChangedSince > 0
-                          ? 'Questions were added or updated'
-                          : !todayStatus.downloadedToday
-                            ? 'Exam pack update required'
-                            : 'Examination pack changed'}
-                    </Text>
-                    <Text
-                      style={[styles.packNoticeBody, { color: colors.textSecondary }]}
-                      numberOfLines={2}
-                    >
-                      {packNotice.message ||
-                        'Tap Update Examination below to refresh the latest applicants, passkeys, and questions.'}
-                    </Text>
-                  </View>
-                </Pressable>
-              )}
-
-              <View style={styles.packRow}>
-                <View
-                  style={[
-                    styles.packIconWrap,
-                    todayStatus.downloadedToday && !packNotice.updateRequired
-                      ? { backgroundColor: isDark ? colors.successMuted : '#DCFCE7' }
-                      : { backgroundColor: isDark ? colors.dangerMuted : '#FEE2E2' },
-                  ]}
-                >
-                  {todayStatus.downloadedToday && !packNotice.updateRequired ? (
-                    <CheckCircle2 size={18} color={colors.success} />
-                  ) : (
-                    <AlertTriangle size={18} color={colors.danger} />
-                  )}
-                </View>
-                <View style={{ flex: 1, minWidth: 0 }}>
-                  <Text style={[styles.packTitle, { color: colors.textPrimary }]} numberOfLines={1}>
+                  <Text style={[styles.topPackActionSub, { color: scheduleTheme.secondaryText }]} numberOfLines={2}>
                     {todayStatus.downloadedToday
                       ? packNotice.updateRequired
-                        ? 'Update Exam Pack'
-                        : "Today's Exam Pack Ready"
+                        ? 'Rescheduled students or updated questions available from cloud.'
+                        : `Downloaded Today · ${pack?.students ?? 0} students · ${pack?.questions ?? 0} questions`
                       : (pack?.questions ?? 0) > 0
-                        ? 'Cached Exam Pack Ready'
-                        : 'Download Exam Pack'}
+                        ? `Saved on ${todayStatus.packDate ?? 'previous date'} · Update before opening rooms.`
+                        : "Download today's examination pack before opening rooms."}
                   </Text>
-                  <Text style={[styles.packSub, { color: colors.textSecondary }]} numberOfLines={2}>
-                    {todayStatus.downloadedToday
-                      ? packNotice.updateRequired
-                        ? 'Refresh now so rescheduled applicants and updated questions appear in your rooms.'
-                        : `Updated Today (${todayStatus.today}) · ${pack?.students ?? 0} students · ${pack?.questions ?? 0} questions`
-                      : (pack?.questions ?? 0) > 0
-                        ? `Cached (${todayStatus.packDate ?? 'Saved'}) · ${pack?.students ?? 0} students · ${pack?.questions ?? 0} questions`
-                        : "Download today's passkeys and latest module to include rescheduled applicants and new questions."}
-                  </Text>
-                  {pack?.packRevision != null ? (
-                    <Text style={[styles.packSub, { color: colors.textSecondary }]} numberOfLines={1}>
-                      Exam Pack revision {pack.packRevision}
-                      {pack.lastUpdatedAt ? ` · Last updated ${new Date(pack.lastUpdatedAt).toLocaleString()}` : ''}
-                    </Text>
-                  ) : null}
                 </View>
               </View>
 
               {packReadError ? (
-                <Text style={[styles.packSub, { color: colors.danger }]} accessibilityRole="alert">
-                  {packReadError} Refresh to retry; saved data was preserved.
+                <Text style={[styles.packReadErrorText, { color: colors.danger }]} accessibilityRole="alert">
+                  {packReadError} Tap Update Examination Pack to retry.
                 </Text>
               ) : null}
 
-              <View style={styles.packActionsRow}>
-                <Button
-                  title={
-                    refreshing
-                      ? 'Updating…'
-                      : todayStatus.downloadedToday || (pack?.questions ?? 0) > 0
-                        ? 'Update Exam Pack'
-                        : 'Download Examination'
-                  }
-                  variant="primary"
-                  size="md"
-                  loading={refreshing}
-                  disabled={seeding}
-                  onPress={() => void downloadPack()}
-                  style={styles.packUpdateBtn}
-                />
-                {isLocalApiMode() && (
-                  <Button
-                    title={seeding ? 'Seeding…' : 'Seed Test Data'}
-                    variant="outline"
-                    size="md"
-                    loading={seeding}
-                    disabled={refreshing || seeding}
-                    icon={<Database size={16} color={colors.accent} />}
-                    onPress={handleSeedTestData}
-                    style={styles.seedDataBtn}
-                  />
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Update Examination Pack"
+                disabled={refreshing}
+                onPress={() => void downloadPack()}
+                style={[
+                  styles.updatePackTopBtn,
+                  { backgroundColor: scheduleTheme.primary },
+                  refreshing && { opacity: 0.75 },
+                ]}
+              >
+                {refreshing ? (
+                  <ActivityIndicator size="small" color="#FFFFFF" style={{ marginRight: 8 }} />
+                ) : (
+                  <RefreshCw size={16} color="#FFFFFF" style={{ marginRight: 8 }} />
                 )}
-              </View>
+                <Text style={styles.updatePackTopBtnText}>
+                  {refreshing ? 'Updating Examination Pack…' : 'Update Examination Pack'}
+                </Text>
+              </Pressable>
+
+              {isLocalApiMode() && (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Seed Test Data"
+                  disabled={refreshing || seeding}
+                  onPress={handleSeedTestData}
+                  style={[
+                    styles.seedDataTopBtn,
+                    { borderColor: scheduleTheme.border, backgroundColor: scheduleTheme.surface },
+                    (refreshing || seeding) && { opacity: 0.5 },
+                  ]}
+                >
+                  <Database size={15} color={colors.accent} style={{ marginRight: 6 }} />
+                  <Text style={[styles.seedDataTopBtnText, { color: colors.accent }]}>
+                    {seeding ? 'Seeding Test Data…' : 'Seed Test Data'}
+                  </Text>
+                </Pressable>
+              )}
             </View>
 
             <View style={[styles.legendContainer, { backgroundColor: colors.card, borderColor: colors.cardBorder }]}>
@@ -1712,107 +1723,91 @@ const styles = StyleSheet.create({
     fontSize: 14,
     padding: 0,
   },
-  packCard: {
-    display: 'none',
+  topPackActionCard: {
     borderWidth: 1,
     borderRadius: 16,
     padding: 14,
     gap: 12,
+    marginTop: 4,
+    marginBottom: 6,
     ...shadows.card,
   },
-  packNoticeBtn: {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
-    gap: 10,
-    borderWidth: 1,
-    borderRadius: 12,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-  },
-  packNoticeIcon: {
-    width: 28,
-    height: 28,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  packNoticeBadge: {
-    position: 'absolute',
-    top: -2,
-    right: -4,
-    minWidth: 16,
-    height: 16,
-    borderRadius: 8,
-    backgroundColor: '#DC2626',
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingHorizontal: 3,
-  },
-  packNoticeBadgeText: {
-    color: '#FFFFFF',
-    fontSize: 9,
-    fontWeight: '800',
-  },
-  packNoticeTitle: {
-    fontSize: 13,
-    fontWeight: '800',
-    marginBottom: 2,
-  },
-  packNoticeBody: {
-    fontSize: 12,
-    fontWeight: '500',
-    lineHeight: 16,
-  },
-  packCardWarning: {
-    borderColor: '#7A1F2B50',
-  },
-  packRow: {
+  topPackActionHeader: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 12,
   },
-  packIconWrap: {
+  topPackActionIconWrap: {
     width: 38,
     height: 38,
     borderRadius: 12,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  packIconWrapReady: {
-    backgroundColor: '#142918',
+  topPackActionInfo: {
+    flex: 1,
+    minWidth: 0,
+    gap: 2,
   },
-  packIconWrapWarning: {
-    backgroundColor: '#2A1414',
-  },
-  packTitle: {
-    fontSize: 14,
-    fontWeight: '800',
-    color: '#FFFFFF',
-    marginBottom: 2,
-  },
-  packSub: {
-    fontSize: 12,
-    fontWeight: '500',
-    color: '#A1A1AA',
-    lineHeight: 16,
-  },
-  packActionsRow: {
+  topPackActionTitleRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 10,
-    marginTop: 4,
-    flexWrap: 'wrap',
+    gap: 8,
   },
-  packUpdateBtn: {
-    backgroundColor: '#7A1F2B',
-    borderColor: '#7A1F2B',
-    flex: 1,
-    minWidth: 150,
-    minHeight: 48,
+  topPackActionTitle: {
+    fontSize: 14,
+    fontWeight: '800',
   },
-  seedDataBtn: {
-    flex: 1,
-    minWidth: 150,
-    minHeight: 48,
+  packStatusPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 999,
+  },
+  packStatusPillText: {
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  topPackActionSub: {
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: '500',
+  },
+  packReadErrorText: {
+    fontSize: 12,
+    fontWeight: '600',
+    marginTop: -4,
+  },
+  updatePackTopBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: 12,
+    paddingVertical: 12,
+    paddingHorizontal: 16,
+    minHeight: 44,
+  },
+  updatePackTopBtnText: {
+    color: '#FFFFFF',
+    fontSize: 14,
+    fontWeight: '700',
+    letterSpacing: 0.2,
+  },
+  seedDataTopBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: 12,
+    paddingVertical: 10,
+    paddingHorizontal: 14,
+    borderWidth: 1,
+    marginTop: 2,
+  },
+  seedDataTopBtnText: {
+    fontSize: 13,
+    fontWeight: '600',
   },
   legendContainer: {
     display: 'none',

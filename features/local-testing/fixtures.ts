@@ -317,6 +317,7 @@ export function makeOfflinePackFromLocalState(state: LocalApiState, proctorId = 
       email: currentProctor.email,
       status: 'active',
     }],
+    active_question_bank_id: 1,
     question_banks: [{
       id: 1,
       title: 'Local Active Examination Bank',

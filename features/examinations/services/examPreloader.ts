@@ -8,6 +8,7 @@ import { PeerExamClient } from '@/features/examinations/services/peerExamClient'
 import { normalizePasskey } from '@/features/examinations/services/passkeyFormat';
 import { OfflineStore, encryptJson, decryptJson } from '@/features/synchronization/services/offlineStore';
 import { persistDisconnectGraceSeconds } from '@/shared/utils/gracePeriod';
+import { clampViolationLimit, persistViolationLimit } from '@/shared/utils/violationLimit';
 import {
   countMediaAssets,
   INITIAL_PACK_PROGRESS,
@@ -40,7 +41,7 @@ export type ExamScheduleMetadata = {
 
 type ExaminationSettings = {
   duration_minutes?: number;
-  violation_limit?: number;
+  max_violations?: number;
   disconnect_grace_seconds?: number;
   tab_switch_grace_seconds?: number;
   shuffle_questions?: boolean;
@@ -216,7 +217,6 @@ export const ExamPreloader = {
         questions: Question[];
         packageHash?: string;
         durationMinutes?: number;
-        violationLimit?: number;
         examinationSettings?: ExaminationSettings;
         packageVersion?: number;
         schedule?: {
@@ -242,7 +242,6 @@ export const ExamPreloader = {
             questions: Question[];
             packageHash?: string;
             durationMinutes?: number;
-            violationLimit?: number;
             examinationSettings?: ExaminationSettings;
             packageVersion?: number;
             schedule?: {
@@ -273,7 +272,11 @@ export const ExamPreloader = {
         questions = packageRes.questions;
         serverReportedHash = packageRes.packageHash || '';
         durationMinutes = packageRes.durationMinutes || 60;
-        examinationSettings = packageRes.examinationSettings ?? { duration_minutes: durationMinutes };
+        examinationSettings = {
+          ...(packageRes.examinationSettings ?? { duration_minutes: durationMinutes }),
+          max_violations: clampViolationLimit(packageRes.examinationSettings?.max_violations),
+        };
+        await persistViolationLimit(examinationSettings.max_violations);
         if (examinationSettings?.disconnect_grace_seconds != null) {
           await persistDisconnectGraceSeconds(examinationSettings.disconnect_grace_seconds);
         }
@@ -309,7 +312,11 @@ export const ExamPreloader = {
               if (fallbackRes?.questions?.length) {
                 questions = fallbackRes.questions;
                 durationMinutes = fallbackRes.durationMinutes || durationMinutes;
-                examinationSettings = examinationSettings ?? { duration_minutes: durationMinutes };
+                examinationSettings = examinationSettings ?? {
+                  duration_minutes: durationMinutes,
+                  max_violations: clampViolationLimit(undefined),
+                };
+                await persistViolationLimit(examinationSettings.max_violations);
               }
             }
           } catch {
@@ -339,7 +346,11 @@ export const ExamPreloader = {
       });
       const { QuestionRepository } = await import('@/features/examinations/repositories/QuestionRepository');
       questions = await QuestionRepository.getQuestions(input.sessionId);
-      examinationSettings = { duration_minutes: durationMinutes };
+      examinationSettings = {
+        duration_minutes: durationMinutes,
+        max_violations: clampViolationLimit(undefined),
+      };
+      await persistViolationLimit(examinationSettings.max_violations);
     }
 
     schedule = schedule ?? scheduleMetadataFromPack(await OfflineStore.getPack(), input.sessionId);

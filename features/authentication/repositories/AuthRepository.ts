@@ -172,6 +172,7 @@ export const AuthRepository = {
   },
 
   async logout(): Promise<void> {
+    console.info('[PROCTOR LOGOUT] repository start');
     const peerInfo = PeerExamServer.info();
     const lobbyStatus = useLobbyStore.getState().snapshot?.status;
     if (
@@ -183,9 +184,14 @@ export const AuthRepository = {
     try {
       // Stop only the native listener. Ended session snapshots and queued
       // results remain in their protected offline stores for later recovery/sync.
-      await PeerExamServer.stop();
+      await Promise.race([
+        PeerExamServer.stop().catch(() => undefined),
+        new Promise<void>((resolve) => setTimeout(resolve, 1500)),
+      ]);
+      console.info('[PROCTOR LOGOUT] peer server stop finished');
       const authKeys = authStorageKeys();
       const token = await appStorage.getItem(authKeys.token);
+      console.info('[PROCTOR LOGOUT] token read');
 
       // 1. Immediately delete all local credentials from storage FIRST
       await Promise.allSettled([
@@ -202,12 +208,14 @@ export const AuthRepository = {
         OfflineStore.clearBundledProctorSession(),
         PeerExamClient.clear(),
       ]);
+      console.info('[PROCTOR LOGOUT] local session storage cleared');
 
       // 2. Wipe all in-memory stores immediately
       useProctorStore.getState().reset();
       useStudentStore.getState().reset();
       useExamStore.getState().reset();
       useLobbyStore.getState().reset();
+      console.info('[PROCTOR LOGOUT] in-memory session cleared');
 
       // 3. Best-effort server invalidate with a 1000ms max race timeout (never hangs offline/LAN)
       if (token && !token.startsWith('offline-local-') && !isLocalApiMode()) {
@@ -221,11 +229,13 @@ export const AuthRepository = {
             }).catch(() => undefined),
             timer,
           ]);
+          console.info('[PROCTOR LOGOUT] server invalidation finished');
         } catch {
           // ignore network failure
         }
       }
-    } catch {
+    } catch (error) {
+      console.error('[PROCTOR LOGOUT] local cleanup failed; clearing session credentials', error instanceof Error ? { message: error.message, stack: error.stack } : error);
       const authKeys = authStorageKeys();
       await appStorage.deleteItem(authKeys.session).catch(() => undefined);
       await appStorage.deleteItem(authKeys.token).catch(() => undefined);

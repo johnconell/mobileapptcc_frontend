@@ -11,7 +11,7 @@ import {
   View,
   StyleSheet,
 } from 'react-native';
-import { WifiOff } from 'lucide-react-native';
+import { QrCode, RefreshCw, Wifi, WifiOff } from 'lucide-react-native';
 import { useThemeTokens } from '@/shared/contexts/ThemeContext';
 import { userFacingError } from '@/shared/utils/userFacingError';
 
@@ -66,6 +66,8 @@ export function ExamWifiDisconnectOverlay({
     disabled = false,
     danger = false,
     allowDuringLoading = false,
+    icon?: React.ReactNode,
+    secondary = false,
   ) => (
     <Pressable
       accessibilityRole="button"
@@ -74,15 +76,20 @@ export function ExamWifiDisconnectOverlay({
       style={({ pressed }) => [
         styles.actionButton,
         {
-          backgroundColor: danger ? theme.timer.red.text : theme.accent,
+          backgroundColor: danger ? theme.timer.red.text : secondary ? theme.surfaceAlt : theme.accent,
+          borderColor: secondary ? theme.border : 'transparent',
+          borderWidth: secondary ? 1 : 0,
           opacity: disabled || (loading && !allowDuringLoading) ? 0.55 : pressed ? 0.86 : 1,
         },
       ]}
     >
-      {loading && !allowDuringLoading ? (
+          {loading && !allowDuringLoading ? (
         <ActivityIndicator color={theme.onAccent} />
       ) : (
-        <Text style={[styles.actionText, { color: theme.onAccent }]}>{title}</Text>
+        <View style={styles.actionContent}>
+          {icon}
+          <Text style={[styles.actionText, { color: secondary ? theme.text : theme.onAccent }]}>{title}</Text>
+        </View>
       )}
     </Pressable>
   );
@@ -150,15 +157,18 @@ export function ExamWifiDisconnectOverlay({
                 </Text>
               ) : null}
               {renderAction(
-                'Try again',
+                'Reconnect',
                 () =>
                   requiresPin && code.trim().length === 6
                     ? onSubmitCode(code.trim())
                     : onRetry?.(),
                 requiresPin && code.trim().length > 0 && code.trim().length !== 6,
+                false,
+                false,
+                <RefreshCw size={18} color={theme.onAccent} />,
               )}
-              {renderAction('Scan Updated QR / Resume Examination', onScanUpdatedQr, false, false, true)}
-              {onChangeWifiNetwork ? renderAction('Change Wi-Fi Network', onChangeWifiNetwork, false, false, true) : null}
+              {renderAction('Change Connection', onScanUpdatedQr, false, false, false, <QrCode size={18} color={theme.text} />, true)}
+              {onChangeWifiNetwork ? renderAction('Change Wi-Fi Network', onChangeWifiNetwork, false, false, false, <Wifi size={18} color={theme.text} />, true) : null}
             </>
           ) : wrongNetwork && !requiresPin ? (
             // Student deliberately connected to a different Wi-Fi network.
@@ -177,7 +187,7 @@ export function ExamWifiDisconnectOverlay({
                   {userFacingError(error, 'Unable to verify network. Please try again.')}
                 </Text>
               ) : null}
-              {onChangeWifiNetwork ? renderAction('Change Wi-Fi Network', onChangeWifiNetwork, false, false, true) : null}
+              {onChangeWifiNetwork ? renderAction('Change Wi-Fi Network', onChangeWifiNetwork, false, false, false, <Wifi size={18} color={theme.text} />, true) : null}
               <Text style={[styles.disclaimer, { color: theme.textMuted }]}>Your answers remain saved locally on this phone.</Text>
             </>
           ) : proctorNetworkChanged && !requiresPin ? (
@@ -194,8 +204,9 @@ export function ExamWifiDisconnectOverlay({
                   {userFacingError(error, 'Unable to reconnect. Please try again.')}
                 </Text>
               ) : null}
-              {renderAction('Retry now', onRetry)}
-              {onChangeWifiNetwork ? renderAction('Change Wi-Fi Network', onChangeWifiNetwork, false, false, true) : null}
+              {renderAction('Reconnect', onRetry, false, false, false, <RefreshCw size={18} color={theme.onAccent} />)}
+              {renderAction('Change Connection', onScanUpdatedQr, false, false, false, <QrCode size={18} color={theme.text} />, true)}
+              {onChangeWifiNetwork ? renderAction('Change Wi-Fi Network', onChangeWifiNetwork, false, false, false, <Wifi size={18} color={theme.text} />, true) : null}
               <Text style={[styles.disclaimer, { color: theme.textMuted }]}>Your answers remain saved locally on this phone.</Text>
             </>
           ) : (
@@ -211,7 +222,7 @@ export function ExamWifiDisconnectOverlay({
               {/* Grace period countdown — shown while not yet PIN-locked */}
               {!requiresPin && typeof graceSecondsRemaining === 'number' && graceSecondsRemaining > 0 && (
                 <Text style={[styles.graceCountdown, { color: theme.timer.orange.text }]}>
-                  {`Auto-submitting in ${graceSecondsRemaining}s if not reconnected…`}
+                  {`Connection grace period: ${graceSecondsRemaining}s remaining.`}
                 </Text>
               )}
 
@@ -239,10 +250,15 @@ export function ExamWifiDisconnectOverlay({
                   {renderAction('Unlock & Resume', () => onSubmitCode(code.trim()), code.trim().length !== 6)}
                 </>
               ) : (
-                <Text style={[styles.hint, { color: theme.textSecondary }]}>Please move closer to the exam Wi‑Fi hotspot.</Text>
+                <>
+                  <Text style={[styles.hint, { color: theme.textSecondary }]}>Connection interrupted. Your saved answers and examination progress are preserved while we reconnect.</Text>
+                  {renderAction('Reconnect', onRetry, false, false, false, <RefreshCw size={18} color={theme.onAccent} />)}
+                  {renderAction('Change Connection', onScanUpdatedQr, false, false, false, <QrCode size={18} color={theme.text} />, true)}
+                  {onChangeWifiNetwork ? renderAction('Change Wi-Fi Network', onChangeWifiNetwork, false, false, false, <Wifi size={18} color={theme.text} />, true) : null}
+                </>
               )}
 
-              {onChangeWifiNetwork ? renderAction('Change Wi-Fi Network', onChangeWifiNetwork, false, false, true) : null}
+              {requiresPin && onChangeWifiNetwork ? renderAction('Change Wi-Fi Network', onChangeWifiNetwork, false, false, false, <Wifi size={18} color={theme.text} />, true) : null}
               <Text style={[styles.disclaimer, { color: theme.textMuted }]}>Your answers remain saved locally on this phone.</Text>
             </>
           )}
@@ -338,9 +354,16 @@ const styles = StyleSheet.create({
     width: '100%',
     minHeight: 48,
     borderRadius: 12,
+    borderWidth: 1,
     alignItems: 'center',
     justifyContent: 'center',
     paddingHorizontal: 16,
+  },
+  actionContent: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 9,
   },
   actionText: {
     fontSize: 15,

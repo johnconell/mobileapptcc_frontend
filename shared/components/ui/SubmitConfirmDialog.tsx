@@ -227,6 +227,12 @@ function SubmitConfirmDialogComponent({
                   Are you sure you want to submit your exam? Once submitted, your answers will be finalized.
                 </Text>
 
+                {unansweredCount > 0 ? (
+                  <Text style={[styles.partialSubmission, { color: theme.text }]}>
+                    You can submit with unanswered questions. You have answered {answeredCount} of {totalQuestions}; {unansweredCount} {unansweredCount === 1 ? 'question remains' : 'questions remain'} unanswered. You may go back and continue answering or submit when ready.
+                  </Text>
+                ) : null}
+
                 {/* Counts Breakdown */}
                 <View
                   style={[
@@ -449,7 +455,16 @@ function SubmitConfirmDialogComponent({
                   </Text>
                 ) : null}
 
-                {/* Action Buttons: Review on left, Submit on right */}
+                <Pressable
+                  onPress={handleClose}
+                  accessibilityRole="button"
+                  accessibilityLabel="Back to Examination"
+                  style={[styles.backToExamButton, { backgroundColor: theme.surface, borderColor: theme.accent }]}
+                >
+                  <Text style={[styles.backToExamText, { color: theme.accentText }]}>Back to Examination</Text>
+                </Pressable>
+
+                {/* Review and final submission actions */}
                 <Row style={[styles.actionsRow, isCompact && styles.actionsRowCompact]}>
                   <Pressable
                     onPress={() => {
@@ -583,6 +598,25 @@ const styles = StyleSheet.create({
     fontSize: 13,
     lineHeight: 17,
   },
+  partialSubmission: {
+    fontSize: 14,
+    lineHeight: 20,
+    fontWeight: '500',
+    backgroundColor: '#EAF4FF',
+    borderColor: '#93C5FD',
+    borderWidth: 1,
+    borderRadius: 10,
+    padding: 10,
+  },
+  backToExamButton: {
+    minHeight: 46,
+    borderRadius: 10,
+    borderWidth: 1.5,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 12,
+  },
+  backToExamText: { fontSize: 15, fontWeight: '700' },
   confirmationInstruction: {
     borderRadius: 12,
     borderWidth: 1,

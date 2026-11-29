@@ -200,6 +200,29 @@ function useLobbyController() {
   const { networkBanner } = usePeerAutoReconnect({
     enabled: Boolean(scannedSessionId),
     onReconnected: handleAutoReconnected,
+    onAdmissionDeclined: async () => {
+      if (isRemovedRef.current) return;
+      isRemovedRef.current = true;
+      await appStorage.deleteItem(STORAGE_KEYS.participationToken);
+      await appStorage.deleteItem('tcc.student.exam.passkey');
+      await clearApplicantExamMaterial().catch(() => undefined);
+      useExamStore.getState().reset();
+      useStudentStore.getState().reset();
+      useLobbyStore.getState().reset();
+      Alert.alert(
+        'Admission Declined',
+        'The proctor declined your admission request to this examination.',
+        [
+          {
+            text: 'OK',
+            onPress: () => {
+              router.replace('/' as any);
+            },
+          },
+        ],
+        { cancelable: false },
+      );
+    },
   });
 
   useEffect(() => {
@@ -242,6 +265,39 @@ function useLobbyController() {
           Alert.alert(
             'Device Changed',
             'This examination was moved to another device.',
+            [
+              {
+                text: 'OK',
+                onPress: () => {
+                  router.replace('/' as any);
+                },
+              },
+            ],
+            { cancelable: false },
+          );
+          return;
+        }
+
+        // REAL-TIME REMOVAL EVENT: admission declined by proctor
+        if (
+          beat.isDeclined ||
+          beat.approvalStatus === 'declined' ||
+          beat.myStatus === 'declined' ||
+          beat.status === 'declined' ||
+          beat.message?.toLowerCase().includes('declined')
+        ) {
+          if (isRemovedRef.current) return;
+          isRemovedRef.current = true;
+          cancelled = true;
+          await appStorage.deleteItem(STORAGE_KEYS.participationToken);
+          await appStorage.deleteItem('tcc.student.exam.passkey');
+          await clearApplicantExamMaterial().catch(() => undefined);
+          useExamStore.getState().reset();
+          useStudentStore.getState().reset();
+          useLobbyStore.getState().reset();
+          Alert.alert(
+            'Admission Declined',
+            'The proctor declined your admission request to this examination.',
             [
               {
                 text: 'OK',
@@ -376,6 +432,7 @@ function useLobbyController() {
 
   const enterExamination = useCallback(async () => {
     if (hasEntered.current || entering.current || !scannedSessionId) return;
+    if (approvalStatus !== 'approved') return;
     if (guidedAccess !== 'enabled') return;
     if (authority === 'ENDED') return;
     if (authority !== 'ACTIVE') return;
@@ -513,12 +570,16 @@ function useLobbyController() {
     setSessionId,
     startExam,
     guidedAccess,
+    approvalStatus,
   ]);
 
   useEffect(() => {
     if (authority === 'ENDED') {
       setState('ERROR');
       setError('Examination Ended');
+      return;
+    }
+    if (approvalStatus !== 'approved') {
       return;
     }
     if (
@@ -537,7 +598,7 @@ function useLobbyController() {
       return;
     }
     void enterExamination();
-  }, [authority, progress.moduleReady, progress.hashVerified, progress.percent, enterExamination, guidedAccess]);
+  }, [authority, approvalStatus, progress.moduleReady, progress.hashVerified, progress.percent, enterExamination, guidedAccess]);
 
   // Registration is completed on Confirm after agreement and successful pinning.
   useEffect(() => {

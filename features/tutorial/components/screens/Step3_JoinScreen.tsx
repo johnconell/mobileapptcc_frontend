@@ -72,6 +72,7 @@ export const Step3_CodeView: React.FC<{ onContinue?: () => void; compact?: boole
   compact = false,
 }) => {
   const [examCode, setExamCode] = useState('K7M2P9QX');
+  const [codeFocused, setCodeFocused] = useState(false);
 
   return (
     <View style={[styles.subContainer, compact && styles.compactContainer]}>
@@ -95,9 +96,11 @@ export const Step3_CodeView: React.FC<{ onContinue?: () => void; compact?: boole
           style={[styles.input, compact && { paddingVertical: 5, fontSize: 11, letterSpacing: 1 }]}
           value={examCode}
           onChangeText={setExamCode}
-          placeholder="K7M2P9QX"
+          placeholder={codeFocused ? '' : 'K7M2P9QX'}
           placeholderTextColor="#A89E94"
           autoCapitalize="characters"
+          onFocus={() => setCodeFocused(true)}
+          onBlur={() => setCodeFocused(false)}
         />
         <Text style={[styles.fieldHint, compact && { fontSize: 7 }]}>
           Format: 8-12 alphanumeric characters

@@ -11,17 +11,14 @@ export type WifiDisconnectReason =
   | 'proctor_network_change'; // Student on correct Wi-Fi but proctor changed IP
 
 /**
- * Grace period before PIN escalation and auto-submit (2 minutes).
- * This gives students enough time to reconnect accidentally dropped Wi-Fi
- * without immediately locking them out or submitting their exam.
+ * Grace period before PIN escalation (2 minutes). The exam is never submitted
+ * solely because its network connection was interrupted.
  */
 const GRACE_PERIOD_SECONDS = 120;
 
 type WifiGateOptions = {
   enabled: boolean;
   onDisconnect?: (reason: WifiDisconnectReason) => void;
-  /** Called once when the grace period expires with no reconnect (auto-submit hook). */
-  onGraceExpired?: () => void;
   /** Configurable grace period in seconds (configured by admin). Defaults to 120s. */
   gracePeriodSeconds?: number;
 };
@@ -30,13 +27,12 @@ type WifiGateOptions = {
  * Campus anti-cheat: exam requires any Wi‑Fi connection on the correct network.
  * Turning Wi‑Fi off (or leaving Wi‑Fi) locks the exam until reconnect succeeds.
  * Connecting to the WRONG Wi-Fi is also detected and reported separately.
- * Includes a configurable grace period (default 120 seconds / 2 minutes) before:
- *   (a) a hard Reconnect PIN is required, and
- *   (b) onGraceExpired() is called to trigger auto-submission.
+ * Includes a configurable grace period before a reconnect PIN is required
+ * for Wi-Fi loss or a wrong-network change.
  *
- * When Wi‑Fi is up but the proctor peer is unreachable and the SSID matches,
- * we first refresh the host IP from the cloud (proctor may have changed networks)
- * before locking. Proctor-side network changes do not count as examinee violations.
+ * When Wi-Fi is up but the proctor peer is unreachable and the SSID matches,
+ * the saved exam identity can be rediscovered on the local LAN. Proctor-side
+ * network changes do not count as examinee violations.
  *
  * Three disconnect reasons:
  *   'wifi_lost'             — Wi-Fi turned off or dropped entirely
@@ -46,7 +42,6 @@ type WifiGateOptions = {
 export function useWifiExamGate({
   enabled,
   onDisconnect,
-  onGraceExpired,
   gracePeriodSeconds,
 }: WifiGateOptions) {
   const [wifiLocked, setWifiLocked] = useState(false);
@@ -57,8 +52,6 @@ export function useWifiExamGate({
   const [reconnectFailed, setReconnectFailed] = useState(false);
   const wasConnected = useRef(true);
   const disconnectStartTime = useRef<number | null>(null);
-  const graceExpiredRef = useRef(false);
-  const peerReconnectInFlight = useRef(false);
   const tickRef = useRef<() => void>(() => {});
 
   const effectiveGraceSeconds =
@@ -68,9 +61,6 @@ export function useWifiExamGate({
 
   const onDisconnectRef = useRef(onDisconnect);
   onDisconnectRef.current = onDisconnect;
-
-  const onGraceExpiredRef = useRef(onGraceExpired);
-  onGraceExpiredRef.current = onGraceExpired;
 
   const checkWifi = useCallback(async (): Promise<boolean> => {
     const ok = await isWifiConnected();
@@ -86,8 +76,11 @@ export function useWifiExamGate({
     }
 
     if (await PeerExamClient.isActive()) {
-      await PeerExamClient.refreshHostFromCloud();
-      const reachable = await PeerExamClient.ping();
+      let reachable = await PeerExamClient.ping();
+      if (!reachable) {
+        await PeerExamClient.refreshHostOnLan();
+        reachable = await PeerExamClient.ping();
+      }
       if (!reachable) {
         setWifiLocked(true);
         setDisconnectReason('proctor_network_change');
@@ -103,7 +96,6 @@ export function useWifiExamGate({
       setDisconnectReason(null);
       setGraceSecondsRemaining(null);
       setReconnectFailed(false);
-      graceExpiredRef.current = false;
       wasConnected.current = true;
       disconnectStartTime.current = null;
       return true;
@@ -119,44 +111,12 @@ export function useWifiExamGate({
       setDisconnectReason(null);
       setGraceSecondsRemaining(null);
       setReconnectFailed(false);
-      graceExpiredRef.current = false;
       wasConnected.current = true;
       disconnectStartTime.current = null;
       return;
     }
 
     let cancelled = false;
-
-    const retryProctorHost = async () => {
-      if (peerReconnectInFlight.current) return;
-      peerReconnectInFlight.current = true;
-      let delayMs = 1000;
-
-      try {
-        while (!cancelled) {
-          if (AppState.currentState !== 'active') {
-            await new Promise((resolve) => setTimeout(resolve, 1000));
-            continue;
-          }
-
-          const netState = await Network.getNetworkStateAsync();
-          if (netState.type !== Network.NetworkStateType.WIFI) {
-            await new Promise((resolve) => setTimeout(resolve, 1000));
-            continue;
-          }
-
-          if (await PeerExamClient.ping()) break;
-          await PeerExamClient.refreshHostFromCloud();
-          if (await PeerExamClient.ping()) break;
-
-          await new Promise((resolve) => setTimeout(resolve, delayMs));
-          delayMs = Math.min(delayMs * 2, 15000);
-        }
-      } finally {
-        peerReconnectInFlight.current = false;
-        if (!cancelled) tickRef.current();
-      }
-    };
 
     const tick = async () => {
       const netState = await Network.getNetworkStateAsync();
@@ -192,16 +152,10 @@ export function useWifiExamGate({
           reason = 'wrong_network';
         } else {
           // SSIDs match (or we can't read them) — check if the proctor is reachable.
-          if (peerReconnectInFlight.current) {
-            serverReachable = false;
+          serverReachable = await PeerExamClient.ping();
+          if (!serverReachable) {
+            // Reconnect through the single LAN-only student reconnect loop.
             reason = 'proctor_network_change';
-          } else {
-            serverReachable = await PeerExamClient.ping();
-            if (!serverReachable) {
-              // Try the cached host and cloud-resolved host with exponential backoff.
-              reason = 'proctor_network_change';
-              void retryProctorHost();
-            }
           }
         }
       }
@@ -215,7 +169,6 @@ export function useWifiExamGate({
         setDisconnectReason(reason);
         if (!disconnectStartTime.current) {
           disconnectStartTime.current = Date.now();
-          graceExpiredRef.current = false;
         }
 
         const elapsed = (Date.now() - disconnectStartTime.current) / 1000;
@@ -227,11 +180,6 @@ export function useWifiExamGate({
         const escalatesPin = reason === 'wifi_lost' || reason === 'wrong_network';
         if (escalatesPin && elapsed > effectiveGraceSeconds) {
           setRequiresPin(true);
-          // Call onGraceExpired exactly once.
-          if (!graceExpiredRef.current) {
-            graceExpiredRef.current = true;
-            onGraceExpiredRef.current?.();
-          }
         }
 
         if (wasConnected.current) {
@@ -244,7 +192,6 @@ export function useWifiExamGate({
           setDisconnectReason(null);
           setGraceSecondsRemaining(null);
           setReconnectFailed(false);
-          graceExpiredRef.current = false;
           wasConnected.current = true;
           disconnectStartTime.current = null;
         }

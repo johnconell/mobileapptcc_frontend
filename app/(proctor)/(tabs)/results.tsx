@@ -318,7 +318,7 @@ export default function ProctorResultsScreen() {
   const lobbies: ExamLobby[] = useMemo(() => {
     const list: ExamLobby[] = [];
     const passingPercentage =
-      (pack as any)?.grading_settings?.[0]?.passing_percentage ?? 75;
+      (pack as any)?.grading_settings?.[0]?.passing_percentage ?? 50;
 
     const applicantMap = new Map<string, NonNullable<OfflinePack['applicants']>[0]>();
     for (const a of pack?.applicants ?? []) {
@@ -504,7 +504,7 @@ export default function ProctorResultsScreen() {
   const passingPercentage =
     Number((pack as any)?.grading_settings?.[0]?.passing_percentage) > 0
       ? Number((pack as any).grading_settings[0].passing_percentage)
-      : 75;
+      : 50;
   const totalSubmissions = rawResults.length;
   const passedSubmissions = rawResults.filter(
     (r) => Number(r.score) >= passingPercentage,

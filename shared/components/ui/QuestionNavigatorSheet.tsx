@@ -1,17 +1,28 @@
-import React, { memo, useCallback, useMemo } from 'react';
+import React, {
+  createContext,
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
+  Animated,
+  InteractionManager,
   Modal,
   Pressable,
-  ScrollView,
+  SectionList,
   StyleSheet,
   Text,
   useWindowDimensions,
   View,
 } from 'react-native';
-import { X } from 'lucide-react-native';
+import { Flag, SkipForward, X } from 'lucide-react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useThemeTokens } from '@/shared/contexts/ThemeContext';
 import type { ExamAnswer, Question } from '@/shared/types';
-import { isQuestionAnswered } from '@/features/examinations/utils/questionNavigation';
+import { findNextUnansweredQuestionIndex, isQuestionAnswered } from '@/features/examinations/utils/questionNavigation';
 
 export interface QuestionNavigatorSheetProps {
   visible: boolean;
@@ -20,16 +31,150 @@ export interface QuestionNavigatorSheetProps {
   answers: Record<string, ExamAnswer>;
   flags: Record<string, boolean>;
   currentIndex: number;
-  onJumpToQuestion: (index: number) => void;
+  onJumpToQuestion: (questionNumber: number) => void;
   tutorialQuestionNumber?: number;
   tutorialQuestionRef?: React.Ref<View>;
   tutorialOverlay?: React.ReactNode;
   tutorialOnScroll?: () => void;
+  closeOnNextUnanswered?: boolean;
 }
+
+type Filter = 'all' | 'answered' | 'notSure' | 'unanswered';
+
+type CategoryItem = { question: Question; index: number; number: number };
+
+type CategorySection = {
+  title: string;
+  data: CategoryItem[][];
+  questions: CategoryItem[];
+  answeredCount: number;
+};
+
+export const NavigatorTutorialLayoutContext = createContext<{ sheetTop: number | null }>({ sheetTop: null });
 
 function categoryKeyOf(question: Question): string {
   return (question.category || question.subjectId || 'General').trim() || 'General';
 }
+
+interface TileProps {
+  item: CategoryItem;
+  answered: boolean;
+  flagged: boolean;
+  current: boolean;
+  matchesFilter: boolean;
+  target: boolean;
+  width: number;
+  isDark: boolean;
+  sheetBackground: string;
+  tutorialQuestionNumber?: number;
+  tutorialQuestionRef?: React.Ref<View>;
+  onPress: (questionNumber: number) => void;
+}
+
+const NavigatorTile = memo(({
+  item,
+  answered,
+  flagged,
+  current,
+  matchesFilter,
+  target,
+  width,
+  isDark,
+  sheetBackground,
+  tutorialQuestionNumber,
+  tutorialQuestionRef,
+  onPress,
+}: TileProps) => {
+  const isNotSure = flagged && !answered;
+  let backgroundColor: string;
+  let borderColor: string;
+  let textColor: string;
+
+  if (answered) {
+    backgroundColor = isDark ? '#6268BB' : '#3B3F9E';
+    borderColor = backgroundColor;
+    textColor = '#FFFFFF';
+  } else if (isNotSure) {
+    backgroundColor = isDark ? '#3A301E' : '#FFF3D3';
+    borderColor = isDark ? '#E2BA70' : '#E0A21A';
+    textColor = isDark ? '#F4D98A' : '#6B4A00';
+  } else {
+    backgroundColor = isDark ? '#252A35' : '#E9ECF4';
+    borderColor = isDark ? '#4A5063' : '#D5DAE8';
+    textColor = isDark ? '#F4F6FB' : '#1A1D2E';
+  }
+
+  const ringColor = isDark ? '#59B8F1' : '#0A7FC2';
+  const status = answered ? 'answered' : (isNotSure ? 'not sure' : 'unanswered');
+
+  return (
+    <Pressable
+      ref={item.number === tutorialQuestionNumber ? tutorialQuestionRef : undefined}
+      testID={item.number === tutorialQuestionNumber ? 'tutorial-question-5' : undefined}
+      onPress={() => {
+        if (__DEV__) {
+          console.info('[QuestionNavigatorSheet] jump tile pressed', {
+            questionNumber: item.number,
+            displayedOrderIndex: item.index,
+          });
+        }
+        onPress(item.number);
+      }}
+      accessibilityRole="button"
+      accessibilityLabel={`Question ${item.number}, ${status}`}
+      accessibilityState={{ selected: current }}
+      style={{ width }}
+    >
+      <View
+        style={[
+          styles.tile,
+          {
+            backgroundColor: backgroundColor ?? (isDark ? '#252A35' : '#E9ECF4'),
+            borderColor: borderColor ?? (isDark ? '#4A5063' : '#D5DAE8'),
+            opacity: matchesFilter ? 1 : 0.2,
+          },
+        ]}
+      >
+        {current && (
+          <>
+            <View
+              pointerEvents="none"
+              style={[
+                styles.currentGap,
+                { borderColor: sheetBackground ?? (isDark ? '#222730' : '#F3F5FA') },
+              ]}
+            />
+            <View
+              pointerEvents="none"
+              style={[styles.currentRing, { borderColor: ringColor }]}
+            />
+          </>
+        )}
+        {flagged && (
+          <View pointerEvents="none" style={styles.flagIcon}>
+            <Flag
+              size={11}
+              strokeWidth={2.2}
+              color={textColor ?? (answered ? '#FFFFFF' : (isDark ? '#F4D98A' : '#6B4A00'))}
+              fill={answered ? (textColor ?? '#FFFFFF') : 'transparent'}
+            />
+          </View>
+        )}
+        {target && (
+          <View pointerEvents="none" style={[styles.targetDot, { backgroundColor: ringColor }]} />
+        )}
+        <Text
+          numberOfLines={1}
+          style={[styles.tileText, { color: textColor ?? (isDark ? '#F4F6FB' : '#1A1D2E') }]}
+        >
+          {item.number}
+        </Text>
+      </View>
+    </Pressable>
+  );
+});
+
+NavigatorTile.displayName = 'NavigatorTile';
 
 function QuestionNavigatorSheetComponent({
   visible,
@@ -43,252 +188,428 @@ function QuestionNavigatorSheetComponent({
   tutorialQuestionRef,
   tutorialOverlay,
   tutorialOnScroll,
+  closeOnNextUnanswered = true,
 }: QuestionNavigatorSheetProps) {
   const { theme, isDark } = useThemeTokens();
-  const { height: windowHeight } = useWindowDimensions();
+  const insets = useSafeAreaInsets();
+  const { width: windowWidth, height: windowHeight } = useWindowDimensions();
+  const sectionListRef = useRef<SectionList<CategoryItem[], CategorySection>>(null);
+  const sheetTranslateY = useRef(new Animated.Value(windowHeight)).current;
+  const [filter, setFilter] = useState<Filter>('all');
+  const [targetIndex, setTargetIndex] = useState<number | null>(null);
+  const [statusMessage, setStatusMessage] = useState('Tap any number to jump to it.');
+  const [contentWidth, setContentWidth] = useState(windowWidth - 28);
+  const [tutorialSheetTop, setTutorialSheetTop] = useState<number | null>(null);
 
-  const categoriesData = useMemo(() => {
-    const map = new Map<string, Array<{ question: Question; index: number }>>();
+  const sheetBackground = isDark ? '#222730' : '#F3F5FA';
+  const resolvedNavigatorColors = useMemo(() => ({
+    tileUnanswered: isDark ? '#252A35' : '#E9ECF4',
+    filterButton: isDark ? '#252A35' : '#FFFFFF',
+    primaryButton: isDark ? '#6268BB' : '#3B3F9E',
+  }), [isDark]);
+  const tileWidth = useMemo(() => {
+    return Math.max(0, (contentWidth - 32) / 5);
+  }, [contentWidth]);
+
+  const loggedThemeColorsRef = useRef(new Set<boolean>());
+  useEffect(() => {
+    if (!__DEV__ || loggedThemeColorsRef.current.has(isDark)) return;
+    loggedThemeColorsRef.current.add(isDark);
+    console.info('[QuestionNavigatorSheet resolved colors]', {
+      mode: isDark ? 'dark' : 'light',
+      ...resolvedNavigatorColors,
+    });
+  }, [isDark, resolvedNavigatorColors]);
+
+  const categoriesData = useMemo<CategorySection[]>(() => {
+    const map = new Map<string, CategoryItem[]>();
     questions.forEach((question, index) => {
       const name = categoryKeyOf(question);
       const items = map.get(name) ?? [];
-      items.push({ question, index });
+      items.push({ question, index, number: index + 1 });
       map.set(name, items);
     });
-    return Array.from(map.entries()).map(([name, items]) => {
+
+    return Array.from(map.entries()).map(([title, items]) => {
+      const rows: CategoryItem[][] = [];
+      for (let i = 0; i < items.length; i += 5) {
+        rows.push(items.slice(i, i + 5));
+      }
       const answeredCount = items.filter(({ question }) =>
         isQuestionAnswered(answers[question.id]),
       ).length;
-      return { name, items, answeredCount };
+      return { title, data: rows, questions: items, answeredCount };
     });
   }, [questions, answers]);
 
-  const handleSelectQuestion = useCallback(
-    (index: number) => {
-      onJumpToQuestion(index);
-      onClose();
-    },
-    [onJumpToQuestion, onClose],
-  );
+  const counts = useMemo(() => {
+    let answered = 0;
+    let notSure = 0;
+    for (const question of questions) {
+      const isAnswered = isQuestionAnswered(answers[question.id]);
+      if (isAnswered) answered += 1;
+      else if (Boolean(flags[question.id])) notSure += 1;
+    }
+    return {
+      all: questions.length,
+      answered,
+      notSure,
+      unanswered: questions.length - answered - notSure,
+    };
+  }, [questions, answers, flags]);
 
-  const currentHighlightColor = isDark ? '#60A5FA' : '#0284C7';
+  const matchesFilter = useCallback((index: number) => {
+    const question = questions[index];
+    if (!question) return true;
+    const answered = isQuestionAnswered(answers[question.id]);
+    const flagged = Boolean(flags[question.id]);
+    if (filter === 'answered') return answered;
+    if (filter === 'notSure') return flagged && !answered;
+    if (filter === 'unanswered') return !answered && !flagged;
+    return true;
+  }, [answers, flags, filter, questions]);
+
+  useEffect(() => {
+    if (visible) {
+      sheetTranslateY.setValue(windowHeight);
+      Animated.timing(sheetTranslateY, {
+        toValue: 0,
+        duration: 220,
+        useNativeDriver: true,
+      }).start();
+    }
+  }, [visible, sheetTranslateY, windowHeight]);
+
+  const closeWithAnimation = useCallback((afterClose?: () => void) => {
+    Animated.timing(sheetTranslateY, {
+      toValue: windowHeight,
+      duration: 180,
+      useNativeDriver: true,
+    }).start(({ finished }) => {
+      if (!finished) return;
+      onClose();
+      if (afterClose) InteractionManager.runAfterInteractions(afterClose);
+    });
+  }, [onClose, sheetTranslateY, windowHeight]);
+
+  useEffect(() => {
+    if (!visible) return;
+    setTargetIndex(null);
+    setStatusMessage('Tap any number to jump to it.');
+  }, [visible]);
+
+  useEffect(() => {
+    if (!visible || currentIndex < 0) return;
+    let sectionIndex = -1;
+    let itemIndex = -1;
+    for (let s = 0; s < categoriesData.length; s += 1) {
+      const rowIndex = categoriesData[s].questions.findIndex((item) => item.index === currentIndex);
+      if (rowIndex >= 0) {
+        sectionIndex = s;
+        itemIndex = Math.floor(rowIndex / 5);
+        break;
+      }
+    }
+    if (sectionIndex >= 0) {
+      const timer = setTimeout(() => {
+        sectionListRef.current?.scrollToLocation({
+          sectionIndex,
+          itemIndex,
+          viewPosition: 0.08,
+          animated: false,
+        });
+      }, 80);
+      return () => clearTimeout(timer);
+    }
+  }, [visible, currentIndex, categoriesData]);
+
+  const handleSelectQuestion = useCallback((questionNumber: number) => {
+    closeWithAnimation(() => onJumpToQuestion(questionNumber));
+  }, [closeWithAnimation, onJumpToQuestion]);
+
+  const handleNextUnanswered = useCallback(() => {
+    const index = findNextUnansweredQuestionIndex(
+      questions,
+      currentIndex,
+      (question) => isQuestionAnswered(answers[question.id]),
+    );
+    if (index === null) {
+      setTargetIndex(null);
+      setStatusMessage('All questions are answered.');
+      return;
+    }
+
+    const question = questions[index];
+    setTargetIndex(index);
+    setStatusMessage(`Question ${index + 1} · ${categoryKeyOf(question)}`);
+
+    if (closeOnNextUnanswered) {
+      closeWithAnimation(() => onJumpToQuestion(index + 1));
+      return;
+    }
+
+    let sectionIndex = -1;
+    let itemIndex = -1;
+    for (let s = 0; s < categoriesData.length; s += 1) {
+      const rowIndex = categoriesData[s].questions.findIndex((item) => item.index === index);
+      if (rowIndex >= 0) {
+        sectionIndex = s;
+        itemIndex = Math.floor(rowIndex / 5);
+        break;
+      }
+    }
+    if (sectionIndex >= 0) {
+      sectionListRef.current?.scrollToLocation({
+        sectionIndex,
+        itemIndex,
+        viewPosition: 0.18,
+        animated: true,
+      });
+    }
+  }, [answers, categoriesData, closeOnNextUnanswered, closeWithAnimation, currentIndex, onJumpToQuestion, questions]);
+
+  const filterButtons: Array<{ key: Filter; label: string; count: number; swatch?: 'answered' | 'notSure' | 'unanswered' }> = [
+    { key: 'all', label: 'All', count: counts.all },
+    { key: 'answered', label: 'Answered', count: counts.answered, swatch: 'answered' },
+    { key: 'notSure', label: 'Not sure', count: counts.notSure, swatch: 'notSure' },
+    { key: 'unanswered', label: 'Unanswered', count: counts.unanswered, swatch: 'unanswered' },
+  ];
+
+  const getFilterSwatch = (kind?: 'answered' | 'notSure' | 'unanswered') => {
+    if (kind === 'answered') {
+      return { backgroundColor: isDark ? '#6268BB' : '#3B3F9E', borderColor: isDark ? '#6268BB' : '#3B3F9E' };
+    }
+    if (kind === 'notSure') {
+      return {
+        backgroundColor: isDark ? '#3A301E' : '#FFF3D3',
+        borderColor: isDark ? '#E2BA70' : '#E0A21A',
+      };
+    }
+    return {
+      backgroundColor: isDark ? '#252A35' : '#E9ECF4',
+      borderColor: isDark ? '#4A5063' : '#D5DAE8',
+    };
+  };
 
   return (
-    <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
-      <View style={[styles.overlay, { backgroundColor: `${isDark ? theme.bg : theme.text}73` }]}>
+    <Modal visible={visible} transparent animationType="none" onRequestClose={() => closeWithAnimation()}>
+      <View style={[styles.overlay, { backgroundColor: isDark ? 'rgba(0,0,0,0.70)' : 'rgba(26,29,46,0.50)' }]}>
         <Pressable
           style={StyleSheet.absoluteFill}
-          onPress={onClose}
+          onPress={() => closeWithAnimation()}
+          accessibilityRole="button"
           accessibilityLabel="Close jump to question sheet"
         />
 
-        <View
+        <Animated.View
+          onLayout={tutorialOverlay ? (event) => {
+            const nextTop = event.nativeEvent.layout.y;
+            setTutorialSheetTop((current) => current === nextTop ? current : nextTop);
+          } : undefined}
           style={[
             styles.sheet,
             {
-              backgroundColor: isDark ? '#222730' : theme.surface,
-              borderColor: theme.border,
+              backgroundColor: sheetBackground,
               maxHeight: Math.min(windowHeight * 0.88, 760),
+              paddingBottom: 10 + insets.bottom,
+              transform: [{ translateY: sheetTranslateY }],
             },
           ]}
         >
-          <View style={[styles.dragHandle, { backgroundColor: theme.border }]} />
-
-          <View style={styles.titleRow}>
-            <Text style={[styles.sheetTitle, { color: theme.text }]}>Jump to Question</Text>
-            <Pressable
-              onPress={onClose}
-              accessibilityRole="button"
-              accessibilityLabel="Close sheet"
-              style={[styles.closeBtn, { backgroundColor: theme.surfaceAlt, borderColor: theme.border }]}
-            >
-              <X size={18} color={theme.textSecondary} strokeWidth={2.2} />
-            </Pressable>
-          </View>
-
-          <View style={styles.legendRow} accessibilityLabel="Question status legend">
-            <Legend color={theme.accent} label="Answered" textColor={theme.text} />
-            <Legend
-              color={theme.notSure.bg}
-              borderColor={theme.notSure.border}
-              dotColor={theme.notSure.dot}
-              label="Not Sure"
-              textColor={theme.text}
-            />
-            <Legend
-              color={isDark ? theme.surfaceAlt : '#EDEEF4'}
-              borderColor={theme.border}
-              label="Unanswered"
-              textColor={theme.text}
-            />
-            <Legend
-              color={theme.surface}
-              borderColor={currentHighlightColor}
-              label="Current"
-              textColor={theme.text}
-              borderWidth={2.5}
-            />
-          </View>
-
-          <ScrollView
-            style={styles.gridScroll}
-            contentContainerStyle={styles.gridContent}
-            showsVerticalScrollIndicator
-            onMomentumScrollEnd={tutorialOnScroll}
-            onScrollEndDrag={tutorialOnScroll}
-          >
-            {categoriesData.map((category) => {
-              // Chunk items into exact rows of 5 buttons each
-              const rows: Array<Array<{ question: Question; index: number }>> = [];
-              for (let i = 0; i < category.items.length; i += 5) {
-                rows.push(category.items.slice(i, i + 5));
-              }
-
-              return (
-                <View key={category.name} style={styles.categoryBlock}>
-                  <View style={styles.categoryHeader}>
-                    <Text style={[styles.categoryTitle, { color: theme.text }]}>
-                      {category.name}
-                    </Text>
-                    <Text style={[styles.categoryCount, { color: theme.textSecondary }]}>
-                      ({category.answeredCount}/{category.items.length})
-                    </Text>
+          <View style={[styles.fixedHeader, { borderBottomColor: isDark ? 'rgba(255,255,255,0.08)' : '#E1E4F0' }]}>
+            <View style={[styles.dragHandle, { backgroundColor: isDark ? '#4A5063' : '#C5CAE0' }]} />
+            <View style={styles.titleRow}>
+              <View style={styles.titleProgress}>
+                <Text style={[styles.sheetTitle, { color: theme.text }]}>Jump to Question</Text>
+                <View style={styles.progressRow}>
+                  <View style={[styles.progressTrack, { backgroundColor: isDark ? '#343A48' : '#DADEEE' }]}>
+                    <View
+                      style={[
+                        styles.progressFill,
+                        {
+                          backgroundColor: isDark ? '#8F94E8' : '#3B3F9E',
+                          width: `${counts.all ? (counts.answered / counts.all) * 100 : 0}%`,
+                        },
+                      ]}
+                    />
                   </View>
+                  <Text numberOfLines={1} style={[styles.progressText, { color: theme.textSecondary }]}>
+                    {counts.answered} of {counts.all} answered
+                  </Text>
+                </View>
+              </View>
+              <Pressable
+                onPress={() => closeWithAnimation()}
+                accessibilityRole="button"
+                accessibilityLabel="Close sheet"
+                style={styles.closePressable}
+              >
+                <View
+                  style={[
+                    styles.closeBtn,
+                    {
+                      backgroundColor: isDark ? '#2A2F3A' : '#EDEFF7',
+                      borderColor: isDark ? '#4A5063' : '#D5DAE8',
+                    },
+                  ]}
+                >
+                  <X size={18} color={theme.text ?? (isDark ? '#FFFFFF' : '#1A1D2E')} strokeWidth={2.2} />
+                </View>
+              </Pressable>
+            </View>
 
-                  <View style={styles.categoryGrid}>
-                    {rows.map((rowItems, rowIndex) => (
-                      <View key={rowIndex} style={styles.gridRow}>
-                        {rowItems.map(({ question, index }) => {
-                          const answered = isQuestionAnswered(answers[question.id]);
-                          const flagged = Boolean(flags[question.id]);
-                          const current = index === currentIndex;
-                          const number = Number.isFinite(question.number)
-                            ? question.number
-                            : index + 1;
-
-                          let backgroundColor = isDark ? theme.surfaceAlt : '#EDEEF4';
-                          let borderColor = theme.border;
-                          let textColor = theme.text;
-
-                          if (flagged) {
-                            backgroundColor = theme.notSure.bg;
-                            borderColor = theme.notSure.border;
-                            textColor = theme.notSure.text;
-                          } else if (answered) {
-                            backgroundColor = theme.accent;
-                            borderColor = theme.accent;
-                            textColor = theme.onAccent;
-                          }
-
-                          if (current) {
-                            borderColor = currentHighlightColor;
-                          }
-
-                          return (
-                            <Pressable
-                              key={question.id}
-                              testID={number === tutorialQuestionNumber ? 'tutorial-question-5' : undefined}
-                              ref={number === tutorialQuestionNumber ? tutorialQuestionRef : undefined}
-                              onPress={() => handleSelectQuestion(index)}
-                              accessibilityRole="button"
-                              accessibilityLabel={`Question ${number}${flagged ? ', marked as not sure' : ''}${answered ? ', answered' : ', unanswered'}${current ? ', current question' : ''}`}
-                              style={[
-                                styles.gridButton,
-                                {
-                                  backgroundColor,
-                                  borderColor,
-                                  borderWidth: current ? 2.5 : 1,
-                                },
-                              ]}
-                            >
-                              <Text
-                                numberOfLines={1}
-                                style={[
-                                  styles.gridButtonText,
-                                  {
-                                    color: textColor,
-                                    fontWeight: current ? '700' : '600',
-                                  },
-                                ]}
-                              >
-                                {number}
-                              </Text>
-
-                              {/* Flagged / Not Sure dot indicator at top-right */}
-                              {flagged && (
-                                <View
-                                  style={[
-                                    styles.flagBadge,
-                                    { backgroundColor: theme.notSure.dot },
-                                  ]}
-                                />
-                              )}
-
-                              {/* If both answered and flagged, show blue answered pip indicator */}
-                              {flagged && answered && (
-                                <View
-                                  style={[
-                                    styles.answeredPip,
-                                    { backgroundColor: theme.accent },
-                                  ]}
-                                />
-                              )}
-                            </Pressable>
-                          );
-                        })}
-
-                        {/* Fill trailing empty slots in partial row to keep equal sizing */}
-                        {Array.from({ length: 5 - rowItems.length }).map((_, placeholderIdx) => (
-                          <View
-                            key={`placeholder-${placeholderIdx}`}
-                            style={styles.gridPlaceholder}
-                          />
-                        ))}
+            <View
+              style={styles.filterRow}
+              onLayout={(event) => setContentWidth(event.nativeEvent.layout.width)}
+            >
+              {filterButtons.map((button) => {
+                const selected = filter === button.key;
+                const swatch = getFilterSwatch(button.swatch);
+                return (
+                  <Pressable
+                    key={button.key}
+                    onPress={() => setFilter(button.key)}
+                    accessibilityRole="button"
+                    accessibilityLabel={`${button.label}, ${button.count}`}
+                    accessibilityState={{ selected }}
+                    style={styles.filterPressable}
+                  >
+                    <View
+                      style={[
+                        styles.filterButton,
+                        {
+                          backgroundColor: selected
+                            ? (isDark ? '#343858' : '#E3E5F7')
+                            : (resolvedNavigatorColors.filterButton ?? (isDark ? '#252A35' : '#FFFFFF')),
+                          borderColor: selected
+                            ? (isDark ? '#A5AAFF' : '#3B3F9E')
+                            : (isDark ? '#4A5063' : '#D5DAE8'),
+                        },
+                      ]}
+                    >
+                      <View style={styles.filterCountRow}>
+                        {button.swatch && (
+                          <View style={[styles.filterSwatch, swatch]} />
+                        )}
+                        <Text style={[styles.filterCount, { color: theme.text ?? (isDark ? '#FFFFFF' : '#1A1D2E') }]}>{button.count}</Text>
                       </View>
-                    ))}
+                      <Text
+                        numberOfLines={1}
+                        style={[
+                          styles.filterLabel,
+                          {
+                            color: selected
+                              ? (isDark ? '#D8DAFF' : '#2A2E80')
+                              : (theme.textSecondary ?? (isDark ? '#E1E4EC' : '#5A5F78')),
+                          },
+                        ]}
+                      >
+                        {button.label}
+                      </Text>
+                    </View>
+                  </Pressable>
+                );
+              })}
+            </View>
+          </View>
+
+          <SectionList
+            ref={sectionListRef}
+            style={styles.scrollArea}
+            contentContainerStyle={styles.scrollContent}
+            sections={categoriesData}
+            keyExtractor={(row) => String(row[0]?.number ?? 'empty')}
+            stickySectionHeadersEnabled
+            showsVerticalScrollIndicator
+            scrollEventThrottle={16}
+            nestedScrollEnabled
+            onScrollEndDrag={tutorialOnScroll}
+            onMomentumScrollEnd={tutorialOnScroll}
+            renderSectionHeader={({ section }) => {
+              const categoryProgress = section.answeredCount / section.questions.length;
+              return (
+                <View style={[styles.sectionHeader, { backgroundColor: sheetBackground }]}>
+                  <Text style={[styles.sectionTitle, { color: theme.text }]}>{section.title}</Text>
+                  <Text style={[styles.sectionCount, { color: theme.textSecondary }]}>
+                    ({section.answeredCount}/{section.questions.length})
+                  </Text>
+                  <View style={[styles.categoryTrack, { backgroundColor: isDark ? '#343A48' : '#DADEEE' }]}>
+                    <View
+                      style={[
+                        styles.categoryFill,
+                        {
+                          backgroundColor: isDark ? '#8F94E8' : '#3B3F9E',
+                          width: `${categoryProgress * 100}%`,
+                        },
+                      ]}
+                    />
                   </View>
                 </View>
               );
-            })}
-          </ScrollView>
-        </View>
-        {tutorialOverlay}
+            }}
+            renderItem={({ item: row, section }) => (
+              <View style={styles.gridRow}>
+                {row.map((item) => {
+                  const question = item.question;
+                  const answered = isQuestionAnswered(answers[question.id]);
+                  const flagged = Boolean(flags[question.id]);
+                  return (
+                    <NavigatorTile
+                      key={question.id}
+                      item={item}
+                      answered={answered}
+                      flagged={flagged}
+                      current={item.index === currentIndex}
+                      matchesFilter={matchesFilter(item.index)}
+                      target={item.index === targetIndex}
+                      width={tileWidth}
+                      isDark={isDark}
+                      sheetBackground={sheetBackground}
+                      tutorialQuestionNumber={tutorialQuestionNumber}
+                      tutorialQuestionRef={tutorialQuestionRef}
+                      onPress={handleSelectQuestion}
+                    />
+                  );
+                })}
+                {Array.from({ length: 5 - row.length }).map((_, placeholderIndex) => (
+                  <View key={`placeholder-${placeholderIndex}`} style={{ width: tileWidth, height: 44 }} />
+                ))}
+              </View>
+            )}
+          />
+
+          <View style={[styles.fixedFooter, { borderTopColor: isDark ? 'rgba(255,255,255,0.08)' : '#E1E4F0' }]}>
+            <Pressable
+              onPress={handleNextUnanswered}
+              accessibilityRole="button"
+              accessibilityLabel="Go to next unanswered"
+              style={styles.nextPressable}
+            >
+              <View
+                style={[
+                  styles.nextButton,
+                  { backgroundColor: resolvedNavigatorColors.primaryButton ?? (isDark ? '#6268BB' : '#3B3F9E') },
+                ]}
+              >
+                <SkipForward size={17} color="#FFFFFF" strokeWidth={2.2} />
+                <Text style={styles.nextButtonText}>Go to next unanswered</Text>
+              </View>
+            </Pressable>
+            <Text
+              numberOfLines={1}
+              style={[styles.statusMessage, { color: isDark ? '#C9CCFF' : '#2F3390' }]}
+            >
+              {statusMessage}
+            </Text>
+          </View>
+        </Animated.View>
+        {tutorialOverlay ? (
+          <NavigatorTutorialLayoutContext.Provider value={{ sheetTop: tutorialSheetTop }}>
+            {tutorialOverlay}
+          </NavigatorTutorialLayoutContext.Provider>
+        ) : null}
       </View>
     </Modal>
-  );
-}
-
-function Legend({
-  color,
-  borderColor,
-  dotColor,
-  label,
-  textColor,
-  borderWidth = 1,
-}: {
-  color: string;
-  borderColor?: string;
-  dotColor?: string;
-  label: string;
-  textColor: string;
-  borderWidth?: number;
-}) {
-  return (
-    <View style={styles.legendItem}>
-      <View
-        style={[
-          styles.legendSquare,
-          {
-            backgroundColor: color,
-            borderColor: borderColor ?? color,
-            borderWidth,
-          },
-        ]}
-      >
-        {dotColor && <View style={[styles.legendDot, { backgroundColor: dotColor }]} />}
-      </View>
-      <Text style={[styles.legendLabel, { color: textColor }]}>{label}</Text>
-    </View>
   );
 }
 
@@ -300,17 +621,20 @@ const styles = StyleSheet.create({
     justifyContent: 'flex-end',
   },
   sheet: {
-    borderTopLeftRadius: 22,
-    borderTopRightRadius: 22,
-    borderTopWidth: 1,
-    borderLeftWidth: 1,
-    borderRightWidth: 1,
-    paddingHorizontal: 16,
-    paddingTop: 10,
-    paddingBottom: 24,
+    height: '88%',
+    maxHeight: 760,
+    borderTopLeftRadius: 24,
+    borderTopRightRadius: 24,
+    flexDirection: 'column',
+  },
+  fixedHeader: {
+    flexShrink: 0,
+    paddingHorizontal: 14,
+    paddingTop: 8,
+    paddingBottom: 10,
   },
   dragHandle: {
-    width: 36,
+    width: 38,
     height: 4,
     borderRadius: 2,
     alignSelf: 'center',
@@ -319,110 +643,197 @@ const styles = StyleSheet.create({
   titleRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
-    marginBottom: 14,
+  },
+  titleProgress: {
+    flex: 1,
+    minWidth: 0,
   },
   sheetTitle: {
-    fontSize: 18,
-    fontWeight: '700',
+    fontSize: 19,
+    fontWeight: '500',
+  },
+  progressRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginTop: 5,
+  },
+  progressTrack: {
+    flex: 1,
+    height: 6,
+    borderRadius: 3,
+    overflow: 'hidden',
+  },
+  progressFill: {
+    height: 6,
+    borderRadius: 3,
+  },
+  progressText: {
+    fontSize: 12.5,
   },
   closeBtn: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
+    width: 38,
+    height: 38,
+    borderRadius: 19,
     borderWidth: 1,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  legendRow: {
+  closePressable: {
+    width: 38,
+    height: 38,
+    marginLeft: 10,
+  },
+  filterRow: {
     flexDirection: 'row',
+    gap: 6,
+    marginTop: 12,
+  },
+  filterButton: {
+    width: '100%',
+    height: 54,
+    minWidth: 0,
+    borderWidth: 1.5,
+    borderRadius: 14,
+    flexDirection: 'column',
     alignItems: 'center',
-    justifyContent: 'space-between',
-    marginBottom: 16,
+    justifyContent: 'center',
+    gap: 2,
     paddingHorizontal: 2,
   },
-  legendItem: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
+  filterPressable: {
+    flex: 1,
+    minWidth: 0,
   },
-  legendSquare: {
-    width: 14,
-    height: 14,
-    borderRadius: 3,
-    position: 'relative',
+  filterCountRow: {
+    flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
   },
-  legendDot: {
+  filterSwatch: {
+    width: 14,
+    height: 14,
+    borderRadius: 4,
+    borderWidth: 1,
+    marginRight: 5,
+  },
+  filterCount: {
+    fontSize: 17,
+    fontWeight: '500',
+    lineHeight: 17,
+  },
+  filterLabel: {
+    fontSize: 11.5,
+    lineHeight: 13,
+  },
+  scrollArea: {
+    flex: 1,
+  },
+  scrollContent: {
+    paddingHorizontal: 14,
+    paddingBottom: 14,
+  },
+  sectionHeader: {
+    height: 38,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 2,
+  },
+  sectionTitle: {
+    fontSize: 15,
+    fontWeight: '500',
+  },
+  sectionCount: {
+    fontSize: 13,
+  },
+  categoryTrack: {
+    flex: 1,
+    height: 4,
+    borderRadius: 2,
+    overflow: 'hidden',
+  },
+  categoryFill: {
+    height: 4,
+    borderRadius: 2,
+  },
+  gridRow: {
+    flexDirection: 'row',
+    flexWrap: 'nowrap',
+    justifyContent: 'space-between',
+    gap: 8,
+    marginBottom: 8,
+  },
+  tile: {
+    height: 44,
+    minHeight: 44,
+    borderRadius: 12,
+    borderWidth: 1.5,
+    alignItems: 'center',
+    justifyContent: 'center',
+    position: 'relative',
+  },
+  tileText: {
+    fontSize: 16,
+    fontWeight: '500',
+    textAlign: 'center',
+  },
+  currentGap: {
+    position: 'absolute',
+    top: -4,
+    left: -4,
+    right: -4,
+    bottom: -4,
+    borderRadius: 14,
+    borderWidth: 2,
+  },
+  currentRing: {
+    position: 'absolute',
+    top: -6,
+    left: -6,
+    right: -6,
+    bottom: -6,
+    borderRadius: 16,
+    borderWidth: 2.5,
+  },
+  flagIcon: {
+    position: 'absolute',
+    top: 3,
+    right: 4,
+  },
+  targetDot: {
+    position: 'absolute',
+    bottom: 3,
     width: 5,
     height: 5,
     borderRadius: 2.5,
   },
-  legendLabel: {
-    fontSize: 11.5,
-    fontWeight: '600',
+  fixedFooter: {
+    flexShrink: 0,
+    paddingHorizontal: 14,
+    paddingTop: 10,
   },
-  gridScroll: {
-    flexGrow: 0,
-  },
-  gridContent: {
-    paddingBottom: 36,
-  },
-  categoryBlock: {
-    marginBottom: 18,
-  },
-  categoryHeader: {
-    flexDirection: 'row',
-    alignItems: 'baseline',
-    gap: 6,
-    marginBottom: 10,
-  },
-  categoryTitle: {
-    fontSize: 15,
-    fontWeight: '700',
-  },
-  categoryCount: {
-    fontSize: 13,
-    fontWeight: '600',
-  },
-  categoryGrid: {
+  nextButton: {
     width: '100%',
-  },
-  gridRow: {
+    height: 46,
+    borderRadius: 14,
     flexDirection: 'row',
-    alignItems: 'center',
-    columnGap: 6,
-    marginBottom: 8,
-  },
-  gridButton: {
-    flex: 1,
-    height: 44,
-    borderRadius: 10,
     alignItems: 'center',
     justifyContent: 'center',
-    position: 'relative',
+    gap: 8,
   },
-  gridButtonText: {
-    fontSize: 14,
+  nextPressable: {
+    width: '100%',
   },
-  gridPlaceholder: {
-    flex: 1,
-    height: 44,
+  nextButtonText: {
+    color: '#FFFFFF',
+    fontSize: 15,
+    fontWeight: '500',
   },
-  flagBadge: {
-    position: 'absolute',
-    top: 4,
-    right: 5,
-    width: 6,
-    height: 6,
-    borderRadius: 3,
-  },
-  answeredPip: {
-    position: 'absolute',
-    bottom: 4,
-    width: 12,
-    height: 3,
-    borderRadius: 1.5,
+  statusMessage: {
+    marginTop: 7,
+    minHeight: 16,
+    textAlign: 'center',
+    fontSize: 12.5,
   },
 });

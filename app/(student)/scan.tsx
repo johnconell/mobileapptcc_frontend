@@ -15,6 +15,7 @@ import { CameraView, useCameraPermissions } from 'expo-camera';
 import { useForm, Controller } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
+import { X } from 'lucide-react-native';
 import { LobbyRepository } from '@/features/lobby/repositories/LobbyRepository';
 import { ScheduleRepository } from '@/features/schedules/repositories/ScheduleRepository';
 import { useStudentStore } from '@/features/applicants/stores/studentStore';
@@ -216,11 +217,26 @@ export function JoinExaminationScreen({ practiceMode = false }: { practiceMode?:
   const {
     control,
     handleSubmit,
+    setValue,
+    clearErrors,
     formState: { errors, isSubmitting },
   } = useForm<CodeForm>({
     resolver: zodResolver(codeSchema),
     defaultValues: { code: '' },
   });
+
+  const roomCodeInputRef = useRef<TextInput>(null);
+
+  const handleClearRoomCode = () => {
+    setValue('code', '', { shouldValidate: false, shouldDirty: true });
+    clearErrors('code');
+    setError(null);
+    setRoomCodeFocused(true);
+    roomCodeInputRef.current?.focus();
+    setTimeout(() => {
+      roomCodeInputRef.current?.focus();
+    }, 50);
+  };
 
   const clearPriorSession = async () => {
     useStudentStore.getState().setVerifiedStudent(null);
@@ -305,6 +321,14 @@ export function JoinExaminationScreen({ practiceMode = false }: { practiceMode?:
           const expectedCode = (existingTarget?.code || storedCode || '').trim().toUpperCase();
           if (!expectedCode || peerTarget.code.trim().toUpperCase() !== expectedCode) {
             throw new Error('Scan the QR code for the same examination you were taking.');
+          }
+          if (
+            !existingTarget ||
+            peerTarget.peerPublicKey.toLowerCase() !== existingTarget.peerPublicKey.toLowerCase() ||
+            (existingTarget.scheduleId != null && peerTarget.scheduleId !== existingTarget.scheduleId) ||
+            (existingTarget.roomId != null && peerTarget.roomId !== existingTarget.roomId)
+          ) {
+            throw new Error('This QR code belongs to a different proctor session. Your saved attempt is unchanged.');
           }
 
           await PeerExamClient.setTarget(peerTarget);
@@ -710,31 +734,78 @@ export function JoinExaminationScreen({ practiceMode = false }: { practiceMode?:
         <Controller
           control={control}
           name="code"
-          render={({ field: { onChange, onBlur, value } }) => (
-            <TextInput
-              style={[
-                styles.codeInput,
-                {
-                  backgroundColor: theme.card,
-                  borderColor: theme.cardBorder,
-                  color: theme.text,
-                },
-                Boolean(errors.code || error) && { borderColor: theme.error },
-              ]}
-              placeholder={roomCodeFocused ? '' : 'K7M2P9QX'}
-              placeholderTextColor={theme.secondaryText}
-              autoCapitalize="characters"
-              autoCorrect={false}
-              value={value}
-              onChangeText={(text) => onChange(text.toUpperCase())}
-              onFocus={() => setRoomCodeFocused(true)}
-              onBlur={() => {
-                onBlur();
-                setRoomCodeFocused(false);
-              }}
-              onSubmitEditing={practiceMode ? continuePractice : onVerifyCode}
-            />
-          )}
+          render={({ field: { onChange, onBlur, value } }) => {
+            const hasValue = Boolean(value && value.length > 0);
+            return (
+              <View
+                style={[
+                  styles.codeInputContainer,
+                  {
+                    backgroundColor: theme.card,
+                    borderColor: Boolean(errors.code || error) ? theme.error : theme.cardBorder,
+                  },
+                ]}
+              >
+                <Pressable
+                  style={styles.codeInputSideSlot}
+                  onPress={() => roomCodeInputRef.current?.focus()}
+                  accessible={false}
+                />
+                <TextInput
+                  testID="room-code-input"
+                  ref={roomCodeInputRef}
+                  style={[
+                    styles.codeInput,
+                    {
+                      color: theme.text,
+                    },
+                  ]}
+                  placeholder={roomCodeFocused ? '' : 'K7M2P9QX'}
+                  placeholderTextColor={theme.secondaryText}
+                  autoCapitalize="characters"
+                  autoCorrect={false}
+                  autoComplete="off"
+                  value={value || ''}
+                  onChangeText={(text) => {
+                    if (error) setError(null);
+                    if (errors.code) clearErrors('code');
+                    onChange(text.toUpperCase());
+                  }}
+                  onFocus={() => setRoomCodeFocused(true)}
+                  onBlur={() => {
+                    onBlur();
+                    setRoomCodeFocused(false);
+                  }}
+                  onSubmitEditing={practiceMode ? continuePractice : onVerifyCode}
+                  returnKeyType="done"
+                />
+                <View style={styles.codeInputSideSlot}>
+                  {hasValue ? (
+                    <Pressable
+                      testID="clear-room-code-button"
+                      accessibilityRole="button"
+                      accessibilityLabel="Clear room code"
+                      onPress={handleClearRoomCode}
+                      style={({ pressed }) => [
+                        styles.clearButton,
+                        { backgroundColor: theme.secondaryCard },
+                        pressed && { opacity: 0.7 },
+                      ]}
+                      hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
+                    >
+                      <X size={16} color={theme.secondaryText} strokeWidth={2.2} />
+                    </Pressable>
+                  ) : (
+                    <Pressable
+                      style={styles.codeInputSideSlot}
+                      onPress={() => roomCodeInputRef.current?.focus()}
+                      accessible={false}
+                    />
+                  )}
+                </View>
+              </View>
+            );
+          }}
         />
         {errors.code?.message ? <Text style={[styles.error, { color: theme.error }]}>{errors.code.message}</Text> : null}
         {error ? <Text style={[styles.error, { color: theme.error }]}>{error}</Text> : null}
@@ -965,15 +1036,37 @@ const styles = StyleSheet.create({
     fontSize: 14,
     fontFamily: 'Poppins_600SemiBold',
   },
-  codeInput: {
+  codeInputContainer: {
     height: 56,
     borderWidth: 1,
     borderRadius: 16,
-    paddingHorizontal: 16,
+    flexDirection: 'row',
+    alignItems: 'center',
+    width: '100%',
+    paddingHorizontal: 8,
+  },
+  codeInputSideSlot: {
+    width: 36,
+    height: 36,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  codeInput: {
+    flex: 1,
+    height: '100%',
     fontSize: 22,
     fontFamily: 'Poppins_600SemiBold',
     letterSpacing: 3,
     textAlign: 'center',
+    paddingVertical: 0,
+    paddingHorizontal: 0,
+  },
+  clearButton: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   error: {
     fontSize: 13,

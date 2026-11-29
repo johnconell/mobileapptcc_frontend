@@ -19,6 +19,7 @@ describe('Device Transfer & Reconnection PIN Flow', () => {
   beforeEach(async () => {
     harness.resetRateLimits();
     harness.ensureRoutes();
+    await OfflineStore.clearResults();
 
     // Setup proctor session and offline pack
     await appStorage.setItem(
@@ -96,6 +97,33 @@ describe('Device Transfer & Reconnection PIN Flow', () => {
     assert.equal(session.students[1001].transferGrant?.pin, grant.pin);
     assert.equal(session.students[1001].transferGrant?.used, false);
     assert.equal(session.students[1001].transferGrant?.failedAttempts, 0);
+  });
+
+  it('returns the persisted violation count and configured limit on heartbeat and status', async () => {
+    const violationRes = await harness.dispatch('POST', '/violation', {
+      participation_token: 'old-token-phone1',
+      local_event_id: '5e9dc95f-fd1b-4a7c-bef1-b5ac42d15c40',
+      type: 'UNPINNED',
+      message: 'The student unpinned the exam app.',
+      device_id: 'phone-1',
+    });
+    assert.equal(violationRes.status, 200);
+    assert.equal(violationRes.body.data.violation_count, 1);
+
+    const heartbeat = await harness.dispatch('POST', '/heartbeat', {
+      participation_token: 'old-token-phone1',
+      device_id: 'phone-1',
+    });
+    assert.equal(heartbeat.status, 200);
+    assert.equal(heartbeat.body.data.violationCount, 1);
+    assert.equal(heartbeat.body.data.violationLimit, 5);
+
+    const status = await harness.dispatch('POST', '/status', {
+      participation_token: 'old-token-phone1',
+    });
+    assert.equal(status.status, 200);
+    assert.equal(status.body.data.violationCount, 1);
+    assert.equal(status.body.data.violationLimit, 5);
   });
 
   it('2. New phone validates 6-digit PIN on /passkey', async () => {
@@ -609,6 +637,514 @@ describe('Device Transfer & Reconnection PIN Flow', () => {
     const statusData = staleStatusRes.body.data || staleStatusRes.body;
     assert.equal(statusData.transferred, true);
     assert.equal(statusData.myStatus, 'transferred');
+  });
+
+  it('17. Coalesced persistence: debounce delay is capped at 2000ms and first /answers after transfer forcePersists immediately', async () => {
+    // Debounce window is 700ms; max time an /answers update can sit unpersisted is capped at 2000ms
+    const now = Date.now();
+    const delayFresh = harness.getCoalescedPersistDelay(now, now);
+    assert.equal(delayFresh, 700, 'Fresh delay should match the 700ms debounce window');
+
+    const delayMid = harness.getCoalescedPersistDelay(now - 1500, now);
+    assert.equal(delayMid, 500, 'After 1500ms, remaining delay should be 500ms (2000 - 1500)');
+
+    const delayCapped = harness.getCoalescedPersistDelay(now - 2000, now);
+    assert.equal(delayCapped, 0, 'After 2000ms, delay should be 0ms (capped at 2000ms max)');
+
+    const delayOverdue = harness.getCoalescedPersistDelay(now - 2500, now);
+    assert.equal(delayOverdue, 0, 'After 2500ms, delay should remain 0ms');
+
+    // First /answers after transfer
+    const grant = await PeerExamServer.createTransferGrant(1001);
+    const joinRes = await harness.dispatch('POST', '/join', {
+      reconnectPin: grant!.pin,
+      device_id: 'phone-2',
+    });
+    const newToken = joinRes.body.data?.participation_token || joinRes.body.participation_token;
+    const session = harness.getSession()!;
+    assert.equal(session.students[1001].pendingTransferPersist, true, 'Student should have pendingTransferPersist = true right after transfer');
+
+    // First /answers flushes immediately and clears pendingTransferPersist
+    const answersRes = await harness.dispatch('POST', '/answers', {
+      participation_token: newToken,
+      answers: { q1: 'B' },
+      checkpoint_version: 1,
+    });
+    assert.equal(answersRes.status, 200);
+    assert.equal(session.students[1001].pendingTransferPersist, false, 'First /answers must clear pendingTransferPersist');
+  });
+
+  it('18. Restart safety: session serialization and restoration preserves transferGrant, transferredTokens, and tokenMap', async () => {
+    // Perform transfer
+    const grant = await PeerExamServer.createTransferGrant(1001);
+    const joinRes = await harness.dispatch('POST', '/join', {
+      reconnectPin: grant!.pin,
+      device_id: 'phone-2',
+    });
+    const newToken = joinRes.body.data?.participation_token || joinRes.body.participation_token;
+    const activeSession = harness.getSession()!;
+
+    // Save session to durable storage (simulating phone shutdown / restart)
+    await OfflineStore.savePeerSession(activeSession);
+
+    // Clear in-memory server state
+    harness.setSession(null);
+
+    // Restore session from storage
+    const restoredSession = await OfflineStore.getPeerSession<any>();
+    assert.ok(restoredSession, 'Restored session must exist');
+    assert.ok(restoredSession.transferredTokens['old-token-phone1'], 'transferredTokens must be restored');
+    assert.equal(restoredSession.tokenMap[newToken], 1001, 'tokenMap must be restored');
+    assert.equal(restoredSession.students[1001].transferGrant?.used, true, 'transferGrant must be restored');
+
+    // Mount restored session on server
+    harness.setSession(restoredSession);
+
+    // (a) Old token is still rejected with 403 DEVICE_TRANSFERRED
+    const oldRes = await harness.dispatch('POST', '/heartbeat', {
+      participation_token: 'old-token-phone1',
+    });
+    assert.equal(oldRes.status, 403);
+    assert.equal(oldRes.body.error_code, 'DEVICE_TRANSFERRED');
+
+    // (b) New token still works
+    const newRes = await harness.dispatch('POST', '/heartbeat', {
+      participation_token: newToken,
+    });
+    assert.equal(newRes.status, 200);
+  });
+
+  it('19. Same-phone reconnect (no transfer) produces the same violation count as before this task', async () => {
+    const session = harness.getSession()!;
+    session.students[1001].violationCount = 2;
+    session.students[1001].status = 'disconnected';
+    const violationsBefore = session.violations.length;
+
+    // Student rejoins on original phone-1 using their valid token
+    const rejoinRes = await harness.dispatch('POST', '/join', {
+      participation_token: 'old-token-phone1',
+      device_id: 'phone-1',
+    });
+
+    assert.equal(rejoinRes.status, 200);
+    assert.equal(session.students[1001].violationCount, 2, 'violationCount must not be modified by reconnect');
+    assert.equal(session.violations.length, violationsBefore, 'No unexpected violation should be added to session log');
+    assert.equal(session.students[1001].deviceId, 'phone-1');
+  });
+
+  it('20. Phase 5 audit logging: transfer events are recorded in proctor audit log without incrementing student violationCount', async () => {
+    const session = harness.getSession()!;
+    session.students[1001].violationCount = 1;
+
+    // 1. Grant created
+    const grant = await PeerExamServer.createTransferGrant(1001);
+    assert.equal(session.students[1001].violationCount, 1);
+    const createEvent = session.violations.find((v) => v.type === 'transfer_grant_created');
+    assert.ok(createEvent, 'transfer_grant_created event must exist');
+    assert.equal(createEvent.violationCount, 1);
+
+    // 2. Grant regenerated
+    const grant2 = await PeerExamServer.createTransferGrant(1001);
+    assert.equal(session.students[1001].violationCount, 1);
+    const regenEvent = session.violations.find((v) => v.type === 'transfer_grant_regenerated');
+    assert.ok(regenEvent, 'transfer_grant_regenerated event must exist');
+
+    // 3. Wrong PIN attempts
+    await harness.dispatch('POST', '/join', { reconnectPin: '000000', device_id: 'phone-attacker' });
+    const failEvent = session.violations.find((v) => v.type === 'transfer_pin_failed');
+    assert.ok(failEvent, 'transfer_pin_failed event must exist');
+
+    // 4. Lockout
+    for (let i = 0; i < 4; i++) {
+      await harness.dispatch('POST', '/join', { reconnectPin: '000000', device_id: 'phone-attacker' });
+    }
+    const lockoutEvent = session.violations.find((v) => v.type === 'transfer_pin_lockout');
+    assert.ok(lockoutEvent, 'transfer_pin_lockout event must exist');
+
+    // 5. Transfer join
+    const joinRes = await harness.dispatch('POST', '/join', {
+      reconnectPin: grant2!.pin,
+      device_id: 'phone-2',
+    });
+    assert.equal(joinRes.status, 200);
+    const transferEvent = session.violations.find((v) => v.type === 'device_transferred');
+    assert.ok(transferEvent, 'device_transferred event must exist');
+    assert.equal(session.students[1001].violationCount, 1);
+
+    // 6. Proctor approves transfer
+    await PeerExamServer.setStudentApproval(1001, 'approved');
+    const approvedEvent = session.violations.find((v) => v.type === 'transfer_approved');
+    assert.ok(approvedEvent, 'transfer_approved event must exist');
+    assert.equal(session.students[1001].violationCount, 1);
+  });
+
+  it('21. Duplicate submission prevention: student cannot submit twice across transfer or multiple devices', async () => {
+    const grant = await PeerExamServer.createTransferGrant(1001);
+    const joinRes = await harness.dispatch('POST', '/join', {
+      reconnectPin: grant!.pin,
+      device_id: 'phone-2',
+    });
+    const newToken = joinRes.body.data?.participation_token || joinRes.body.participation_token;
+
+    // Phone 2 submits successfully
+    const submitRes = await harness.dispatch('POST', '/submit', {
+      participation_token: newToken,
+      idempotency_key: 'submit-attempt-phone2-12345',
+      answers: { q1: 'A' },
+    });
+    assert.equal(submitRes.status, 200);
+    const session = harness.getSession()!;
+    assert.ok(session.students[1001].submittedAt);
+    assert.equal(session.students[1001].submissionConfirmed, true);
+
+    // Old phone 1 cannot submit
+    const oldSubmitRes = await harness.dispatch('POST', '/submit', {
+      participation_token: 'old-token-phone1',
+      idempotency_key: 'submit-attempt-phone1-12345',
+      answers: { q1: 'B' },
+    });
+    assert.equal(oldSubmitRes.status, 403);
+    assert.equal(oldSubmitRes.body.error_code, 'DEVICE_TRANSFERRED');
+
+    // Cannot create a transfer grant for an already submitted student
+    await assert.rejects(
+      async () => {
+        await PeerExamServer.createTransferGrant(1001);
+      },
+      /already submitted/i,
+    );
+
+    // Check OfflineStore results contains only 1 entry for this applicant
+    const results = await OfflineStore.getResults();
+    const studentResults = results.filter((r) => r.applicant_code === 'APP-2026-0001');
+    assert.equal(studentResults.length, 1, 'Only one result row must exist in durable storage');
+  });
+
+  it('22. POST /join token rejoin requires device_id matching tokenStudent and prioritizes transferredTokens', async () => {
+    // 1. Missing device_id with a valid token -> 403 DEVICE_MISMATCH
+    const missingDevRes = await harness.dispatch('POST', '/join', {
+      participation_token: 'old-token-phone1',
+    });
+    assert.equal(missingDevRes.status, 403);
+    assert.equal(missingDevRes.body.error_code, 'DEVICE_MISMATCH');
+
+    // 2. Mismatched device_id -> 403 DEVICE_MISMATCH
+    const wrongDevRes = await harness.dispatch('POST', '/join', {
+      participation_token: 'old-token-phone1',
+      device_id: 'phone-impostor',
+    });
+    assert.equal(wrongDevRes.status, 403);
+    assert.equal(wrongDevRes.body.error_code, 'DEVICE_MISMATCH');
+
+    // 3. Matching device_id -> succeeds
+    const matchDevRes = await harness.dispatch('POST', '/join', {
+      participation_token: 'old-token-phone1',
+      device_id: 'phone-1',
+    });
+    assert.equal(matchDevRes.status, 200);
+
+    // 4. transferredTokens check takes precedence over token lookup
+    const grant = await PeerExamServer.createTransferGrant(1001);
+    await harness.dispatch('POST', '/join', {
+      reconnectPin: grant!.pin,
+      device_id: 'phone-2',
+    });
+
+    // Old token now rejected with DEVICE_TRANSFERRED even if phone-1 provides its matching device_id
+    const transferredRes = await harness.dispatch('POST', '/join', {
+      participation_token: 'old-token-phone1',
+      device_id: 'phone-1',
+    });
+    assert.equal(transferredRes.status, 403);
+    assert.equal(transferredRes.body.error_code, 'DEVICE_TRANSFERRED');
+  });
+
+  it('23. Event log classification: audit events excluded from violationsDetected and failed PIN events capped at 50', async () => {
+    const session = harness.getSession()!;
+
+    // Generate grant
+    await PeerExamServer.createTransferGrant(1001);
+
+    // Record a real security violation
+    await harness.dispatch('POST', '/violation', {
+      participation_token: 'old-token-phone1',
+      local_event_id: '01234567-89ab-cdef-0123-456789abcdef',
+      type: 'screen_lock',
+      device_id: 'phone-1',
+      message: 'Screen locked during exam',
+    });
+
+    // Check violations in session
+    const auditEvent = session.violations.find((v) => v.type === 'transfer_grant_created');
+    const secEvent = session.violations.find((v) => v.type === 'screen_lock');
+    assert.equal(auditEvent?.kind, 'audit');
+    assert.equal(secEvent?.kind, 'violation');
+
+    // Snapshot excludes audit events
+    const snapshot = await PeerExamServer.snapshot();
+    assert.ok(snapshot);
+    assert.equal(snapshot.violationsDetected, 1, 'Only genuine security violations count toward violationsDetected');
+    assert.equal(snapshot.recentViolations?.length, 1);
+    assert.equal(snapshot.recentViolations?.[0].type, 'screen_lock');
+
+    // Test failure capping: record 60 wrong PIN failures
+    for (let i = 0; i < 60; i++) {
+      await harness.dispatch('POST', '/passkey', {
+        passkey: '999999',
+        device_id: `spam-dev-${i}`,
+      });
+    }
+
+    const failedEvents = session.violations.filter((v) => v.type === 'transfer_pin_failed');
+    assert.ok(failedEvents.length <= 50, `transfer_pin_failed events must be capped at 50, got ${failedEvents.length}`);
+
+    // Confirm no violation contains raw PIN
+    for (const v of session.violations) {
+      assert.doesNotMatch(v.message || '', /999999/);
+    }
+  });
+
+  it('24. PIN lockout: room-wide limit triggers lockout and proctor clearTransferPinLockout resets it', async () => {
+    // 30 failed PIN attempts trigger room-wide lockout
+    for (let i = 0; i < 30; i++) {
+      await harness.dispatch('POST', '/passkey', {
+        passkey: '888888',
+        device_id: `room-client-${i}`,
+      });
+    }
+
+    assert.equal(harness.isTransferPinLocked(), true, 'Room must be locked out after 30 attempts');
+    const snapshotLocked = await PeerExamServer.snapshot();
+    assert.equal(snapshotLocked?.transferPinLocked, true, 'Snapshot must reflect transferPinLocked: true');
+
+    // Next PIN attempt returns 429 PIN_LOCKOUT
+    const lockedRes = await harness.dispatch('POST', '/passkey', {
+      passkey: '888888',
+      device_id: 'any-new-device',
+    });
+    assert.equal(lockedRes.status, 429);
+    assert.equal(lockedRes.body.error_code, 'PIN_LOCKOUT');
+
+    // Proctor clears lockout
+    const clearedSnapshot = await PeerExamServer.clearTransferPinLockout();
+    assert.equal(clearedSnapshot?.transferPinLocked, false, 'Cleared snapshot must have transferPinLocked: false');
+    assert.equal(harness.isTransferPinLocked(), false, 'Harness must report unlocked');
+
+    // Subsequent PIN attempt is now processed (not 429)
+    const unlockRes = await harness.dispatch('POST', '/passkey', {
+      passkey: '888888',
+      device_id: 'any-new-device',
+    });
+    assert.equal(unlockRes.status, 403, 'Must process PIN and return 403 rather than 429');
+  });
+
+  it('25. Same-phone reconnect via Wi-Fi overlay PIN (/allow-reconnect & /reconnect)', async () => {
+    // Proctor allows reconnect for student 1001
+    const allowRes = await harness.dispatch('POST', '/allow-reconnect', {
+      registration_id: 1001,
+    });
+    assert.equal(allowRes.status, 200);
+    const reconnectPin = allowRes.body.data?.reconnect_code || allowRes.body.reconnect_code;
+    assert.match(reconnectPin, /^\d{6}$/);
+
+    const session = harness.getSession()!;
+    session.students[1001].status = 'disconnected';
+
+    // Student phone-1 reconnects with overlay PIN
+    const reconnectRes = await harness.dispatch('POST', '/reconnect', {
+      participation_token: 'old-token-phone1',
+      reconnect_code: reconnectPin,
+    });
+    assert.equal(reconnectRes.status, 200);
+    assert.equal(session.students[1001].status, 'taking_exam');
+    assert.equal(session.students[1001].reconnectCode, null, 'Reconnect PIN must be cleared');
+
+    // PIN cannot be reused
+    const reuseRes = await harness.dispatch('POST', '/reconnect', {
+      participation_token: 'old-token-phone1',
+      reconnect_code: reconnectPin,
+    });
+    assert.equal(reuseRes.status, 403);
+  });
+
+  it('26. Second phone with normal 8-character passkey is rejected with device mismatch (403)', async () => {
+    // Phone-2 attempts to validate passkey for student 1001 who is already joined on phone-1
+    const passkeyRes = await harness.dispatch('POST', '/passkey', {
+      passkey: validPasskey,
+      applicant_code: 'APP-2026-0001',
+      device_id: 'phone-2',
+    });
+    assert.equal(passkeyRes.status, 403);
+    assert.match(passkeyRes.body.message || '', /another device/i);
+
+    // Phone-2 attempts to join directly with normal passkey
+    const joinRes = await harness.dispatch('POST', '/join', {
+      passkey: validPasskey,
+      applicant_code: 'APP-2026-0001',
+      student_id: 'APP-2026-0001',
+      device_id: 'phone-2',
+    });
+    assert.equal(joinRes.status, 403);
+    assert.match(joinRes.body.message || '', /another device/i);
+  });
+
+  it('27. Proctor ends examination -> 1 result row per student in proctor results, offline store, and sync payload', async () => {
+    // Student transfers to phone-2 and submits
+    const grant = await PeerExamServer.createTransferGrant(1001);
+    const joinRes = await harness.dispatch('POST', '/join', {
+      reconnectPin: grant!.pin,
+      device_id: 'phone-2',
+    });
+    const newToken = joinRes.body.data?.participation_token || joinRes.body.participation_token;
+
+    await harness.dispatch('POST', '/submit', {
+      participation_token: newToken,
+      idempotency_key: 'final-submit-student-1001',
+      answers: { q1: 'A' },
+    });
+
+    // Proctor ends the exam
+    const endSnapshot = await PeerExamServer.endExam();
+    assert.equal(endSnapshot.status, 'ended');
+
+    // Verify exactly 1 result row in OfflineStore
+    const results = await OfflineStore.getResults();
+    const student1Results = results.filter((r) => r.applicant_code === 'APP-2026-0001');
+    assert.equal(student1Results.length, 1, 'Exactly one result row in OfflineStore');
+    assert.equal(student1Results[0].examination_schedule_id, 101);
+    assert.equal(student1Results[0].submitted_at !== null, true);
+    assert.equal(student1Results[0].synced, false, 'Result must be queued as unsynced');
+
+    const unsyncedResults = results.filter((r) => !r.synced && r.examination_schedule_id === 101);
+    assert.equal(unsyncedResults.length, 1, 'Exactly one result row pending sync in OfflineStore');
+  });
+
+  it('28. Proctor issues reconnect PIN via allowReconnect ("Issue new reconnect PIN"): PIN is valid on Phone B for passkey, package, and join', async () => {
+    // Proctor issues reconnect PIN (as shown in Screenshot 1)
+    const result = await PeerExamServer.allowReconnect(1001);
+    assert.ok(result);
+    const pin = result.reconnectCode;
+    assert.match(pin, /^\d{6}$/);
+
+    // Phone B validates the 6-digit PIN on /passkey
+    const passkeyRes = await harness.dispatch('POST', '/passkey', {
+      passkey: pin,
+      device_id: 'phone-b',
+    });
+    assert.equal(passkeyRes.status, 200);
+    assert.equal(passkeyRes.body.data?.classification, 'valid');
+    assert.equal(passkeyRes.body.data?.student?.studentId, 'APP-2026-0001');
+
+    // Phone B downloads package via /package using the PIN
+    const pkgRes = await harness.dispatch('POST', '/package', {
+      reconnectPin: pin,
+      device_id: 'phone-b',
+    });
+    assert.equal(pkgRes.status, 200);
+
+    // Phone B joins via /join using the PIN
+    const joinRes = await harness.dispatch('POST', '/join', {
+      reconnectPin: pin,
+      device_id: 'phone-b',
+    });
+    assert.equal(joinRes.status, 200);
+    const newToken = joinRes.body.data?.participation_token || joinRes.body.participation_token;
+    assert.ok(newToken);
+    assert.notEqual(newToken, 'old-token-phone1');
+
+    // PIN is consumed and cannot be reused
+    const reuseRes = await harness.dispatch('POST', '/passkey', {
+      passkey: pin,
+      device_id: 'phone-c',
+    });
+    assert.equal(reuseRes.status, 403);
+    assert.match(reuseRes.body.message || '', /already been used/i);
+  });
+
+  it('29. Proctor declines student admission: student status is declined, token evicted, endpoints return 403 ADMISSION_DECLINED', async () => {
+    const session = harness.getSession();
+    assert.ok(session);
+    // Add student 1002 in waiting status with pending approval
+    session.students[1002] = {
+      registrationId: 1002,
+      applicantId: 2,
+      applicantCode: 'APP-2026-0002',
+      fullName: 'Applicant02 Santos',
+      email: 'applicant02@example.test',
+      programCode: 'BSIT',
+      programName: 'Bachelor of Science in Information Technology',
+      avatarInitials: 'AS',
+      deviceId: 'device-1002',
+      token: 'token-student-1002',
+      status: 'waiting',
+      approvalStatus: 'pending',
+      joinedAt: new Date().toISOString(),
+      startedAt: null,
+      lastActivityAt: new Date().toISOString(),
+      violationCount: 0,
+      terminationReason: null,
+      answers: {},
+      order: [],
+      flags: {},
+      currentIndex: 0,
+      navMode: 'scroll',
+      deadline: null,
+      submittedAt: null,
+      score: null,
+      reconnectCode: null,
+      reconnectCodeExpiresAt: null,
+      isReady: true,
+      packageHash: null,
+      downloadPercent: 100,
+      hashVerified: true,
+      moduleReady: true,
+      startPhase: 'waiting',
+      transferGrant: null,
+    };
+    session.tokenMap['token-student-1002'] = 1002;
+    harness.setSession(session);
+
+    // Initial snapshot: student 1002 is waiting
+    let snap = await PeerExamServer.snapshot();
+    let stu = snap?.students.find((s) => s.id === '1002');
+    assert.equal(stu?.status, 'waiting');
+    assert.equal(stu?.approvalStatus, 'pending');
+    assert.equal(snap?.waitingCount, 1);
+
+    // Proctor declines the student
+    await PeerExamServer.setStudentApproval(1002, 'declined');
+
+    // Snapshot check: student status is 'declined', not counted in waiting
+    snap = await PeerExamServer.snapshot();
+    stu = snap?.students.find((s) => s.id === '1002');
+    assert.equal(stu?.status, 'declined');
+    assert.equal(stu?.approvalStatus, 'declined');
+    assert.equal(snap?.waitingCount, 0);
+
+    // Endpoints must reject this declined student token with 403
+    const hbRes = await harness.dispatch('POST', '/heartbeat', {
+      participation_token: 'token-student-1002',
+      device_id: 'device-1002',
+    });
+    assert.equal(hbRes.status, 403);
+    assert.match(hbRes.body.message || '', /declined|removed/i);
+
+    const questionsRes = await harness.dispatch('GET', '/questions', {}, {
+      participation_token: 'token-student-1002',
+    });
+    assert.equal(questionsRes.status, 403);
+
+    const answersRes = await harness.dispatch('POST', '/answers', {
+      participation_token: 'token-student-1002',
+      answers: { 'q-1': 'A' },
+    });
+    assert.equal(answersRes.status, 403);
+
+    const submitRes = await harness.dispatch('POST', '/submit', {
+      participation_token: 'token-student-1002',
+      answers: { 'q-1': 'A' },
+    });
+    assert.equal(submitRes.status, 403);
   });
 });
 

@@ -11,16 +11,25 @@ import {
   getExamineeWifiState,
 } from '@/features/monitoring/services/examineeWifiBinding';
 
-const RETRY_INTERVAL_MS = 2500;
+const BASE_RETRY_INTERVAL_MS = 2500;
+const MAX_RETRY_INTERVAL_MS = 30_000;
 
 type UsePeerAutoReconnectOptions = {
   enabled: boolean;
   onReconnected?: (pulse: StudentHeartbeat) => void | Promise<void>;
   onDeviceTransferred?: () => void | Promise<void>;
+  onAdmissionDeclined?: () => void | Promise<void>;
+  onRemoved?: () => void | Promise<void>;
+  onSessionEnded?: () => void | Promise<void>;
 };
 
 function isTerminal(result: PeerRejoinResult): boolean {
-  return result.terminal === 'removed' || result.terminal === 'ended' || result.terminal === 'transferred';
+  return (
+    result.terminal === 'removed' ||
+    result.terminal === 'ended' ||
+    result.terminal === 'transferred' ||
+    result.terminal === 'declined'
+  );
 }
 
 /** Keeps a saved peer attempt alive across Wi-Fi/mobile-data route changes. */
@@ -28,6 +37,9 @@ export function usePeerAutoReconnect({
   enabled,
   onReconnected,
   onDeviceTransferred,
+  onAdmissionDeclined,
+  onRemoved,
+  onSessionEnded,
 }: UsePeerAutoReconnectOptions): {
   reconnecting: boolean;
   networkBanner: string | null;
@@ -38,12 +50,19 @@ export function usePeerAutoReconnect({
   const activeRef = useRef(enabled);
   const inFlightRef = useRef(false);
   const reconnectingRef = useRef(false);
+  const retryAttemptRef = useRef(0);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastWifiRef = useRef<boolean | null>(null);
   const onReconnectedRef = useRef(onReconnected);
   onReconnectedRef.current = onReconnected;
   const onDeviceTransferredRef = useRef(onDeviceTransferred);
   onDeviceTransferredRef.current = onDeviceTransferred;
+  const onAdmissionDeclinedRef = useRef(onAdmissionDeclined);
+  onAdmissionDeclinedRef.current = onAdmissionDeclined;
+  const onRemovedRef = useRef(onRemoved);
+  onRemovedRef.current = onRemoved;
+  const onSessionEndedRef = useRef(onSessionEnded);
+  onSessionEndedRef.current = onSessionEnded;
 
   const clearRetry = useCallback(() => {
     if (retryTimerRef.current) {
@@ -60,19 +79,32 @@ export function usePeerAutoReconnect({
   const attemptRef = useRef<() => Promise<void>>(async () => undefined);
   const scheduleRetry = useCallback(() => {
     if (!activeRef.current || retryTimerRef.current) return;
+    const delay = Math.min(
+      BASE_RETRY_INTERVAL_MS * 2 ** retryAttemptRef.current,
+      MAX_RETRY_INTERVAL_MS,
+    );
+    retryAttemptRef.current += 1;
     retryTimerRef.current = setTimeout(() => {
       retryTimerRef.current = null;
       void attemptRef.current();
-    }, RETRY_INTERVAL_MS);
+    }, delay);
   }, []);
 
   const attemptRejoin = useCallback(async () => {
     if (!activeRef.current || inFlightRef.current) return;
-    if (!(await PeerExamClient.isActive())) return;
+    const releaseReconnectLock = PeerExamClient.acquireReconnectLock();
+    if (!releaseReconnectLock) {
+      scheduleRetry();
+      return;
+    }
 
     inFlightRef.current = true;
     setReconnectState(true);
     try {
+      if (!(await PeerExamClient.isActive())) {
+        setReconnectState(false);
+        return;
+      }
       const wifi = await getExamineeWifiState();
       if (!wifi.isWifi) {
         setNetworkBanner(EXAM_WIFI_RECONNECT_MESSAGE);
@@ -84,6 +116,7 @@ export function usePeerAutoReconnect({
       const result = await LobbyRepository.rejoinPeerStudent();
       if (result.ok && result.pulse) {
         clearRetry();
+        retryAttemptRef.current = 0;
         setReconnectState(false);
         await onReconnectedRef.current?.(result.pulse);
         return;
@@ -96,21 +129,43 @@ export function usePeerAutoReconnect({
         return;
       }
 
+      if (result.terminal === 'declined') {
+        clearRetry();
+        setReconnectState(false);
+        await onAdmissionDeclinedRef.current?.();
+        return;
+      }
+
+      if (result.terminal === 'ended') {
+        clearRetry();
+        setReconnectState(false);
+        await onSessionEndedRef.current?.();
+        return;
+      }
+
+      if (result.terminal === 'removed') {
+        clearRetry();
+        setReconnectState(false);
+        await onRemovedRef.current?.();
+        return;
+      }
+
       if (isTerminal(result)) {
         clearRetry();
         setReconnectState(false);
         return;
       }
 
-      // A proctor may have received a new DHCP address. Refresh from cloud
-      // when available, then fall back to the pinned local-LAN discovery path
-      // inside PeerExamClient when the room has no internet.
-      await PeerExamClient.refreshHostFromCloud().catch(() => undefined);
+      // Discover only the saved exam on the local LAN, validating its pinned
+      // identity and room before replacing a stale host address.
+      await PeerExamClient.refreshHostOnLan();
       scheduleRetry();
     } catch {
+      await PeerExamClient.refreshHostOnLan();
       scheduleRetry();
     } finally {
       inFlightRef.current = false;
+      releaseReconnectLock();
     }
   }, [clearRetry, scheduleRetry, setReconnectState]);
 
@@ -124,6 +179,7 @@ export function usePeerAutoReconnect({
     activeRef.current = enabled;
     if (!enabled) {
       clearRetry();
+      retryAttemptRef.current = 0;
       setReconnectState(false);
       setNetworkBanner(null);
       lastWifiRef.current = null;

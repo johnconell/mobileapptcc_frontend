@@ -229,6 +229,22 @@ export function toChoiceRecord(
   return blank;
 }
 
+export function resolvePackQuestionBankId(pack?: OfflinePack | null): number | null {
+  if (!pack) return null;
+  if (pack.active_question_bank_id && Number(pack.active_question_bank_id) > 0) {
+    return Number(pack.active_question_bank_id);
+  }
+  const activeBank = pack.question_banks?.find((b) => Boolean(b.is_active));
+  if (activeBank && Number(activeBank.id) > 0) {
+    return Number(activeBank.id);
+  }
+  const firstBank = pack.question_banks?.[0];
+  if (firstBank && Number(firstBank.id) > 0) {
+    return Number(firstBank.id);
+  }
+  return null;
+}
+
 export function selectedQuestions(pack: OfflinePack): Array<{
   id: number;
   stem: string;
@@ -238,10 +254,11 @@ export function selectedQuestions(pack: OfflinePack): Array<{
 }> {
   if (!pack.question_banks || !pack.question_banks.length) return [];
 
+  const resolvedBankId = resolvePackQuestionBankId(pack);
   // Only banks marked active by admin. Never fall back to inactive banks.
   const activeBanks = pack.question_banks.filter((b) =>
     Boolean(b.is_active) &&
-    (!pack.active_question_bank_id || Number(b.id) === Number(pack.active_question_bank_id)),
+    (!resolvedBankId || Number(b.id) === resolvedBankId),
   );
   if (!activeBanks.length) return [];
 
@@ -597,7 +614,7 @@ export function grade(
           (pack as { grading_settings?: Array<{ passing_percentage?: number }> }).grading_settings?.[0]
             ?.passing_percentage,
         )
-      : 75;
+      : 50;
   return {
     score,
     items_correct: correct,
@@ -1454,7 +1471,7 @@ export const OfflineExamRepository = {
       applicant_code: input.applicantCode,
       examination_schedule_id: scheduleId,
       examination_room_id: registration.assigned_room_id ?? null,
-      question_bank_id: pack.active_question_bank_id ?? null,
+      question_bank_id: resolvePackQuestionBankId(pack),
       applicant_name: input.applicantName,
       attendance_status: 'present',
       exam_set: registration.exam_set ?? undefined,
@@ -1533,7 +1550,7 @@ export const OfflineExamRepository = {
           applicant_code: result.applicant_code,
           examination_schedule_id: result.examination_schedule_id,
           examination_room_id: result.examination_room_id ?? null,
-          question_bank_id: result.question_bank_id ?? null,
+          question_bank_id: result.question_bank_id ?? resolvePackQuestionBankId(pack),
           exam_set: result.exam_set || null,
           submitted_at: result.submitted_at,
           answers: result.answers.map(({ exam_question_id, selected_answer }) => ({
@@ -1671,9 +1688,18 @@ export const OfflineExamRepository = {
         }
       }
 
+      let bankId = Number(row.question_bank_id);
+      if (!Number.isInteger(bankId) || bankId <= 0) {
+        bankId = resolvePackQuestionBankId(pack) ?? 0;
+        if (bankId > 0) {
+          repaired++;
+        }
+      }
+
       return {
         ...row,
         examination_schedule_id: schedId > 0 ? schedId : row.examination_schedule_id,
+        question_bank_id: bankId > 0 ? bankId : row.question_bank_id,
         synced: false, // Reset synced flag to force re-evaluation by sync worker
         sync_status: 'pending' as const,
         sync_error: null,

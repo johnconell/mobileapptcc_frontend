@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { releaseExamSessionRestrictions } from './examSessionRestrictions';
+import { releaseExamSessionRestrictions, releaseForExamEnd } from './examSessionRestrictions';
 
 test('exam restrictions are released once for an explicit lobby exit', async () => {
   let calls = 0;
@@ -37,4 +37,29 @@ test('a delayed Android unpin is retried and verified', async () => {
     },
   );
   assert.equal(releases, 2);
+});
+
+test('submit, timeout, proctor end, force-submit, kick, and reconnect end use the verified unpin path', async () => {
+  const releasedReasons: string[] = [];
+  for (const path of [
+    'submit',
+    'timeout',
+    'proctor_end',
+    'force_submit',
+    'kick',
+    'reconnect_ended',
+  ] as const) {
+    await releaseForExamEnd(path, async (reason) => {
+      releasedReasons.push(reason);
+    });
+  }
+
+  assert.deepEqual(releasedReasons, [
+    'submission_confirmed',
+    'submission_confirmed',
+    'submission_confirmed',
+    'submission_confirmed',
+    'exam_exit',
+    'exam_exit',
+  ]);
 });

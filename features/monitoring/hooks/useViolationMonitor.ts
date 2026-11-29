@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { SecurityViolation, SecurityViolationType } from '@/shared/types';
 import { SecurityRepository } from '@/features/examinations/repositories/SecurityRepository';
+import { DEFAULT_MAX_VIOLATIONS } from '@/shared/utils/violationLimit';
 
 interface UseViolationMonitorOptions {
   sessionId: string | null;
@@ -19,9 +20,8 @@ interface UseViolationMonitorOptions {
  * Records exam security violations through SecurityRepository.
  *
  * Race-condition fix: instead of silently dropping violations that arrive while
- * `isRecording` is true, we queue at most one pending violation type and process
- * it immediately after the in-flight recording finishes. This ensures rapid
- * back-to-back events (e.g. app_background + app_inactive) are not lost.
+ * `isRecording` is true, we queue at most one pending event and process it
+ * immediately after the in-flight recording finishes.
  */
 export function useViolationMonitor(options?: UseViolationMonitorOptions) {
   const enabled = options?.enabled ?? false;
@@ -32,7 +32,7 @@ export function useViolationMonitor(options?: UseViolationMonitorOptions) {
   const [violationCount, setViolationCount] = useState(0);
   const [latestViolation, setLatestViolation] = useState<SecurityViolation | null>(null);
   const [isRecording, setIsRecording] = useState(false);
-  const [maxViolations] = useState(0);
+  const [maxViolations, setMaxViolations] = useState(DEFAULT_MAX_VIOLATIONS);
   const activeRecords = useRef(0);
 
   useEffect(() => {
@@ -40,16 +40,28 @@ export function useViolationMonitor(options?: UseViolationMonitorOptions) {
     if (!enabled || !sessionId || !studentId) {
       setViolationCount(0);
       setLatestViolation(null);
+      setMaxViolations(DEFAULT_MAX_VIOLATIONS);
       return () => {
         active = false;
       };
     }
 
-    void SecurityRepository.getViolations(sessionId)
-      .then((incidents) => {
+    void SecurityRepository.getMaxViolations()
+      .then((limit) => {
+        if (active) setMaxViolations(limit);
+      })
+      .catch((error) =>
+        console.error('[SECURITY INCIDENT] Could not load the room violation limit.', error),
+      );
+
+    void Promise.all([
+      SecurityRepository.getViolations(sessionId),
+      SecurityRepository.getViolationCount(sessionId, studentId),
+    ])
+      .then(([incidents, count]) => {
         if (!active) return;
         const studentIncidents = incidents.filter((incident) => incident.studentId === studentId);
-        setViolationCount(studentIncidents.length);
+        setViolationCount(count);
         setLatestViolation(studentIncidents[studentIncidents.length - 1] ?? null);
       })
       .catch((error) =>
@@ -83,11 +95,12 @@ export function useViolationMonitor(options?: UseViolationMonitorOptions) {
           message: customMessage ?? `Detected security event: ${type.replace(/_/g, ' ')}.`,
         });
         setViolationCount(result.violationCount);
+        setMaxViolations(result.maxViolations);
         setLatestViolation(result.violation);
         onViolation?.({
           violation: result.violation,
           violationCount: result.violationCount,
-          maxViolations,
+          maxViolations: result.maxViolations,
         });
         return result;
       } catch (error) {
@@ -101,12 +114,27 @@ export function useViolationMonitor(options?: UseViolationMonitorOptions) {
     [enabled, maxViolations, onViolation, sessionId, studentId, studentName],
   );
 
+  const syncServerCount = useCallback(async (serverCount: number, serverLimit?: number): Promise<number> => {
+    if (!sessionId || !studentId) return 0;
+    const count = await SecurityRepository.syncViolationCount(
+      sessionId,
+      studentId,
+      serverCount,
+      serverLimit,
+    );
+    if (serverLimit != null) setMaxViolations(await SecurityRepository.getMaxViolations());
+    setViolationCount(count);
+    return count;
+  }, [sessionId, studentId]);
+
   return {
     violationCount,
     maxViolations,
     latestViolation,
     isRecording,
     recordViolation,
+    syncServerCount,
     setViolationCount,
+    setMaxViolations,
   };
 }

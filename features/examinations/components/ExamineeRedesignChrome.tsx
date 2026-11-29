@@ -22,6 +22,7 @@ type ExamineeRedesignChromeProps = {
   stepLabel?: string;
   children: React.ReactNode;
   footer?: React.ReactNode;
+  stickyFooter?: boolean;
   scroll?: boolean;
   contentStyle?: StyleProp<ViewStyle>;
   onBack?: () => void;
@@ -34,6 +35,7 @@ export function ExamineeRedesignChrome({
   stepLabel,
   children,
   footer,
+  stickyFooter = false,
   scroll = true,
   contentStyle,
   onBack,
@@ -74,10 +76,11 @@ export function ExamineeRedesignChrome({
         <ScrollView
           contentContainerStyle={styles.scrollContent}
           keyboardShouldPersistTaps="handled"
-          showsVerticalScrollIndicator={false}
+          showsVerticalScrollIndicator={!stickyFooter}
+          nestedScrollEnabled
         >
           {body}
-          {footer}
+          {!stickyFooter ? footer : null}
         </ScrollView>
       ) : (
         <View style={styles.fill}>
@@ -85,6 +88,7 @@ export function ExamineeRedesignChrome({
           {footer}
         </View>
       )}
+      {scroll && stickyFooter && footer ? <View style={styles.stickyFooter}>{footer}</View> : null}
     </View>
   );
 }
@@ -110,6 +114,11 @@ const styles = StyleSheet.create({
   },
   fill: {
     flex: 1,
+  },
+  stickyFooter: {
+    flexShrink: 0,
+    paddingTop: 8,
+    paddingBottom: 4,
   },
   content: {
     gap: examineeRedesignLayout.gap,

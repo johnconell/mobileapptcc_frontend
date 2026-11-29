@@ -265,7 +265,20 @@ function queuedSecureRequest<T>(
  * PeerExamClient — student side of peer mode. The proctor phone hosts the exam
  * over the local Wi‑Fi, so every request here goes to that phone, not Laravel.
  */
+let reconnectAttemptActive = false;
+
 export const PeerExamClient = {
+  acquireReconnectLock(): (() => void) | null {
+    if (reconnectAttemptActive) return null;
+    reconnectAttemptActive = true;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      reconnectAttemptActive = false;
+    };
+  },
+
   subscribeConnection(listener: (event: 'drop' | 'restored') => void): () => void {
     connectionListeners.add(listener);
     return () => connectionListeners.delete(listener);
@@ -299,6 +312,30 @@ export const PeerExamClient = {
         port: value.port,
         baseUrl: baseUrl(value),
       });
+    }
+  },
+
+  async refreshHostOnLan(): Promise<boolean> {
+    const current = await this.getTarget();
+    if (!current) return false;
+    try {
+      const { discoverPeerExamHostByCode } = await import(
+        '@/features/monitoring/services/peerLanDiscovery'
+      );
+      const discovered = await discoverPeerExamHostByCode(current.code);
+      if (
+        !discovered ||
+        discovered.code !== current.code ||
+        discovered.peerPublicKey !== current.peerPublicKey ||
+        (current.scheduleId != null && discovered.scheduleId !== current.scheduleId) ||
+        (current.roomId != null && discovered.roomId !== current.roomId)
+      ) {
+        return false;
+      }
+      await this.setTarget({ ...discovered, wifiSsid: current.wifiSsid });
+      return true;
+    } catch {
+      return false;
     }
   },
 

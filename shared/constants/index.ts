@@ -69,6 +69,7 @@ export const STATUS_LABELS = {
   finished: 'Submitted',
   warning: 'Warning',
   terminated: 'Terminated',
+  declined: 'Declined',
   scheduled: 'Scheduled',
   lobby_open: 'Lobby Open',
   in_progress: 'In Progress',
@@ -76,13 +77,8 @@ export const STATUS_LABELS = {
 } as const;
 
 export const VIOLATION_MESSAGES: Record<string, string> = {
-  app_background: 'Leaving the examination is prohibited.',
-  app_inactive: 'Leaving the examination is prohibited.',
-  app_blur: 'Interacting with overlay windows or leaving the examination is prohibited.',
-  screen_lock: 'Leaving the examination is prohibited.',
-  screenshot: 'Screenshot attempt detected.',
-  screen_recording: 'Screen recording activity detected.',
-  leave_attempt: 'Leaving the examination is prohibited.',
+  UNPINNED: 'The examination app was unpinned.',
+  EXIT_EXAMINATION: 'The applicant left the examination.',
 };
 
 /** Demo proctor account from Laravel UserSeeder */

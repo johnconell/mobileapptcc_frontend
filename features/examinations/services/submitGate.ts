@@ -6,7 +6,7 @@ export const normalizePhrase = (value: string) =>
 export const isConfirmPhrase = (value: string) =>
   normalizePhrase(value) === CONFIRM_PHRASE;
 
-export type SubmitReason = 'manual' | 'timeout' | 'proctor_ended';
+export type SubmitReason = 'manual' | 'timeout' | 'proctor_ended' | 'violation_limit';
 
 type SubmitResult =
   | { ok: true }

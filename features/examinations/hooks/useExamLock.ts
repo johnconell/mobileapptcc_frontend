@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { AppState, Platform } from 'react-native';
-import type { AppStateStatus, NativeEventSubscription } from 'react-native';
+import { Platform } from 'react-native';
 import {
   startExamLock,
   stopExamLock,
@@ -10,10 +9,6 @@ import {
 interface UseExamLockOptions {
   /** Whether kiosk lock should be active. Pass false to skip locking. */
   enabled: boolean;
-  /**
-   * Optional callback if lock-related events need custom handling.
-   */
-  onViolation?: (type: 'kiosk_lock_failed' | 'app_exit_during_lock' | 'lock_task_state_lost') => void;
 }
 
 /**
@@ -22,21 +17,15 @@ interface UseExamLockOptions {
  * Behaviour:
  * - Checks lock state immediately on mount.
  * - If not locked, calls startExamLock() and polls every 500ms for user confirmation.
- * - Polls every 1.5s while enabled to detect unpinning or late pin approval.
- * - On iOS: isKioskActive defaults to and remains true (AppState monitoring handles anti-cheat).
+ * - Confirms the initial pin request, then leaves active pin monitoring to the
+ *   one-second UNPINNED violation monitor.
+ * - On iOS: isKioskActive defaults to and remains true.
  * - Lock release is explicit at submit/exit; transient rerenders and Wi-Fi
  *   recovery must never unpin because some Android devices lock after unpinning.
  */
-export function useExamLock({ enabled, onViolation }: UseExamLockOptions) {
+export function useExamLock({ enabled }: UseExamLockOptions) {
   const [isKioskActive, setIsKioskActive] = useState(Platform.OS !== 'android');
   const [examLockError, setExamLockError] = useState<string | null>(null);
-  const wasEverLockedRef = useRef(false);
-
-  // Use a ref so callbacks inside intervals/timeouts are always fresh
-  const onViolationRef = useRef(onViolation);
-  useEffect(() => {
-    onViolationRef.current = onViolation;
-  }, [onViolation]);
 
   const enabledRef = useRef(enabled);
   useEffect(() => {
@@ -44,22 +33,6 @@ export function useExamLock({ enabled, onViolation }: UseExamLockOptions) {
   }, [enabled]);
 
   // ── AppState monitoring (works on both Android + iOS) ────────────────────
-  const appStateRef = useRef<AppStateStatus>(AppState.currentState);
-
-  const handleAppStateChange = useCallback((nextState: AppStateStatus) => {
-    const prev = appStateRef.current;
-    appStateRef.current = nextState;
-
-    if (!enabledRef.current) return;
-
-    if (
-      (nextState === 'background' || nextState === 'inactive') &&
-      (prev === 'active' || prev === 'inactive')
-    ) {
-      onViolationRef.current?.('app_exit_during_lock');
-    }
-  }, []);
-
   const requestLock = useCallback(async () => {
     if (Platform.OS !== 'android' || !enabledRef.current) return;
     try {
@@ -70,7 +43,6 @@ export function useExamLock({ enabled, onViolation }: UseExamLockOptions) {
         await new Promise((r) => setTimeout(r, 400));
         const locked = await isExamLocked().catch(() => false);
         if (locked) {
-          wasEverLockedRef.current = true;
           setIsKioskActive(true);
           setExamLockError(null);
           return;
@@ -98,16 +70,12 @@ export function useExamLock({ enabled, onViolation }: UseExamLockOptions) {
     }
 
     let cancelled = false;
-    let pollIntervalId: ReturnType<typeof setInterval> | null = null;
-    let appStateSub: NativeEventSubscription | null = null;
-
     async function activateLock() {
       // First check if already locked (e.g. pinned earlier in terms/lobby)
       const alreadyLocked = await isExamLocked().catch(() => false);
       if (cancelled) return;
 
       if (alreadyLocked) {
-        wasEverLockedRef.current = true;
         setIsKioskActive(true);
         setExamLockError(null);
       } else {
@@ -127,7 +95,6 @@ export function useExamLock({ enabled, onViolation }: UseExamLockOptions) {
           if (cancelled) return;
           const locked = await isExamLocked().catch(() => false);
           if (locked) {
-            wasEverLockedRef.current = true;
             setIsKioskActive(true);
             setExamLockError(null);
             break;
@@ -135,48 +102,18 @@ export function useExamLock({ enabled, onViolation }: UseExamLockOptions) {
         }
       }
 
-      // Continuous monitoring: poll every 1,500ms to detect unpinning or late pin approval
-      pollIntervalId = setInterval(async () => {
-        if (cancelled || !enabledRef.current) return;
-        const locked = await isExamLocked().catch(() => false);
-        if (cancelled) return;
-
-        if (locked) {
-          wasEverLockedRef.current = true;
-          setIsKioskActive(true);
-        } else {
-          // Device is currently not pinned
-          setIsKioskActive(false);
-          if (wasEverLockedRef.current) {
-            wasEverLockedRef.current = false;
-            onViolationRef.current?.('lock_task_state_lost');
-            // Re-prompt pinning
-            try {
-              await startExamLock();
-            } catch {
-              /* ignore */
-            }
-          }
-        }
-      }, 1500);
     }
 
-    appStateSub = AppState.addEventListener('change', handleAppStateChange);
     void activateLock();
 
     return () => {
       cancelled = true;
-      if (pollIntervalId !== null) clearInterval(pollIntervalId);
-      appStateSub?.remove();
-
       setIsKioskActive(false);
-      wasEverLockedRef.current = false;
     };
-  }, [enabled, handleAppStateChange]);
+  }, [enabled]);
 
   const releaseLock = useCallback(async () => {
     enabledRef.current = false;
-    wasEverLockedRef.current = false;
     setIsKioskActive(false);
     setExamLockError(null);
     await stopExamLock().catch(() => undefined);

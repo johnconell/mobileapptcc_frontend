@@ -91,6 +91,7 @@ async function wipeEndedLocalSession(notice?: string): Promise<void> {
     ExamProgressStore.clear(),
     ExamLifecycle.clear(),
     clearApplicantExamMaterial(),
+    appStorage.deleteItem('tcc.student.transferred_restored_notice_pending'),
   ]);
   useExamStore.getState().reset();
   useStudentStore.getState().reset();

@@ -22,6 +22,7 @@ export async function clearApplicantExamMaterial(options?: {
   await appStorage.deleteItem(STORAGE_KEYS.offlineExamCode);
   await appStorage.deleteItem(STORAGE_KEYS.offlineScheduleId);
   await appStorage.deleteItem('tcc.student.exam.passkey');
+  await appStorage.deleteItem('tcc.student.transferred_restored_notice_pending');
   await appStorage.deleteItem(STORAGE_KEYS.offlineMode);
 
   await OfflineStore.clearLocalClaim();

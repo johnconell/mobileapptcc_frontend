@@ -40,7 +40,7 @@ export interface FinalizedSubmission {
   studentName?: string;
   answers: Record<string, string | null>;
   choiceMaps?: Record<string, ChoiceDisplayMap>;
-  finalReason: 'submitted' | 'time_expired' | 'proctor_terminated';
+  finalReason: 'submitted' | 'time_expired' | 'proctor_terminated' | 'policy_violation';
   status: SubmissionDeliveryStatus;
   destination: SubmissionDestination;
   attemptCount: number;

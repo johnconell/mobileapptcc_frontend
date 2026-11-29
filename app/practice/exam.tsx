@@ -38,6 +38,7 @@ import { usePracticeStore } from '@/features/practice/practiceStore';
 import { buildCategoryProgress } from '@/features/examinations/components/ExamCategoryNav';
 import { isConfirmPhrase } from '@/features/examinations/services/submitGate';
 import type { ChoiceKey, Question } from '@/shared/types';
+import { questionNumberToIndex } from '@/features/examinations/utils/questionNavigation';
 
 function categoryKeyOf(question: Question): string {
   return (question.category || question.subjectId || 'General').trim() || 'General';
@@ -54,6 +55,7 @@ function PracticeExamScreenInner() {
   const timerTutorial = usePracticeTutorialTarget('tutorial-timer');
   const viewToggleTutorial = usePracticeTutorialTarget('tutorial-view-toggle');
   const choiceTutorial = usePracticeTutorialTarget('tutorial-first-choice');
+  const nextQuestionTutorial = usePracticeTutorialTarget('tutorial-next-question');
   const flagTutorial = usePracticeTutorialTarget('tutorial-mark-not-sure');
   const questionsTutorial = usePracticeTutorialTarget('tutorial-questions-button');
   const submitTutorial = usePracticeTutorialTarget('tutorial-submit');
@@ -129,15 +131,22 @@ function PracticeExamScreenInner() {
 
   // Question navigation
   const handleJumpToQuestion = useCallback(
-    (index: number) => {
-      setCurrentIndex(index);
-      if (navMode === 'scroll') {
-        setTimeout(() => {
-          flatListRef.current?.scrollToIndex(index, true);
-        }, 50);
+    (questionNumber: number) => {
+      const index = questionNumberToIndex(questionNumber, questions.length);
+      if (index === null) return;
+      if (__DEV__) {
+        console.info('[PracticeExamScreen] jump callback received', {
+          questionNumber,
+          resolvedIndex: index,
+          questionId: questions[index]?.id,
+          displayedQuestionNumber: questions[index]?.number ?? index + 1,
+          navMode,
+        });
       }
+      setCurrentIndex(index);
+      flatListRef.current?.scrollToIndex(index, false);
     },
-    [navMode, setCurrentIndex],
+    [navMode, questions.length, setCurrentIndex],
   );
 
   const handleSelectCategory = useCallback(
@@ -146,7 +155,7 @@ function PracticeExamScreenInner() {
       if (catKey) {
         const targetIdx = questions.findIndex((q) => categoryKeyOf(q) === catKey);
         if (targetIdx >= 0) {
-          handleJumpToQuestion(targetIdx);
+          handleJumpToQuestion(targetIdx + 1);
         }
       }
     },
@@ -242,6 +251,8 @@ function PracticeExamScreenInner() {
         currentIndex={safeIndex}
         navMode={navMode}
         onTutorialScrollEnd={viewToggleTutorial.remeasure}
+        nextTutorialRef={nextQuestionTutorial.ref}
+        onNextTutorialPress={nextQuestionTutorial.run}
         onCurrentIndexChange={setCurrentIndex}
         onVisibleIndexChange={(index) => setCurrentIndex(index)}
         renderQuestion={(question, index) => (
@@ -255,8 +266,8 @@ function PracticeExamScreenInner() {
             onToggleFlag={() => toggleFlag(question.id)}
             firstChoiceRef={index === 0 ? choiceTutorial.ref : undefined}
             firstChoiceOnPress={index === 0 ? choiceTutorial.run : undefined}
-            flagButtonRef={index === 0 ? flagTutorial.ref : undefined}
-            flagButtonOnPress={index === 0 ? flagTutorial.run : undefined}
+            flagButtonRef={index === safeIndex ? flagTutorial.ref : undefined}
+            flagButtonOnPress={index === safeIndex ? flagTutorial.run : undefined}
             disabled={false}
           />
         )}
@@ -284,9 +295,9 @@ function PracticeExamScreenInner() {
         answers={answers}
         flags={flags}
         currentIndex={safeIndex}
-        onJumpToQuestion={(index) => {
-          if (index === 4) questionFiveTutorial.run(() => handleJumpToQuestion(index));
-          else handleJumpToQuestion(index);
+        onJumpToQuestion={(questionNumber) => {
+          if (questionNumber === 5) questionFiveTutorial.run(() => handleJumpToQuestion(questionNumber));
+          else handleJumpToQuestion(questionNumber);
         }}
         tutorialQuestionNumber={5}
         tutorialQuestionRef={questionFiveTutorial.ref}

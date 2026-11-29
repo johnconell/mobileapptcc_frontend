@@ -2,6 +2,7 @@ import React, { memo } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { Layers, List } from 'lucide-react-native';
 import type { ExamNavMode } from '@/features/examinations/stores/examStore';
+import { useThemeTokens } from '@/shared/contexts/ThemeContext';
 
 export interface ExamViewToggleProps {
   mode: ExamNavMode;
@@ -13,6 +14,7 @@ export interface ExamViewToggleProps {
 }
 
 function ExamViewToggleComponent({ mode, onToggle, disabled = false, testID, tutorialRef, onTutorialPress }: ExamViewToggleProps) {
+  const { theme, isDark } = useThemeTokens();
   const isScroll = mode === 'scroll';
   const label = isScroll ? 'Scroll view' : 'One by one';
   const Icon = isScroll ? List : Layers;
@@ -25,10 +27,19 @@ function ExamViewToggleComponent({ mode, onToggle, disabled = false, testID, tut
       disabled={disabled}
       accessibilityRole="button"
       accessibilityLabel={`${label}. Tap to switch view.`}
-      style={({ pressed }) => [styles.button, disabled && styles.disabled, pressed && !disabled && styles.pressed]}
+      style={({ pressed }) => [
+        styles.button,
+        {
+          backgroundColor: pressed && !disabled ? theme.accentSoft : (isDark ? theme.surface2 : theme.surface1),
+          borderColor: isDark ? theme.borderEmphasized : theme.border,
+          transform: [{ scale: pressed && !disabled ? 0.98 : 1 }],
+        },
+        disabled && styles.disabled,
+        pressed && !disabled && styles.pressed,
+      ]}
     >
-      <Icon size={16} color="#3B3F8F" strokeWidth={2} />
-      <Text numberOfLines={1} style={styles.label}>{label}</Text>
+      <Icon size={16} color={theme.accentText} strokeWidth={2.2} />
+      <Text numberOfLines={1} style={[styles.label, { color: theme.textPrimary }]}>{label}</Text>
     </Pressable>
   );
 }
@@ -43,12 +54,10 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     gap: 7,
     paddingHorizontal: 13,
-    borderRadius: 999,
+    borderRadius: 12,
     borderWidth: 1.5,
-    borderColor: '#3B3F8F',
-    backgroundColor: '#FFFFFF',
   },
-  label: { color: '#3B3F8F', fontSize: 12, fontWeight: '600' },
+  label: { fontSize: 12, fontWeight: '700' },
   disabled: { opacity: 0.5 },
-  pressed: { opacity: 0.75 },
+  pressed: { opacity: 0.88 },
 });

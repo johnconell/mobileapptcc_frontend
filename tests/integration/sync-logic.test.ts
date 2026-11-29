@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { appStorage } from '@/shared/services/storage';
 import { authStorageKeys } from '@/features/local-testing/localMode';
-import { OfflineExamRepository } from '@/features/synchronization/services/offlineExamRepository';
-import { OfflineStore, type OfflineQueuedResult } from '@/features/synchronization/services/offlineStore';
+import { OfflineExamRepository, resolvePackQuestionBankId } from '@/features/synchronization/services/offlineExamRepository';
+import { OfflineStore, type OfflineQueuedResult, type OfflinePack } from '@/features/synchronization/services/offlineStore';
 import { makeLocalFixtures, makeOfflinePackFromLocalState } from '@/features/local-testing/fixtures';
 
 /**
@@ -210,5 +210,35 @@ describe('sync logic integration', () => {
     assert.ok(syncedItem != null);
     assert.equal(syncedItem.synced, true);
     await OfflineStore.clearResults();
+  });
+
+  it('resolvePackQuestionBankId resolves active_question_bank_id or active bank from pack', () => {
+    assert.equal(resolvePackQuestionBankId(null), null);
+    assert.equal(resolvePackQuestionBankId(undefined), null);
+
+    // Explicit active_question_bank_id
+    const packExplicit: Partial<OfflinePack> = {
+      active_question_bank_id: 42,
+      question_banks: [{ id: 10, title: 'Bank 10', is_active: true, subjects: [] }],
+    };
+    assert.equal(resolvePackQuestionBankId(packExplicit as OfflinePack), 42);
+
+    // Fallback to active question_banks
+    const packFallbackActive: Partial<OfflinePack> = {
+      active_question_bank_id: null,
+      question_banks: [
+        { id: 5, title: 'Inactive', is_active: false, subjects: [] },
+        { id: 15, title: 'Active Bank', is_active: true, subjects: [] },
+      ],
+    };
+    assert.equal(resolvePackQuestionBankId(packFallbackActive as OfflinePack), 15);
+
+    // Fallback to first question bank if none explicitly active
+    const packFirstFallback: Partial<OfflinePack> = {
+      question_banks: [
+        { id: 7, title: 'Bank 7', is_active: false, subjects: [] },
+      ],
+    };
+    assert.equal(resolvePackQuestionBankId(packFirstFallback as OfflinePack), 7);
   });
 });

@@ -252,6 +252,18 @@ export default function RootLayout() {
     };
   }, [hydrate, fontsLoaded, startupAttempt]);
 
+  useEffect(() => {
+    const subscription = AppState.addEventListener('change', (state) => {
+      if (state !== 'active') return;
+      void recoverOrphanedStudentKioskAtStartup().catch((error) => {
+        console.warn('[APP RESUME] Could not verify exam pinning state:', {
+          errorName: error instanceof Error ? error.name : 'SecurityError',
+        });
+      });
+    });
+    return () => subscription.remove();
+  }, []);
+
   if (!fontsLoaded) {
     return null;
   }

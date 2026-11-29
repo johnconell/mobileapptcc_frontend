@@ -1166,7 +1166,7 @@ function RoomsRedesign({
                   }
                   onOpenRoom(false);
                 }}
-                style={[roomRedesignStyles.primaryAction, { backgroundColor: selectedRoom?.status === 'ended' ? theme.disabledBackground : theme.primary }, actionDisabled && roomRedesignStyles.disabledAction]}
+                style={[roomRedesignStyles.modalPrimaryAction, { backgroundColor: selectedRoom?.status === 'ended' ? theme.disabledBackground : theme.primary }, actionDisabled && roomRedesignStyles.disabledAction]}
               >
                 <Text style={[roomRedesignStyles.primaryActionText, { color: selectedRoom?.status === 'ended' ? theme.secondaryText : '#FFFFFF' }]}>
                   {busy
@@ -1241,6 +1241,7 @@ const roomRedesignStyles = StyleSheet.create({
   modalActions: { flexDirection: 'row', gap: 10 },
   secondaryAction: { minHeight: scheduleRedesignLayout.primaryButtonHeight, borderRadius: 16, borderWidth: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 14, flex: 1 },
   secondaryActionText: { fontSize: 16, fontWeight: '800' },
+  modalPrimaryAction: { minHeight: scheduleRedesignLayout.primaryButtonHeight, borderRadius: 16, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, paddingHorizontal: 14, flex: 1 },
   disabledAction: { opacity: 0.55 },
 });
 

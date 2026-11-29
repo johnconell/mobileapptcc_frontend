@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   KeyboardAvoidingView,
   Platform,
@@ -9,7 +9,7 @@ import {
   StyleSheet,
 } from 'react-native';
 import { useRouter } from 'expo-router';
-import { AlertCircle, Mail } from 'lucide-react-native';
+import { AlertCircle, Mail, X } from 'lucide-react-native';
 import { useForm, Controller } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
@@ -55,24 +55,47 @@ export function StudentPasskeyScreen({ practiceMode = false }: { practiceMode?: 
   const keyChipTutorial = usePracticeTutorialTarget('tutorial-key-chip');
   const storedPracticePasskey = usePracticeStore((s) => s.passkey);
   const [error, setError] = useState<string | null>(null);
+  const [examKeyFocused, setExamKeyFocused] = useState(false);
 
+  const inputRef = useRef<TextInput>(null);
   const storedPasskey = useStudentStore((s) => s.examPasskey);
 
   const {
     control,
     handleSubmit,
     setValue,
+    clearErrors,
     formState: { errors, isSubmitting },
   } = useForm<FormValues>({
     resolver: zodResolver(schema),
-    defaultValues: { passkey: storedPasskey || (practiceMode ? storedPracticePasskey || DEMO_PASSKEY : '') },
+    defaultValues: { passkey: storedPasskey || (practiceMode ? storedPracticePasskey : '') || '' },
   });
 
+  const isInitialized = useRef(false);
   React.useEffect(() => {
-    if (storedPasskey) {
-      setValue('passkey', storedPasskey);
+    if (!isInitialized.current) {
+      isInitialized.current = true;
+      const initialKey = storedPasskey || (practiceMode ? storedPracticePasskey : '');
+      if (initialKey) {
+        setValue('passkey', initialKey, { shouldDirty: false });
+      }
     }
-  }, [storedPasskey, setValue]);
+  }, [storedPasskey, storedPracticePasskey, practiceMode, setValue]);
+
+  const handleClear = () => {
+    setValue('passkey', '', { shouldValidate: false, shouldDirty: true });
+    clearErrors('passkey');
+    setExamPasskey(null);
+    if (practiceMode) {
+      setPracticePasskey('');
+    }
+    setError(null);
+    setExamKeyFocused(true);
+    inputRef.current?.focus();
+    setTimeout(() => {
+      inputRef.current?.focus();
+    }, 50);
+  };
 
   React.useEffect(() => {
     if (practiceMode) return;
@@ -260,36 +283,83 @@ export function StudentPasskeyScreen({ practiceMode = false }: { practiceMode?: 
         <Controller
           control={control}
           name="passkey"
-          render={({ field: { onChange, onBlur, value } }) => (
-            <TextInput
-              style={[
-                styles.input,
-                {
-                  backgroundColor: theme.card,
-                  borderColor: theme.cardBorder,
-                  color: theme.text,
-                },
-                Boolean(errors.passkey || error) && { borderColor: theme.error },
-              ]}
-              placeholder="e.g. K7M2-P9QX"
-              placeholderTextColor={theme.secondaryText}
-              autoCapitalize="characters"
-              autoCorrect={false}
-              autoComplete="off"
-              value={value}
-              onChangeText={(text) => {
-                const cleaned = text.replace(/[^A-Za-z0-9]/g, '').toUpperCase();
-                if (/^\d+$/.test(cleaned) && cleaned.length <= 6) {
-                  onChange(cleaned);
-                } else {
-                  onChange(formatPasskey(text));
-                }
-              }}
-              onBlur={onBlur}
-              maxLength={9}
-              onSubmitEditing={onContinue}
-            />
-          )}
+          render={({ field: { onChange, onBlur, value } }) => {
+            const hasValue = Boolean(value && value.length > 0);
+            return (
+              <View
+                style={[
+                  styles.inputContainer,
+                  {
+                    backgroundColor: theme.card,
+                    borderColor: Boolean(errors.passkey || error) ? theme.error : theme.cardBorder,
+                  },
+                ]}
+              >
+                <Pressable
+                  style={styles.inputSideSlot}
+                  onPress={() => inputRef.current?.focus()}
+                  accessible={false}
+                />
+                <TextInput
+                  testID="passkey-input"
+                  ref={inputRef}
+                  style={[
+                    styles.input,
+                    {
+                      color: theme.text,
+                    },
+                  ]}
+                  placeholder={examKeyFocused ? '' : 'e.g. K7M2-P9QX'}
+                  placeholderTextColor={theme.placeholder}
+                  autoCapitalize="characters"
+                  autoCorrect={false}
+                  autoComplete="off"
+                  value={value || ''}
+                  onChangeText={(text) => {
+                    if (error) setError(null);
+                    if (errors.passkey) clearErrors('passkey');
+                    const sanitized = text
+                      .toUpperCase()
+                      .replace(/[^A-Z0-9-]/g, '')
+                      .slice(0, 9);
+                    onChange(sanitized);
+                  }}
+                  onFocus={() => setExamKeyFocused(true)}
+                  onBlur={() => {
+                    onBlur();
+                    setExamKeyFocused(false);
+                  }}
+                  maxLength={9}
+                  onSubmitEditing={onContinue}
+                  returnKeyType="done"
+                />
+                <View style={styles.inputSideSlot}>
+                  {hasValue ? (
+                    <Pressable
+                      testID="clear-passkey-button"
+                      accessibilityRole="button"
+                      accessibilityLabel="Clear examination key"
+                      onPress={handleClear}
+                      style={({ pressed }) => [
+                        styles.clearButton,
+                        { backgroundColor: theme.secondaryCard },
+                        pressed && { opacity: 0.7 },
+                      ]}
+                      hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
+                    >
+                      <X size={16} color={theme.secondaryText} strokeWidth={2.2} />
+                    </Pressable>
+                  ) : (
+                    <Pressable
+                      style={styles.inputSideSlot}
+                      onPress={() => inputRef.current?.focus()}
+                      accessible={false}
+                    />
+                  )}
+                </View>
+              </View>
+            );
+          }}
         />
         <Text style={[styles.helperText, { color: theme.secondaryText }]}>
           Replacing a phone? Enter the 6-digit PIN from your proctor.
@@ -301,9 +371,16 @@ export function StudentPasskeyScreen({ practiceMode = false }: { practiceMode?: 
           <Pressable
             testID="tutorial-key-chip"
             ref={keyChipTutorial.ref}
+            onLayout={keyChipTutorial.remeasure}
             accessibilityRole="button"
             accessibilityLabel="Practice key DEMO-1234. Tap to fill."
-            onPress={() => keyChipTutorial.run(() => setValue('passkey', DEMO_PASSKEY, { shouldValidate: true }))}
+            onPress={() =>
+              keyChipTutorial.run(() => {
+                if (error) setError(null);
+                clearErrors('passkey');
+                setValue('passkey', DEMO_PASSKEY, { shouldValidate: true, shouldDirty: true });
+              })
+            }
             style={[styles.demoKeyChip, { backgroundColor: theme.warningBackground, borderColor: theme.warningBorder }]}
           >
             <Text style={[styles.demoKeyText, { color: theme.text }]}>Practice key · DEMO-1234 · Tap to fill</Text>
@@ -350,16 +427,37 @@ const styles = StyleSheet.create({
     lineHeight: 23,
     fontFamily: 'Poppins_400Regular',
   },
-  input: {
+  inputContainer: {
     height: 68,
     borderWidth: 1,
     borderRadius: examineeRedesignLayout.cardRadius,
-    paddingHorizontal: 16,
-    fontSize: 26,
-    fontFamily: 'Poppins_600SemiBold',
+    flexDirection: 'row',
+    alignItems: 'center',
     width: '100%',
-    letterSpacing: 5,
+    paddingHorizontal: 8,
+  },
+  inputSideSlot: {
+    width: 44,
+    height: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  input: {
+    flex: 1,
+    height: '100%',
+    fontSize: 24,
+    fontFamily: 'Poppins_600SemiBold',
+    letterSpacing: 2.5,
     textAlign: 'center',
+    paddingVertical: 0,
+    paddingHorizontal: 0,
+  },
+  clearButton: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   error: {
     fontSize: 13,

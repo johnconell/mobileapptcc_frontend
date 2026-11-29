@@ -1,7 +1,6 @@
 import { Alert } from 'react-native';
 import { router } from 'expo-router';
 import { AuthRepository } from '@/features/authentication/repositories/AuthRepository';
-import { useProctorStore } from '@/features/proctors/stores/proctorStore';
 import { PeerExamServer } from '@/features/examinations/services/peerExamServer';
 import { useLobbyStore } from '@/features/lobby/stores/lobbyStore';
 
@@ -37,11 +36,11 @@ export function confirmProctorLogout() {
         onPress: () => {
           void (async () => {
             try {
+              console.info('[PROCTOR LOGOUT] start');
               await AuthRepository.logout();
-              useProctorStore.getState().reset();
-              router.replace({ pathname: '/', params: { stay: '1', from: 'logout' } });
+              console.info('[PROCTOR LOGOUT] cleanup complete');
             } catch (err) {
-              console.warn('[PROCTOR] Logout failed:', err);
+              console.error('[PROCTOR LOGOUT] failed:', err instanceof Error ? { message: err.message, stack: err.stack } : err);
               Alert.alert('Unable to log out', err instanceof Error ? err.message : 'Please try again.');
             }
           })();

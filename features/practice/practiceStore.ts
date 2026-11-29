@@ -2,7 +2,7 @@ import { create } from 'zustand';
 import { PRACTICE_QUESTIONS } from './mockQuestions';
 import type { PracticeApplicant, PracticeReceipt, PracticeState, PracticeTutorialStepId } from './practiceTypes';
 import type { ChoiceKey, ExamAnswer } from '@/shared/types';
-import { nextPracticeTutorialIndex } from './tutorialEngine';
+import { nextPracticeTutorialIndex, PRACTICE_TUTORIAL_STEPS } from './tutorialEngine';
 
 export const MOCK_APPLICANT: PracticeApplicant = {
   id: 'demo-student-001',
@@ -253,7 +253,7 @@ export const usePracticeStore = create<PracticeState>((set, get) => ({
   advanceTutorial: () =>
     set((state) => ({ tutorialIndex: nextPracticeTutorialIndex(state.tutorialIndex) })),
 
-  setTutorialIndex: (tutorialIndex) => set({ tutorialIndex: Math.max(0, Math.min(10, tutorialIndex)) }),
+  setTutorialIndex: (tutorialIndex) => set({ tutorialIndex: Math.max(0, Math.min(PRACTICE_TUTORIAL_STEPS.length - 1, tutorialIndex)) }),
 
   setTutorialPaused: (tutorialPaused) => set({ tutorialPaused }),
 

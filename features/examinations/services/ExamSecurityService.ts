@@ -13,6 +13,9 @@ export type ExamSecurityListener = {
 };
 
 type NativeKioskBridge = {
+  pin?: () => Promise<void>;
+  unpin?: () => Promise<void>;
+  isPinned?: () => Promise<boolean>;
   startLockTask?: () => Promise<void>;
   stopLockTask?: () => Promise<void>;
   setImmersiveMode?: (enabled: boolean) => Promise<void>;
@@ -77,20 +80,32 @@ function getNativeBridge(): NativeKioskBridge | null {
  * very first call if Screen Pinning has not been used before.
  * On iOS this is a no-op — AppState monitoring handles violation detection.
  */
-export async function startExamLock(): Promise<void> {
+export async function pin(): Promise<void> {
   if (Platform.OS !== 'android') return;
   const bridge = getNativeBridge();
-  await runLockTaskWithTimeout(bridge?.startLockTask?.bind(bridge));
+  await runLockTaskWithTimeout(
+    (bridge?.pin ?? bridge?.startLockTask)?.bind(bridge),
+  );
+}
+
+export async function startExamLock(): Promise<void> {
+  return pin();
 }
 
 /**
  * Stops Android Screen Pinning. Call when the exam ends, is submitted,
  * or a proctor force-ends the session.
  */
-export async function stopExamLock(): Promise<void> {
+export async function unpin(): Promise<void> {
   if (Platform.OS !== 'android') return;
   const bridge = getNativeBridge();
-  await runLockTaskWithTimeout(bridge?.stopLockTask?.bind(bridge));
+  await runLockTaskWithTimeout(
+    (bridge?.unpin ?? bridge?.stopLockTask)?.bind(bridge),
+  );
+}
+
+export async function stopExamLock(): Promise<void> {
+  return unpin();
 }
 
 /**
@@ -111,15 +126,16 @@ export async function openWifiSettings(): Promise<boolean> {
  * Queries whether the app is currently in Lock Task Mode (screen-pinned).
  * Returns false on iOS or when the native module is unavailable.
  */
-export async function isExamLocked(): Promise<boolean> {
+export async function isPinned(): Promise<boolean> {
   if (Platform.OS !== 'android') return false;
   try {
     const bridge = getNativeBridge();
-    if (!bridge?.isLocked) return false;
+    const readLockState = (bridge?.isPinned ?? bridge?.isLocked)?.bind(bridge);
+    if (!readLockState) return false;
     let timeout: ReturnType<typeof setTimeout> | undefined;
     try {
       return await Promise.race([
-        bridge.isLocked(),
+        readLockState(),
         new Promise<never>((_, reject) => {
           timeout = setTimeout(() => reject(new Error('Lock state query timed out.')), LOCK_TASK_TIMEOUT_MS);
         }),
@@ -130,6 +146,10 @@ export async function isExamLocked(): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+export async function isExamLocked(): Promise<boolean> {
+  return isPinned();
 }
 
 /** Android-only interface scan used when the OS primary route is cellular. */
@@ -270,10 +290,9 @@ export const ExamSecurityService = {
       portraitLock: true,
       preventScreenCapture: captureAvailable,
       appSwitcherProtection: captureAvailable,
-      screenshotListener: captureAvailable,
       navigationLock: true,
       backButtonLock: true,
-      kioskNativeLockTask: Boolean(native?.startLockTask),
+      kioskNativeLockTask: Boolean(native?.pin || native?.startLockTask),
       immersiveSystemUi: Boolean(native?.setImmersiveMode),
       multiWindowBlock: buildBlocksSplitScreen || Boolean(native?.blockMultiWindow),
     };
@@ -391,35 +410,6 @@ export const ExamSecurityService = {
 
     return {
       remove: () => subscription.remove(),
-    };
-  },
-
-  addScreenshotListener(onScreenshot: () => void): ExamSecurityListener {
-    let subscription: { remove: () => void } | null = null;
-
-    void (async () => {
-      try {
-        const available = await ScreenCapture.isAvailableAsync();
-        if (!available) return;
-
-        if (Platform.OS === 'android') {
-          const permission = await ScreenCapture.getPermissionsAsync();
-          if (!permission.granted) {
-            const requested = await ScreenCapture.requestPermissionsAsync();
-            if (!requested.granted) return;
-          }
-        }
-
-        subscription = ScreenCapture.addScreenshotListener(onScreenshot);
-      } catch {
-        // Expo Go / web limitations
-      }
-    })();
-
-    return {
-      remove: () => {
-        subscription?.remove();
-      },
     };
   },
 

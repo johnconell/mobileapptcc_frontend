@@ -27,6 +27,10 @@ import {
 } from 'lucide-react-native';
 
 import { appStorage } from '@/shared/services/storage';
+import {
+  ApplicantTutorialModalHost,
+  useApplicantTutorialTarget,
+} from '@/features/tutorial/components/ApplicantExamTutorialProvider';
 import { STORAGE_KEYS } from '@/shared/constants';
 import { ThemeProvider, useThemeTokens } from '@/shared/contexts/ThemeContext';
 import {
@@ -40,6 +44,8 @@ import {
   type CategoryItem,
 } from '@/shared/components/ui';
 import { ExamWifiDisconnectOverlay } from '@/features/examinations/components/ExamWifiDisconnectOverlay';
+import { ExamSecurityOverlay } from '@/features/examinations/components/ExamSecurityOverlay';
+import { UnpinnedViolationOverlay } from '@/features/examinations/components/UnpinnedViolationOverlay';
 import { ExamQuestionWorkspace, type ExamQuestionWorkspaceHandle } from '@/features/examinations/components/ExamQuestionWorkspace';
 import { buildCategoryProgress } from '@/features/examinations/components/ExamCategoryNav';
 import { useStudentStore } from '@/features/applicants/stores/studentStore';
@@ -48,12 +54,13 @@ import { useLobbyStore } from '@/features/lobby/stores/lobbyStore';
 import { useExamTimer } from '@/features/examinations/hooks/useExamTimer';
 import { useExamSecurity } from '@/features/examinations/hooks/useExamSecurity';
 import { useExamLock } from '@/features/examinations/hooks/useExamLock';
+import { useUnpinnedViolationMonitor } from '@/features/examinations/hooks/useUnpinnedViolationMonitor';
 import { useGuidedAccessStatus } from '@/features/examinations/hooks/useGuidedAccessStatus';
-import { SecurityRepository } from '@/features/examinations/repositories/SecurityRepository';
 import { useWifiExamGate } from '@/features/monitoring/hooks/useWifiExamGate';
 import { usePeerAutoReconnect } from '@/features/monitoring/hooks/usePeerAutoReconnect';
 import { resolveDisconnectGraceSeconds } from '@/shared/utils/gracePeriod';
 import { LobbyRepository } from '@/features/lobby/repositories/LobbyRepository';
+import type { StudentHeartbeat } from '@/features/lobby/repositories/LobbyRepository';
 import { QuestionRepository } from '@/features/examinations/repositories/QuestionRepository';
 import { clearApplicantExamMaterial } from '@/features/applicants/services/applicantExamCleanup';
 import { ExamProgressStore } from '@/features/examinations/services/examProgressStore';
@@ -64,10 +71,11 @@ import {
 import { SUBMISSION_RETRY_CONFIG } from '@/features/examinations/services/examSubmissionCoordinator';
 import { OfflineStore } from '@/features/synchronization/services/offlineStore';
 import { ExamLifecycle } from '@/features/examinations/services/examLifecycle';
+import { isPinned, pin } from '@/features/examinations/services/ExamSecurityService';
 import { PeerExamClient } from '@/features/examinations/services/peerExamClient';
 import { parseStartPulse } from '@/features/examinations/services/examStartCoordinator';
 import { playExamTimeWarning } from '@/features/examinations/services/examTimeWarning';
-import { releaseExamSessionRestrictions } from '@/features/examinations/services/examSessionRestrictions';
+import { releaseForExamEnd } from '@/features/examinations/services/examSessionRestrictions';
 import { openWifiSettings } from '@/features/examinations/services/ExamSecurityService';
 import { recordStudentDisconnect } from '@/features/monitoring/services/studentDisconnectAudit';
 import type { StudentDisconnectReason } from '@/features/monitoring/services/studentDisconnectAudit';
@@ -78,6 +86,7 @@ import {
   type SubmitReason,
 } from '@/features/examinations/services/submitGate';
 import type { ChoiceKey, ExamAnswer, Question } from '@/shared/types';
+import { questionNumberToIndex } from '@/features/examinations/utils/questionNavigation';
 
 function categoryKeyOf(question: Question): string {
   return (question.category || question.subjectId || 'General').trim() || 'General';
@@ -139,6 +148,12 @@ function ExamScreenInner() {
   const { theme, isDark } = useThemeTokens();
 
   const flatListRef = useRef<ExamQuestionWorkspaceHandle>(null);
+  const liveViewModeTutorial = useApplicantTutorialTarget('live-tutorial-view-mode');
+  const liveNextTutorial = useApplicantTutorialTarget('live-tutorial-next');
+  const liveQuestionsTutorial = useApplicantTutorialTarget('live-tutorial-open-questions');
+  const liveQuestionNumberTutorial = useApplicantTutorialTarget('live-tutorial-question-number', 'modal');
+  const liveSubmitTutorial = useApplicantTutorialTarget('live-tutorial-submit');
+  const tutorialPreviousNavMode = useRef<ExamNavMode | null>(null);
 
   // Modals & Navigation state
   const [navigatorOpen, setNavigatorOpen] = useState(false);
@@ -157,15 +172,15 @@ function ExamScreenInner() {
 
   // Network & Lifecycle state
   const [reconnectLoading, setReconnectLoading] = useState(false);
+  const [reconnectScannerOpen, setReconnectScannerOpen] = useState(false);
   const [reconnectError, setReconnectError] = useState<string | null>(null);
+  const [reconnectSuccess, setReconnectSuccess] = useState(false);
   const [roomEnded, setRoomEnded] = useState(false);
   const [emergencySuspended, setEmergencySuspended] = useState(false);
   const [emergencyReason, setEmergencyReason] = useState<string | null>(null);
   const [manualReconnectFailed, setManualReconnectFailed] = useState(false);
   const [isLeavingExam, setIsLeavingExam] = useState(false);
   const [checkpointError, setCheckpointError] = useState<string | null>(null);
-  const [checkpointSaving, setCheckpointSaving] = useState(false);
-  const [checkpointSaved, setCheckpointSaved] = useState(false);
   const [checkpointLoadRetry, setCheckpointLoadRetry] = useState(0);
 
   // Store state & selectors
@@ -200,11 +215,15 @@ function ExamScreenInner() {
   const autoSubmittedRef = useRef(false);
   const forceEndSubmissionStarted = useRef(false);
   const exitStartedRef = useRef(false);
+  const isEndingExamRef = useRef(false);
+  const violationPulseHandlerRef = useRef<
+    ((pulse: StudentHeartbeat, showNotice: boolean) => Promise<void>) | null
+  >(null);
+  const violationReconnectNoticeShownRef = useRef(false);
 
   const verifiedStudent = useStudentStore((s) => s.verifiedStudent);
   const securityEnabled = questions.length > 0;
   const [guidedAccess] = useGuidedAccessStatus();
-  const guidedAccessIncidentOpen = useRef(false);
 
   const persistLocalCheckpoint = useCallback(async () => {
     if (checkpointRecoveryBlocked.current) return false;
@@ -212,8 +231,6 @@ function ExamScreenInner() {
     const student = useStudentStore.getState().verifiedStudent;
     if (!state.sessionId || !student?.id || !state.questions.length) return false;
 
-    setCheckpointSaving(true);
-    setCheckpointSaved(false);
     try {
       await ExamProgressStore.save({
         sessionId: state.sessionId,
@@ -234,7 +251,6 @@ function ExamScreenInner() {
         choiceMaps: state.choiceMaps,
       });
       markAutoSaved();
-      setCheckpointSaved(true);
       setCheckpointError(null);
       return true;
     } catch (error) {
@@ -245,34 +261,8 @@ function ExamScreenInner() {
         'Unable to save your answers on this device. Your answers remain on this screen; keep the exam open and retry.',
       );
       return false;
-    } finally {
-      setCheckpointSaving(false);
     }
   }, [markAutoSaved]);
-
-  useEffect(() => {
-    if (Platform.OS !== 'ios' || !securityEnabled || roomEnded || isLeavingExam) return;
-    if (guidedAccess === 'enabled') {
-      guidedAccessIncidentOpen.current = false;
-      return;
-    }
-    if (guidedAccessIncidentOpen.current) return;
-    guidedAccessIncidentOpen.current = true;
-    const state = useExamStore.getState();
-    const student = useStudentStore.getState().verifiedStudent;
-    if (state.sessionId && student?.id) {
-      void persistLocalCheckpoint();
-      void SecurityRepository.recordViolation({
-        sessionId: state.sessionId,
-        studentId: student.id,
-        studentName: student.fullName,
-        type: 'guided_access_lost',
-        message: guidedAccess === 'unavailable'
-          ? 'Guided Access verification became unavailable during examination.'
-          : 'Guided Access became inactive during examination.',
-      }).catch((error) => console.warn('[GUIDED ACCESS] Incident log failed:', error));
-    }
-  }, [guidedAccess, securityEnabled, roomEnded, isLeavingExam, persistLocalCheckpoint]);
 
   // Sync mode with local storage
   useEffect(() => {
@@ -300,6 +290,26 @@ function ExamScreenInner() {
     [setNavMode],
   );
 
+  useEffect(() => {
+    if (!liveViewModeTutorial.active && tutorialPreviousNavMode.current) {
+      setNavMode(tutorialPreviousNavMode.current);
+      tutorialPreviousNavMode.current = null;
+    }
+  }, [liveViewModeTutorial.active, setNavMode]);
+
+  useEffect(() => () => {
+    if (tutorialPreviousNavMode.current) setNavMode(tutorialPreviousNavMode.current);
+  }, [setNavMode]);
+
+  const handleTutorialViewModePress = useCallback((_toggle: () => void) => {
+    if (!liveViewModeTutorial.isActive) {
+      handleSetNavMode(navMode === 'scroll' ? 'one_at_a_time' : 'scroll');
+      return;
+    }
+    if (!tutorialPreviousNavMode.current) tutorialPreviousNavMode.current = navMode;
+    liveViewModeTutorial.run(() => setNavMode('one_at_a_time'));
+  }, [liveViewModeTutorial.isActive, liveViewModeTutorial.run, handleSetNavMode, navMode, setNavMode]);
+
   // Compute categories
   const categories = useMemo(() => buildCategoryProgress(questions, answers), [questions, answers]);
 
@@ -319,6 +329,9 @@ function ExamScreenInner() {
 
   const safeIndex = Math.min(Math.max(0, currentIndex), Math.max(0, questions.length - 1));
   const activeQuestion = questions[safeIndex] ?? null;
+  const tutorialQuestionNumber = questions[safeIndex] && Number.isFinite(questions[safeIndex].number)
+    ? questions[safeIndex].number
+    : safeIndex + 1;
 
   useEffect(() => {
     console.log('[STUDENT] Exam Screen Opened');
@@ -355,6 +368,14 @@ function ExamScreenInner() {
             (error instanceof Error && error.message.includes('moved to another device'));
           if (isTransferred) {
             void exitToLandingRef.current?.('proctor_removed', 'This examination was moved to another device.');
+            return;
+          }
+          const isDeclined =
+            (error as any)?.code === 'ADMISSION_DECLINED' ||
+            (error as any)?.error_code === 'ADMISSION_DECLINED' ||
+            (error instanceof Error && error.message.toLowerCase().includes('declined'));
+          if (isDeclined) {
+            void exitToLandingRef.current?.('proctor_removed', 'The proctor declined your admission to this examination.');
             return;
           }
           console.warn('[EXAM CHECKPOINT] Lifecycle flush unavailable:', {
@@ -431,8 +452,6 @@ function ExamScreenInner() {
     });
   }, []);
 
-  const graceExpiredCallbackRef = useRef<() => void>(() => {});
-
   const {
     wifiLocked,
     requiresPin,
@@ -443,36 +462,82 @@ function ExamScreenInner() {
   } = useWifiExamGate({
     enabled: securityEnabled,
     onDisconnect: onWifiDisconnect,
-    onGraceExpired: () => graceExpiredCallbackRef.current(),
     gracePeriodSeconds,
   });
 
   const exitToLandingRef = useRef<((reason: StudentDisconnectReason, message: string) => Promise<void>) | null>(null);
 
-  const { networkBanner } = usePeerAutoReconnect({
+  const { networkBanner, reconnecting } = usePeerAutoReconnect({
     enabled: securityEnabled && !isLeavingExam,
-    onReconnected: async () => {
+    onReconnected: async (pulse) => {
       if (exitStartedRef.current) return;
+      const roomEnded =
+        pulse.roomStatus === 'ended' ||
+        pulse.roomStatus === 'idle' ||
+        (!pulse.roomStatus && ExamLifecycle.peek().status === 'ENDED');
+      if (
+        roomEnded
+      ) {
+        await exitToLandingRef.current?.(
+          'session_ended',
+          'This examination session has ended. The app has been unlocked.',
+        );
+        return;
+      }
+      await violationPulseHandlerRef.current?.(pulse, true);
+      if (isEndingExamRef.current || exitStartedRef.current) return;
+      if (
+        Platform.OS === 'android' &&
+        (pulse.roomStatus === 'in_progress' || ExamLifecycle.peek().status === 'ACTIVE') &&
+        !isEndingExamRef.current
+      ) {
+        const pinned = await isPinned().catch(() => false);
+        if (!pinned) await pin().catch(() => undefined);
+      }
       const unlocked = await unlockAfterReconnect();
       if (unlocked) {
         setReconnectError(null);
         setManualReconnectFailed(false);
+        setReconnectSuccess(true);
       }
     },
     onDeviceTransferred: async () => {
       await exitToLandingRef.current?.('proctor_removed', 'This examination was moved to another device.');
     },
+    onAdmissionDeclined: async () => {
+      await exitToLandingRef.current?.('proctor_removed', 'The proctor declined your admission to this examination.');
+    },
+    onRemoved: async () => {
+      await exitToLandingRef.current?.('proctor_removed', 'The proctor removed you from this examination.');
+    },
+    onSessionEnded: async () => {
+      await exitToLandingRef.current?.(
+        'session_ended',
+        'This examination session has ended. The app has been unlocked.',
+      );
+    },
   });
+
+  useEffect(() => {
+    if (wifiLocked) setReconnectSuccess(false);
+  }, [wifiLocked]);
+
+  useEffect(() => {
+    if (!reconnectSuccess) return;
+    const timer = setTimeout(() => setReconnectSuccess(false), 3000);
+    return () => clearTimeout(timer);
+  }, [reconnectSuccess]);
 
   const exitToLanding = useCallback(
     async (reason: StudentDisconnectReason, message: string) => {
       if (exitStartedRef.current) return;
       exitStartedRef.current = true;
+      isEndingExamRef.current = true;
       setIsLeavingExam(true);
 
       // Release Android Lock Task before any storage cleanup so a failed local
       // write can never keep the student inside kiosk mode.
-      await releaseExamSessionRestrictions('exam_exit').catch(() => undefined);
+      await releaseForExamEnd(reason === 'session_ended' ? 'reconnect_ended' : 'kick').catch(() => undefined);
 
       const token = await appStorage.getItem(STORAGE_KEYS.participationToken).catch(() => null);
       if (token) {
@@ -493,6 +558,7 @@ function ExamScreenInner() {
       // stopped and the in-memory exam state is cleared synchronously above.
       void ExamLifecycle.clear().catch(() => undefined);
       void clearApplicantExamMaterial().catch(() => undefined);
+      void appStorage.deleteItem('tcc.student.transferred_restored_notice_pending').catch(() => undefined);
     },
     [router, sessionId],
   );
@@ -538,6 +604,14 @@ function ExamScreenInner() {
           (error instanceof Error && error.message.includes('moved to another device'));
         if (isTransferred) {
           void exitToLandingRef.current?.('proctor_removed', 'This examination was moved to another device.');
+          return;
+        }
+        const isDeclined =
+          (error as any)?.code === 'ADMISSION_DECLINED' ||
+          (error as any)?.error_code === 'ADMISSION_DECLINED' ||
+          (error instanceof Error && error.message.toLowerCase().includes('declined'));
+        if (isDeclined) {
+          void exitToLandingRef.current?.('proctor_removed', 'The proctor declined your admission to this examination.');
           return;
         }
         console.warn('[EXAM CHECKPOINT] Server autosave unavailable:', {
@@ -601,7 +675,24 @@ function ExamScreenInner() {
           timeSync: checkpoint?.timeSync,
         });
         if (remote.savedAt) markAutoSaved(remote.savedAt);
-        setCheckpointSaved(true);
+        const pendingNotice = await appStorage.getItem('tcc.student.transferred_restored_notice_pending');
+        if (pendingNotice === 'true') {
+          await appStorage.deleteItem('tcc.student.transferred_restored_notice_pending');
+          const hasContent = Boolean(
+            (remote.answers && Object.values(remote.answers).some((val) => val != null)) ||
+            (remote.flags && Object.values(remote.flags).some(Boolean))
+          );
+          if (hasContent) {
+            const timeStr = remote.savedAt
+              ? new Date(remote.savedAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit' })
+              : 'earlier';
+            Alert.alert(
+              'Progress Restored',
+              `Your progress was restored up to ${timeStr}. Please check your last answers.`,
+              [{ text: 'OK' }],
+            );
+          }
+        }
       } else if (localMatches && checkpoint) {
         restoreProgress({
           answers: checkpoint.answers,
@@ -618,7 +709,6 @@ function ExamScreenInner() {
           revision: checkpoint.revision,
         });
         markAutoSaved(checkpoint.savedAt);
-        setCheckpointSaved(true);
       } else if (remote && remoteRevision > 0) {
         // A local file may be absent after a process restart; the proctor
         // checkpoint still restores the full paper state.
@@ -642,7 +732,24 @@ function ExamScreenInner() {
           revision: remote.revision,
         });
         if (remote.savedAt) markAutoSaved(remote.savedAt);
-        setCheckpointSaved(true);
+        const pendingNotice = await appStorage.getItem('tcc.student.transferred_restored_notice_pending');
+        if (pendingNotice === 'true') {
+          await appStorage.deleteItem('tcc.student.transferred_restored_notice_pending');
+          const hasContent = Boolean(
+            (remote.answers && Object.values(remote.answers).some((val) => val != null)) ||
+            (remote.flags && Object.values(remote.flags).some(Boolean))
+          );
+          if (hasContent) {
+            const timeStr = remote.savedAt
+              ? new Date(remote.savedAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit' })
+              : 'earlier';
+            Alert.alert(
+              'Progress Restored',
+              `Your progress was restored up to ${timeStr}. Please check your last answers.`,
+              [{ text: 'OK' }],
+            );
+          }
+        }
       }
       checkpointRecoveryBlocked.current = false;
       setCheckpointError(null);
@@ -652,7 +759,6 @@ function ExamScreenInner() {
         errorName: error instanceof Error ? error.name : 'StorageError',
       });
       checkpointRecoveryBlocked.current = true;
-      setCheckpointSaved(false);
       setPaused(true);
       setCheckpointError(
         'Saved exam progress could not be read. Answering is paused to protect your existing data. Retry loading the saved progress.',
@@ -666,6 +772,8 @@ function ExamScreenInner() {
     let cancelled = false;
     const beat = async () => {
       const pulse = await LobbyRepository.sendHeartbeat();
+      await violationPulseHandlerRef.current?.(pulse, (pulse.violationCount ?? 0) > 0);
+      if (isEndingExamRef.current || exitStartedRef.current) return;
       if (typeof pulse.emergencySuspended === 'boolean') {
         setEmergencySuspended(pulse.emergencySuspended);
         setEmergencyReason(pulse.emergencySuspended ? pulse.emergencyReason ?? null : null);
@@ -675,9 +783,20 @@ function ExamScreenInner() {
         await exitToLanding('proctor_removed', 'This examination was moved to another device.');
         return;
       }
-      if (pulse.removed || pulse.myStatus === 'terminated') {
+      if (
+        pulse.isDeclined ||
+        pulse.approvalStatus === 'declined' ||
+        pulse.myStatus === 'declined' ||
+        pulse.removed ||
+        pulse.myStatus === 'terminated'
+      ) {
         cancelled = true;
-        await exitToLanding('proctor_removed', 'The proctor removed you from this examination.');
+        await exitToLanding(
+          'proctor_removed',
+          pulse.isDeclined || pulse.approvalStatus === 'declined' || pulse.myStatus === 'declined'
+            ? 'The proctor declined your admission to this examination.'
+            : 'The proctor removed you from this examination.',
+        );
         return;
       }
       if (pulse.sessionNotFound) {
@@ -752,7 +871,9 @@ function ExamScreenInner() {
           ? 'submitted'
           : reason === 'timeout'
             ? 'time_expired'
-            : 'proctor_terminated';
+            : reason === 'violation_limit'
+              ? 'policy_violation'
+              : 'proctor_terminated';
       const payload = Object.fromEntries(
         Object.values(answers).map((answer) => [answer.questionId, answer.selectedAnswer]),
       );
@@ -802,7 +923,7 @@ function ExamScreenInner() {
         });
         markSubmitting(false);
         if (reason === 'proctor_ended') {
-          await releaseExamSessionRestrictions('session_ended').catch((releaseError) => {
+          await releaseForExamEnd('proctor_end').catch((releaseError) => {
             console.error('[EXAM SECURITY] Could not release restrictions after proctor force-end:', {
               errorName: releaseError instanceof Error ? releaseError.name : 'SecurityError',
             });
@@ -817,7 +938,8 @@ function ExamScreenInner() {
       // Do NOT unpin or release kiosk mode here.
       // Calling stopLockTask on personal Android devices triggers OS-level Keyguard (device lock),
       // interrupting navigation to /submitting and aborting automatic LAN transmission.
-      // Restrictions are cleanly released only when the student explicitly exits from the completed screen.
+      // Clear transfer restored notice flag on submission
+      void appStorage.deleteItem('tcc.student.transferred_restored_notice_pending').catch(() => undefined);
       router.replace('/(student)/submitting');
     },
     [answers, sessionId, verifiedStudent, markSubmitting, router, persistLocalCheckpoint],
@@ -845,6 +967,7 @@ function ExamScreenInner() {
     (reason: SubmitReason, typedPhrase?: string) => {
       const result = submitController.requestSubmit(reason, typedPhrase);
       if (result.ok) {
+        isEndingExamRef.current = true;
         setSubmitConfirmOpen(false);
         setNavigatorOpen(false);
         Keyboard.dismiss();
@@ -856,6 +979,10 @@ function ExamScreenInner() {
 
   const leaveEndedExam = useCallback(() => {
     requestSubmit('proctor_ended');
+  }, [requestSubmit]);
+
+  const forceSubmitForViolationLimit = useCallback(() => {
+    requestSubmit('violation_limit');
   }, [requestSubmit]);
 
   useEffect(() => {
@@ -875,13 +1002,6 @@ function ExamScreenInner() {
     setNavigatorOpen(true);
   }, []);
 
-  graceExpiredCallbackRef.current = () => {
-    if (!autoSubmittedRef.current) {
-      autoSubmittedRef.current = true;
-      requestSubmit('timeout');
-    }
-  };
-
   // Android Kiosk Pinning
   const { isKioskActive, requestLock } = useExamLock({
     enabled:
@@ -889,19 +1009,19 @@ function ExamScreenInner() {
       !wifiLocked &&
       !roomEnded &&
       !isLeavingExam &&
+      !isEndingExamRef.current &&
       !isSubmitting &&
       remainingSeconds > 0,
   });
 
-  const isAndroidUnpinned = Platform.OS === 'android' && !isKioskActive && !isSubmitting;
   const isIosUnguided = Platform.OS === 'ios' && guidedAccess !== 'enabled' && !isSubmitting;
   const paused =
     wifiLocked ||
     emergencySuspended ||
-    isAndroidUnpinned ||
     isIosUnguided ||
     roomEnded ||
     isLeavingExam ||
+    isEndingExamRef.current ||
     remainingSeconds <= 0 ||
     isReconciling;
 
@@ -909,22 +1029,60 @@ function ExamScreenInner() {
     setPaused(paused);
   }, [paused, setPaused]);
 
-  useExamSecurity({
+  const examSecurity = useExamSecurity({
     enabled:
       securityEnabled &&
       !wifiLocked &&
       !roomEnded &&
       !isLeavingExam &&
+      !isEndingExamRef.current &&
       !isSubmitting &&
       remainingSeconds > 0,
     sessionId,
     studentId: verifiedStudent?.id ?? null,
     studentName: verifiedStudent?.fullName ?? null,
+    isEndingExamRef,
+    onMaxViolations: forceSubmitForViolationLimit,
     onRequestSubmit: openSubmitConfirmation,
+  });
+  violationPulseHandlerRef.current = async (pulse, showNotice) => {
+    if (!Number.isInteger(pulse.violationCount)) return;
+    const result = await examSecurity.syncViolationCount(
+      pulse.violationCount as number,
+      pulse.violationLimit,
+    );
+    if (isEndingExamRef.current || exitStartedRef.current) return;
+    if (showNotice && !violationReconnectNoticeShownRef.current) {
+      violationReconnectNoticeShownRef.current = true;
+      Alert.alert(
+        'Violation count',
+        `You have ${result.violationCount} of ${result.maxViolations} violations.`,
+      );
+    }
+  };
+
+  const unpinnedMonitor = useUnpinnedViolationMonitor({
+    enabled:
+      Platform.OS === 'android' &&
+      securityEnabled &&
+      !wifiLocked &&
+      !roomEnded &&
+      !isLeavingExam &&
+      !isEndingExamRef.current &&
+      !isSubmitting &&
+      remainingSeconds > 0,
+    pinConfirmed: isKioskActive,
+    isEndingExamRef,
+    violationCount: examSecurity.violationCount,
+    maxViolations: examSecurity.maxViolations,
+    recordViolation: examSecurity.recordViolation,
+    onForceSubmit: forceSubmitForViolationLimit,
   });
 
   const handleReconnect = useCallback(
     async (code: string) => {
+      const releaseReconnectLock = PeerExamClient.acquireReconnectLock();
+      if (!releaseReconnectLock) return;
       setReconnectLoading(true);
       setReconnectError(null);
       setManualReconnectFailed(false);
@@ -932,8 +1090,13 @@ function ExamScreenInner() {
         const result = await LobbyRepository.reconnectWithCode(code);
         if (!result.ok) {
           const message = result.message || 'Cannot reach the proctor';
-          if (message === 'Removed by proctor') {
-            await exitToLanding('proctor_removed', 'The proctor removed you from this examination.');
+          if (message === 'Removed by proctor' || message.toLowerCase().includes('declined')) {
+            await exitToLanding(
+              'proctor_removed',
+              message.toLowerCase().includes('declined')
+                ? 'The proctor declined your admission to this examination.'
+                : 'The proctor removed you from this examination.',
+            );
             return;
           }
           if (message === 'Session ended') {
@@ -949,8 +1112,21 @@ function ExamScreenInner() {
         }
 
         const pulse = await LobbyRepository.sendHeartbeat();
-        if (pulse.removed || pulse.myStatus === 'terminated') {
-          await exitToLanding('proctor_removed', 'The proctor removed you from this examination.');
+        await violationPulseHandlerRef.current?.(pulse, true);
+        if (isEndingExamRef.current || exitStartedRef.current) return;
+        if (
+          pulse.isDeclined ||
+          pulse.approvalStatus === 'declined' ||
+          pulse.myStatus === 'declined' ||
+          pulse.removed ||
+          pulse.myStatus === 'terminated'
+        ) {
+          await exitToLanding(
+            'proctor_removed',
+            pulse.isDeclined || pulse.approvalStatus === 'declined' || pulse.myStatus === 'declined'
+              ? 'The proctor declined your admission to this examination.'
+              : 'The proctor removed you from this examination.',
+          );
           return;
         }
         if (pulse.sessionNotFound) {
@@ -978,6 +1154,7 @@ function ExamScreenInner() {
           return;
         }
         setReconnectError(null);
+        setReconnectSuccess(true);
       } catch (error) {
         const rawMessage = error instanceof Error ? error.message : '';
         const peerMessage = classifyPeerReconnectError(rawMessage);
@@ -989,22 +1166,38 @@ function ExamScreenInner() {
         setManualReconnectFailed(true);
       } finally {
         if (!exitStartedRef.current) setReconnectLoading(false);
+        releaseReconnectLock();
       }
     },
     [exitToLanding, unlockAfterReconnect],
   );
 
   const handleProctorNetworkRetry = useCallback(async () => {
+    const releaseReconnectLock = PeerExamClient.acquireReconnectLock();
+    if (!releaseReconnectLock) return;
     setReconnectLoading(true);
     setReconnectError(null);
     setManualReconnectFailed(false);
     try {
-      await PeerExamClient.refreshHostFromCloud();
-      if (exitStartedRef.current) return;
-
+      if (await PeerExamClient.isActive()) {
+        await PeerExamClient.refreshHostOnLan();
+      }
       const pulse = await LobbyRepository.sendHeartbeat();
-      if (pulse.removed || pulse.myStatus === 'terminated') {
-        await exitToLanding('proctor_removed', 'The proctor removed you from this examination.');
+      await violationPulseHandlerRef.current?.(pulse, true);
+      if (isEndingExamRef.current || exitStartedRef.current) return;
+      if (
+        pulse.isDeclined ||
+        pulse.approvalStatus === 'declined' ||
+        pulse.myStatus === 'declined' ||
+        pulse.removed ||
+        pulse.myStatus === 'terminated'
+      ) {
+        await exitToLanding(
+          'proctor_removed',
+          pulse.isDeclined || pulse.approvalStatus === 'declined' || pulse.myStatus === 'declined'
+            ? 'The proctor declined your admission to this examination.'
+            : 'The proctor removed you from this examination.',
+        );
         return;
       }
       if (pulse.sessionNotFound) {
@@ -1031,6 +1224,7 @@ function ExamScreenInner() {
 
       setReconnectError(null);
       setManualReconnectFailed(false);
+      setReconnectSuccess(true);
     } catch (error) {
       if (exitStartedRef.current) return;
       const rawMessage = error instanceof Error ? error.message : '';
@@ -1044,6 +1238,7 @@ function ExamScreenInner() {
       router.push({ pathname: '/(student)/scan', params: { mode: 'reconnect' } } as any);
     } finally {
       if (!exitStartedRef.current) setReconnectLoading(false);
+      releaseReconnectLock();
     }
   }, [exitToLanding, router, unlockAfterReconnect]);
   useEffect(() => {
@@ -1060,6 +1255,12 @@ function ExamScreenInner() {
     });
 
     return unsubscribe;
+  }, [navigation]);
+
+  useEffect(() => {
+    return navigation.addListener('focus', () => {
+      setReconnectScannerOpen(false);
+    });
   }, [navigation]);
 
   useEffect(() => {
@@ -1114,15 +1315,22 @@ function ExamScreenInner() {
   );
 
   const handleJumpToQuestion = useCallback(
-    (index: number) => {
-      setCurrentIndex(index);
-      if (navMode === 'scroll') {
-        setTimeout(() => {
-          flatListRef.current?.scrollToIndex(index, true);
-        }, 50);
+    (questionNumber: number) => {
+      const index = questionNumberToIndex(questionNumber, questions.length);
+      if (index === null) return;
+      if (__DEV__) {
+        console.info('[ExamScreen] jump callback received', {
+          questionNumber,
+          resolvedIndex: index,
+          questionId: questions[index]?.id,
+          displayedQuestionNumber: questions[index]?.number ?? index + 1,
+          navMode,
+        });
       }
+      setCurrentIndex(index);
+      flatListRef.current?.scrollToIndex(index, false);
     },
-    [navMode, setCurrentIndex],
+    [navMode, questions.length, setCurrentIndex],
   );
 
   const handleSelectCategory = useCallback(
@@ -1131,7 +1339,7 @@ function ExamScreenInner() {
       if (catKey) {
         const targetIdx = questions.findIndex((q) => categoryKeyOf(q) === catKey);
         if (targetIdx >= 0) {
-          handleJumpToQuestion(targetIdx);
+          handleJumpToQuestion(targetIdx + 1);
         }
       }
     },
@@ -1228,7 +1436,7 @@ function ExamScreenInner() {
       ) : null}
 
       {/* Android Mandatory App Pinning Shield */}
-      {Platform.OS === 'android' && !isKioskActive && !wifiLocked && !roomEnded && !isLeavingExam && remainingSeconds > 0 ? (
+      {Platform.OS === 'android' && !isKioskActive && !wifiLocked && !roomEnded && !isLeavingExam && !isSubmitting && remainingSeconds > 0 ? (
         <View
           style={[
             styles.pinRequiredBlockingShield,
@@ -1264,6 +1472,8 @@ function ExamScreenInner() {
         <ExamHeader
           remainingSeconds={remainingSeconds}
           totalDurationSeconds={totalDurationSeconds}
+          violationCount={examSecurity.violationCount}
+          maxViolations={examSecurity.maxViolations}
           categories={categoriesList}
           selectedCategory={
             selectedCategoryFilter === undefined
@@ -1300,7 +1510,7 @@ function ExamScreenInner() {
         </View>
       ) : null}
 
-      {networkBanner ? (
+      {networkBanner || reconnectSuccess ? (
         <View
           accessibilityRole="alert"
           style={{
@@ -1315,7 +1525,7 @@ function ExamScreenInner() {
           }}
         >
           <Text style={{ color: theme.accent, fontWeight: '700', fontSize: 13 }}>
-            {networkBanner}
+            {reconnectSuccess ? 'Connected Successfully' : networkBanner}
           </Text>
         </View>
       ) : null}
@@ -1343,7 +1553,7 @@ function ExamScreenInner() {
         </View>
       ) : null}
 
-      {checkpointError || checkpointSaving || checkpointSaved ? (
+      {checkpointError ? (
         <View
           accessibilityRole={checkpointError ? 'alert' : undefined}
           style={{
@@ -1362,7 +1572,7 @@ function ExamScreenInner() {
           }}
         >
           <Text style={{ flex: 1, color: checkpointError ? theme.text : theme.textSecondary, fontSize: 12, lineHeight: 17 }}>
-            {checkpointError || (checkpointSaving ? 'Saving answers on this device…' : 'Answers saved on this device.')}
+            {checkpointError}
           </Text>
           {checkpointError ? (
             <Pressable
@@ -1399,6 +1609,9 @@ function ExamScreenInner() {
         <ExamViewToggle
           mode={navMode}
           onToggle={() => handleSetNavMode(navMode === 'scroll' ? 'one_at_a_time' : 'scroll')}
+          testID="live-tutorial-view-mode"
+          tutorialRef={liveViewModeTutorial.ref}
+          onTutorialPress={liveViewModeTutorial.active ? handleTutorialViewModePress : undefined}
           disabled={paused}
         />
       </Row>
@@ -1410,6 +1623,8 @@ function ExamScreenInner() {
         currentIndex={safeIndex}
         navMode={navMode}
         disabled={paused}
+        nextTutorialRef={liveNextTutorial.ref}
+        onNextTutorialPress={liveNextTutorial.run}
         onCurrentIndexChange={setCurrentIndex}
         onVisibleIndexChange={(index) => useExamStore.getState().setCurrentIndex(index)}
         renderQuestion={(question, index) => (
@@ -1431,6 +1646,10 @@ function ExamScreenInner() {
         flaggedCount={flaggedCount}
         onOpenQuestions={openNavigator}
         onSubmit={openSubmitConfirmation}
+        questionsTutorialRef={liveQuestionsTutorial.ref}
+        onQuestionsTutorialPress={liveQuestionsTutorial.run}
+        submitTutorialRef={liveSubmitTutorial.ref}
+        onSubmitTutorialPress={liveSubmitTutorial.run}
         disabled={paused}
       />
 
@@ -1442,15 +1661,19 @@ function ExamScreenInner() {
         answers={answers}
         flags={flags}
         currentIndex={safeIndex}
-        onJumpToQuestion={handleJumpToQuestion}
+        onJumpToQuestion={(questionNumber) => liveQuestionNumberTutorial.run(() => handleJumpToQuestion(questionNumber))}
+        tutorialQuestionNumber={tutorialQuestionNumber}
+        tutorialQuestionRef={liveQuestionNumberTutorial.ref}
+        tutorialOverlay={<ApplicantTutorialModalHost />}
+        tutorialOnScroll={liveQuestionNumberTutorial.remeasure}
       />
 
       {/* WiFi Disconnect Overlay */}
       <ExamWifiDisconnectOverlay
-        visible={wifiLocked && !roomEnded && !isLeavingExam}
+        visible={wifiLocked && !roomEnded && !isLeavingExam && !reconnectScannerOpen}
         requiresPin={requiresPin}
         reconnectFailed={reconnectFailed || manualReconnectFailed}
-        loading={reconnectLoading}
+        loading={reconnectLoading || reconnecting}
         error={reconnectError}
         examinationEnded={false}
         wrongNetwork={disconnectReason === 'wrong_network'}
@@ -1460,10 +1683,32 @@ function ExamScreenInner() {
         onRetry={handleProctorNetworkRetry}
         onScanUpdatedQr={async () => {
           await persistLocalCheckpoint();
+          setReconnectScannerOpen(true);
           router.push({ pathname: '/(student)/scan', params: { mode: 'reconnect' } } as any);
         }}
         onChangeWifiNetwork={handleChangeWifiNetwork}
         onExitEnded={leaveEndedExam}
+      />
+
+      <ExamSecurityOverlay
+        visible={examSecurity.warningVisible}
+        message={examSecurity.warningMessage}
+        onContinue={examSecurity.acknowledgeWarning}
+        onSubmit={examSecurity.requestSubmitFromWarning}
+      />
+
+      <UnpinnedViolationOverlay
+        visible={
+          unpinnedMonitor.warningOpen &&
+          !wifiLocked &&
+          !roomEnded &&
+          !isLeavingExam &&
+          !isSubmitting
+        }
+        message={unpinnedMonitor.violationMessage}
+        error={unpinnedMonitor.pinError}
+        isRepinning={unpinnedMonitor.isRepinning}
+        onReturn={() => void unpinnedMonitor.returnToExam()}
       />
 
       {/* Submit confirmation must be last so it covers the footer and exam overlays. */}

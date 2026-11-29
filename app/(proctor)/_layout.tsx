@@ -72,7 +72,7 @@ export default function ProctorRootLayout() {
 
   if (!profile) {
     return (
-      <Stack screenOptions={stackOptions}>
+      <Stack key="logged-out" initialRouteName="index" screenOptions={stackOptions}>
         <Stack.Screen name="login" />
         <Stack.Screen name="index" />
       </Stack>
@@ -81,6 +81,7 @@ export default function ProctorRootLayout() {
 
   return (
     <Stack
+      key="authenticated"
       screenOptions={{
         headerShown: false,
         contentStyle: { flex: 1, backgroundColor: colors.background },

@@ -7,10 +7,12 @@ import { STORAGE_KEYS } from '@/shared/constants';
 
 const incidentStorageKey = 'tcc.security.incidents.enc';
 const legacyIncidentStorageKey = 'tcc.exam.guidedAccessIncidents';
+const violationCountCacheKey = 'tcc.security.violation-counts.v1';
 
 test.beforeEach(async () => {
   await appStorage.deleteItem(incidentStorageKey);
   await appStorage.deleteItem(legacyIncidentStorageKey);
+  await appStorage.deleteItem(violationCountCacheKey);
   await appStorage.setItem(STORAGE_KEYS.participationToken, 'participation-token');
 });
 
@@ -32,8 +34,8 @@ test('queued incidents retry after disconnection with the same idempotency key',
     sessionId: 'local-session-1',
     studentId: 'student-1',
     studentName: 'Incident Student',
-    type: 'app_background',
-    message: 'Application moved to background.',
+    type: 'EXIT_EXAMINATION',
+    message: 'The examinee left the examination app.',
   });
   await SecurityRepository.flushPending();
 
@@ -50,4 +52,63 @@ test('queued incidents retry after disconnection with the same idempotency key',
 
   const incidents = await SecurityRepository.getViolations('local-session-1');
   assert.equal(incidents.length, 1);
+});
+
+test('different violation types use one shared session and student counter', async () => {
+  await appStorage.deleteItem(STORAGE_KEYS.participationToken);
+
+  const types = ['EXIT_EXAMINATION', 'UNPINNED'] as const;
+  const counts: number[] = [];
+  for (const type of types) {
+    const result = await SecurityRepository.recordViolation({
+      sessionId: 'local-session-shared-count',
+      studentId: 'student-shared-count',
+      studentName: 'Shared Counter Student',
+      type,
+      message: `Detected ${type}.`,
+    });
+    counts.push(result.violationCount);
+  }
+
+  assert.deepEqual(counts, [1, 2]);
+  const incidents = await SecurityRepository.getViolations('local-session-shared-count');
+  assert.deepEqual(incidents.map((incident) => incident.type), types);
+});
+
+test('server count sync persists a session and student count across repository reads', async () => {
+  const count = await SecurityRepository.syncViolationCount(
+    'restored-session',
+    'restored-student',
+    4,
+  );
+
+  assert.equal(count, 4);
+  assert.equal(await SecurityRepository.getViolationCount('restored-session', 'restored-student'), 4);
+});
+
+test('an immediate server acknowledgement does not double-count its own incident', async (context) => {
+  let serverCount = 0;
+  context.mock.method(PeerExamClient, 'isActive', async () => true);
+  context.mock.method(
+    PeerExamClient,
+    'request',
+    async <T>(): Promise<T> => ({
+      acknowledged: true,
+      violation_count: ++serverCount,
+    }) as T,
+  );
+
+  const inputs = {
+    sessionId: 'online-session',
+    studentId: 'online-student',
+    studentName: 'Online Student',
+    type: 'EXIT_EXAMINATION' as const,
+    message: 'The examinee left the examination app.',
+  };
+  const first = await SecurityRepository.recordViolation(inputs);
+  const second = await SecurityRepository.recordViolation(inputs);
+  await SecurityRepository.flushPending();
+
+  assert.deepEqual([first.violationCount, second.violationCount], [1, 2]);
+  assert.equal(serverCount, 2);
 });

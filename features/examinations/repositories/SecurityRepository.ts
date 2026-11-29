@@ -12,6 +12,12 @@ import { appStorage } from '@/shared/services/storage';
 import { apiRequest } from '@/shared/services/api';
 import { STORAGE_KEYS } from '@/shared/constants';
 import {
+  clampViolationLimit,
+  persistViolationLimit,
+  resolveViolationLimit,
+} from '@/shared/utils/violationLimit';
+import { useLobbyStore } from '@/features/lobby/stores/lobbyStore';
+import {
   readEncryptedFile,
   StorageFileNotFoundError,
   writeEncryptedFile,
@@ -20,7 +26,9 @@ import {
 const INCIDENT_FILE = `${FileSystem.documentDirectory ?? ''}metcc-security-incidents.enc`;
 const INCIDENT_WEB_KEY = 'tcc.security.incidents.enc';
 const LEGACY_INCIDENT_KEY = 'tcc.exam.guidedAccessIncidents';
+const VIOLATION_COUNT_CACHE_KEY = 'tcc.security.violation-counts.v1';
 const MAX_LOCAL_INCIDENTS = 1000;
+const COUNTED_VIOLATION_TYPES = new Set(['UNPINNED', 'EXIT_EXAMINATION']);
 
 type StoredIncident = SecurityViolation & {
   attemptRef?: string | null;
@@ -30,11 +38,64 @@ type StoredIncident = SecurityViolation & {
 
 type IncidentAcknowledgement = {
   acknowledged?: boolean;
-  data?: { acknowledged?: boolean };
+  violation_count?: number;
+  data?: { acknowledged?: boolean; violation_count?: number };
 };
+
+type ViolationCountCache = Record<string, number>;
+
+let violationCountCacheWrite: Promise<void> = Promise.resolve();
+
+function isCountableIncident(incident: Pick<StoredIncident, 'type'>): boolean {
+  return COUNTED_VIOLATION_TYPES.has(incident.type as string);
+}
+
+function violationCountCacheId(sessionId: string, studentId: string): string {
+  return JSON.stringify([sessionId, studentId]);
+}
+
+async function readViolationCountCache(): Promise<ViolationCountCache> {
+  await violationCountCacheWrite;
+  try {
+    const raw = await appStorage.getItem(VIOLATION_COUNT_CACHE_KEY);
+    const parsed = raw ? JSON.parse(raw) as Record<string, unknown> : {};
+    return Object.fromEntries(
+      Object.entries(parsed).filter(([, value]) => Number.isInteger(value) && Number(value) >= 0),
+    ) as ViolationCountCache;
+  } catch {
+    return {};
+  }
+}
+
+async function rememberViolationCountFloor(
+  sessionId: string,
+  studentId: string,
+  count: number,
+): Promise<number> {
+  const id = violationCountCacheId(sessionId, studentId);
+  let savedCount = 0;
+  const operation = violationCountCacheWrite.then(async () => {
+    let cache: ViolationCountCache = {};
+    try {
+      const raw = await appStorage.getItem(VIOLATION_COUNT_CACHE_KEY);
+      cache = raw ? JSON.parse(raw) as ViolationCountCache : {};
+    } catch {
+      cache = {};
+    }
+    savedCount = Math.max(Number(cache[id]) || 0, Math.max(0, Math.floor(count)));
+    await appStorage.setItem(
+      VIOLATION_COUNT_CACHE_KEY,
+      JSON.stringify({ ...cache, [id]: savedCount }),
+    );
+  });
+  violationCountCacheWrite = operation.then(() => undefined, () => undefined);
+  await operation;
+  return savedCount;
+}
 
 let incidentWrite: Promise<void> = Promise.resolve();
 let activeFlush: Promise<void> | null = null;
+let violationRecordWrite: Promise<void> = Promise.resolve();
 
 async function loadIncidents(): Promise<StoredIncident[]> {
   try {
@@ -108,6 +169,12 @@ async function deliverPendingIncidents(): Promise<void> {
     const token = await appStorage.getItem(STORAGE_KEYS.participationToken);
     if (!token) return;
 
+    // Discard non-counting incident types queued by older app versions.
+    const queuedIncidents = await loadIncidents();
+    if (queuedIncidents.some((incident) => !isCountableIncident(incident))) {
+      await updateIncidents((incidents) => incidents.filter(isCountableIncident));
+    }
+
     while (true) {
       await incidentWrite;
       const pending = (await loadIncidents()).filter((incident) => !incident.serverAcknowledgedAt);
@@ -159,6 +226,19 @@ async function deliverPendingIncidents(): Promise<void> {
         return;
       }
 
+      const serverViolationCount = Number(
+        acknowledgement.data?.violation_count ?? acknowledgement.violation_count,
+      );
+      if (Number.isInteger(serverViolationCount) && serverViolationCount >= 0) {
+        await rememberViolationCountFloor(
+          incident.sessionId,
+          incident.studentId,
+          serverViolationCount,
+        ).catch((error) =>
+          console.warn('[SECURITY INCIDENT] Could not cache the server violation count.', error),
+        );
+      }
+
       await updateIncidents((incidents) =>
         incidents.map((item) =>
           item.id === incident.id
@@ -179,7 +259,40 @@ async function deliverPendingIncidents(): Promise<void> {
  */
 export const SecurityRepository = {
   async getMaxViolations(): Promise<number> {
-    return 0;
+    const roomSnapshotLimit = useLobbyStore.getState().snapshot?.violationLimit;
+    if (roomSnapshotLimit !== undefined && roomSnapshotLimit !== null) {
+      return clampViolationLimit(roomSnapshotLimit);
+    }
+    return resolveViolationLimit();
+  },
+
+  async getViolationCount(sessionId: string, studentId: string): Promise<number> {
+    const incidents = await this.getViolations(sessionId);
+    const localCount = incidents.filter((item) => item.studentId === studentId).length;
+    const cachedCount = Number(
+      (await readViolationCountCache())[violationCountCacheId(sessionId, studentId)] ?? 0,
+    );
+    return Math.max(localCount, Number.isInteger(cachedCount) ? cachedCount : 0);
+  },
+
+  async syncViolationCount(
+    sessionId: string,
+    studentId: string,
+    serverCount: number,
+    serverLimit?: number,
+  ): Promise<number> {
+    if (serverLimit != null) {
+      const violationLimit = clampViolationLimit(serverLimit);
+      await persistViolationLimit(violationLimit);
+      const snapshot = useLobbyStore.getState().snapshot;
+      if (snapshot) {
+        useLobbyStore.getState().setSnapshot({ ...snapshot, violationLimit });
+      }
+    }
+    const storedCount = await rememberViolationCountFloor(sessionId, studentId, serverCount);
+    const incidents = await this.getViolations(sessionId);
+    const localCount = incidents.filter((item) => item.studentId === studentId).length;
+    return Math.max(localCount, storedCount);
   },
 
   async recordViolation(input: {
@@ -191,8 +304,10 @@ export const SecurityRepository = {
   }): Promise<{
     violation: SecurityViolation;
     violationCount: number;
+    maxViolations: number;
     terminated: boolean;
   }> {
+    const maxViolations = await this.getMaxViolations();
     const context = await eventContext();
     const violation: StoredIncident = {
       id: Crypto.randomUUID(),
@@ -206,19 +321,29 @@ export const SecurityRepository = {
       attemptRef: context.attemptRef,
       deviceId: context.deviceId,
     };
-
-    const saved = await updateIncidents((incidents) => [...incidents, violation]);
-    void deliverPendingIncidents().catch((error) =>
-      console.error('[SECURITY INCIDENT] Could not deliver queued incidents.', error),
-    );
-
-    return {
-      violation,
-      violationCount: saved.filter(
-        (item) => item.sessionId === input.sessionId && item.studentId === input.studentId,
-      ).length,
-      terminated: false,
-    };
+    const operation = violationRecordWrite.then(async () => {
+      // Compute the optimistic count before delivery can update the cached
+      // server count. Otherwise the acknowledgement for this same event would
+      // be mistaken for a previous count and incremented twice.
+      const countBefore = await this.getViolationCount(input.sessionId, input.studentId);
+      const saved = await updateIncidents((incidents) => [...incidents, violation]);
+      const localCount = saved.filter(
+        (item) =>
+          isCountableIncident(item) &&
+          item.sessionId === input.sessionId &&
+          item.studentId === input.studentId,
+      ).length;
+      const violationCount = Math.max(localCount, countBefore + 1);
+      await rememberViolationCountFloor(input.sessionId, input.studentId, violationCount).catch((error) =>
+        console.warn('[SECURITY INCIDENT] Could not persist the violation count floor.', error),
+      );
+      void deliverPendingIncidents().catch((error) =>
+        console.error('[SECURITY INCIDENT] Could not deliver queued incidents.', error),
+      );
+      return { violation, violationCount, maxViolations, terminated: false };
+    });
+    violationRecordWrite = operation.then(() => undefined, () => undefined);
+    return operation;
   },
 
   async flushPending(): Promise<void> {
@@ -229,12 +354,15 @@ export const SecurityRepository = {
   async getViolations(sessionId?: string): Promise<SecurityViolation[]> {
     await incidentWrite;
     const stored = await loadIncidents();
-    return sessionId ? stored.filter((item) => item.sessionId === sessionId) : stored;
+    const countable = stored.filter(isCountableIncident);
+    return sessionId ? countable.filter((item) => item.sessionId === sessionId) : countable;
   },
 
   async getStudentViolations(studentId: string): Promise<SecurityViolation[]> {
     await incidentWrite;
-    return (await loadIncidents()).filter((item) => item.studentId === studentId);
+    return (await loadIncidents()).filter(
+      (item) => isCountableIncident(item) && item.studentId === studentId,
+    );
   },
 
   async resolveViolation(violationId: string): Promise<void> {

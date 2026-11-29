@@ -60,6 +60,10 @@ export default function HomeScreen() {
   const arrowBounce = useRef(new Animated.Value(0)).current;
 
   useEffect(() => {
+    console.info('[LANDING] first render', { from: params.from ?? null, stay: params.stay ?? null });
+  }, []);
+
+  useEffect(() => {
     const animation = Animated.loop(
       Animated.sequence([
         Animated.timing(arrowBounce, {

@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useCallback, useMemo } from 'react';
+import React, { useEffect, useState, useCallback, useMemo, useRef } from 'react';
 import {
   AppState,
   Text,
@@ -31,7 +31,7 @@ import { useExamStore } from '@/features/examinations/stores/examStore';
 import { useStudentStore } from '@/features/applicants/stores/studentStore';
 import { useLobbyStore } from '@/features/lobby/stores/lobbyStore';
 import { LobbyRepository } from '@/features/lobby/repositories/LobbyRepository';
-import { releaseExamSessionRestrictions } from '@/features/examinations/services/examSessionRestrictions';
+import { releaseForExamEnd } from '@/features/examinations/services/examSessionRestrictions';
 import { clearApplicantExamMaterial } from '@/features/applicants/services/applicantExamCleanup';
 import { useAppTheme } from '@/shared/hooks/useAppTheme';
 import { userFacingError } from '@/shared/utils/userFacingError';
@@ -46,6 +46,7 @@ export default function SubmittingScreen() {
   const [retryLoad, setRetryLoad] = useState(0);
   const [countdownSeconds, setCountdownSeconds] = useState<number | null>(null);
   const [showProofModal, setShowProofModal] = useState(false);
+  const confirmedEndHandledRef = useRef(false);
 
   // 1. Subscribe to submission coordinator updates
   useEffect(() => {
@@ -119,7 +120,7 @@ export default function SubmittingScreen() {
           if (isTransferred) {
             active = false;
             ExamSubmissionCoordinator.cancelScheduledRetry();
-            await releaseExamSessionRestrictions('exam_exit').catch(() => undefined);
+            await releaseForExamEnd('kick').catch(() => undefined);
             await ExamSubmissionStore.clear().catch(() => undefined);
             await clearApplicantExamMaterial().catch(() => undefined);
             useExamStore.getState().reset();
@@ -176,7 +177,7 @@ export default function SubmittingScreen() {
         if (pulse.transferred || pulse.myStatus === 'transferred') {
           active = false;
           ExamSubmissionCoordinator.cancelScheduledRetry();
-          await releaseExamSessionRestrictions('exam_exit').catch(() => undefined);
+          await releaseForExamEnd('kick').catch(() => undefined);
           await ExamSubmissionStore.clear().catch(() => undefined);
           await clearApplicantExamMaterial().catch(() => undefined);
           useExamStore.getState().reset();
@@ -220,15 +221,56 @@ export default function SubmittingScreen() {
     };
   }, []);
 
-  // 5. Auto-redirect upon confirmation
+  // Release Android pinning only after the proctor has confirmed the saved record.
   useEffect(() => {
-    if (submission?.status === 'confirmed') {
+    if (submission?.status !== 'confirmed' || confirmedEndHandledRef.current) return;
+    confirmedEndHandledRef.current = true;
+    let active = true;
+
+    void (async () => {
+      const endPath =
+        submission.finalReason === 'policy_violation'
+          ? 'force_submit'
+          : submission.finalReason === 'time_expired'
+            ? 'timeout'
+            : submission.finalReason === 'proctor_terminated'
+              ? 'proctor_end'
+              : 'submit';
+      await releaseForExamEnd(endPath).catch((error) => {
+        console.warn('[EXAM SECURITY] Could not release restrictions after confirmation:', {
+          errorName: error instanceof Error ? error.name : 'SecurityError',
+        });
+      });
+      if (!active || submission.finalReason !== 'policy_violation') return;
+
+      await ExamSubmissionStore.clear().catch(() => undefined);
+      await clearApplicantExamMaterial().catch(() => undefined);
+      useExamStore.getState().reset();
+      useStudentStore.getState().reset();
+      useLobbyStore.getState().reset();
+      router.replace({
+        pathname: '/',
+        params: {
+          examExitNotice:
+            'Your examination was submitted because you reached the maximum number of violations.',
+        },
+      } as any);
+    })();
+
+    return () => {
+      active = false;
+    };
+  }, [router, submission?.finalReason, submission?.status]);
+
+  // 6. Auto-redirect upon confirmation
+  useEffect(() => {
+    if (submission?.status === 'confirmed' && submission.finalReason !== 'policy_violation') {
       const timer = setTimeout(() => {
         handleExit();
       }, 3500);
       return () => clearTimeout(timer);
     }
-  }, [submission?.status]);
+  }, [submission?.finalReason, submission?.status]);
 
   const handleManualRetry = useCallback(async () => {
     if (isDelivering) return;

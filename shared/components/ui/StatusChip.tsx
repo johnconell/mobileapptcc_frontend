@@ -21,6 +21,7 @@ const statusToneMap: Record<string, ChipTone> = {
   finished: 'success',
   warning: 'danger',
   terminated: 'danger',
+  declined: 'danger',
   scheduled: 'default',
   lobby_open: 'danger',
   in_progress: 'primary',

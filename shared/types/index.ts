@@ -14,7 +14,8 @@ export type LobbyStudentStatus =
   | 'not_arrived'
   | 'finished'
   | 'warning'
-  | 'terminated';
+  | 'terminated'
+  | 'declined';
 
 export type StudentApprovalStatus = 'pending' | 'approved' | 'declined';
 
@@ -22,18 +23,7 @@ export type ChoiceKey = 'A' | 'B' | 'C' | 'D';
 
 export type Sex = 'Male' | 'Female';
 
-export type SecurityViolationType =
-  | 'app_background'
-  | 'app_inactive'
-  | 'app_blur'
-  | 'screen_lock'
-  | 'screenshot'
-  | 'screen_recording'
-  | 'leave_attempt'
-  | 'kiosk_lock_failed'
-  | 'lock_task_state_lost'
-  | 'app_exit_during_lock'
-  | 'guided_access_lost';
+export type SecurityViolationType = 'UNPINNED' | 'EXIT_EXAMINATION';
 
 export type ExamTerminationReason =
   | 'submitted'
@@ -228,6 +218,8 @@ export interface LobbySnapshot {
   warningCount: number;
   terminatedCount: number;
   violationsDetected: number;
+  /** Maximum violation count frozen when the proctor opened this room. */
+  violationLimit?: number;
   recentViolations?: Array<{
     id: number;
     registration_id: number;
@@ -251,6 +243,7 @@ export interface LobbySnapshot {
   allow_late_entry?: boolean;
   my_status?: LobbyStudentStatus;
   registration_id?: number;
+  transferPinLocked?: boolean;
 }
 
 export interface SecurityViolation {
@@ -307,7 +300,6 @@ export interface ExamSecurityCapabilities {
   portraitLock: boolean;
   preventScreenCapture: boolean;
   appSwitcherProtection: boolean;
-  screenshotListener: boolean;
   navigationLock: boolean;
   backButtonLock: boolean;
   /** True only when native Android Lock Task / Device Owner module is present */
