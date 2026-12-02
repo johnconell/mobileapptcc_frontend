@@ -1179,10 +1179,11 @@ describe('Device Transfer & Reconnection PIN Flow', () => {
     harness.setSession(null);
     const restoredSession = await OfflineStore.getPeerSession<any>();
     assert.ok(restoredSession);
-    session = restoredSession;
-    harness.setSession(session);
-    assert.equal(session.status, 'lobby_open');
-    assert.equal(session.students[1001].deviceId, 'phone-1');
+    const activeSession = restoredSession;
+    session = activeSession;
+    harness.setSession(activeSession);
+    assert.equal(activeSession.status, 'lobby_open');
+    assert.equal(activeSession.students[1001].deviceId, 'phone-1');
 
     const passkeyRes = await harness.dispatch('POST', '/passkey', {
       passkey: validPasskey,
@@ -1229,13 +1230,13 @@ describe('Device Transfer & Reconnection PIN Flow', () => {
     assert.ok(newToken);
     assert.notEqual(newToken, oldToken);
 
-    const student = session.students[1001];
+    const student = activeSession.students[1001];
     assert.equal(student.approvalStatus, 'pending');
     assert.equal(student.status, 'waiting');
     assert.equal(student.declinedAt, null);
-    assert.equal(session.tokenMap[oldToken], undefined);
-    assert.equal(session.removedStudents?.[oldToken]?.registrationId, 1001);
-    assert.equal(session.tokenMap[newToken], 1001);
+    assert.equal(activeSession.tokenMap[oldToken], undefined);
+    assert.equal(activeSession.removedStudents?.[oldToken]?.registrationId, 1001);
+    assert.equal(activeSession.tokenMap[newToken], 1001);
 
     const oldHeartbeat = await harness.dispatch('POST', '/heartbeat', {
       participation_token: oldToken,
@@ -1263,7 +1264,7 @@ describe('Device Transfer & Reconnection PIN Flow', () => {
     const session = harness.getSession();
     assert.ok(session);
     session.status = 'lobby_open';
-    session.students[1001].deviceId = null;
+    delete session.students[1001].deviceId;
     await PeerExamServer.setStudentApproval(1001, 'declined');
 
     const passkeyRes = await harness.dispatch('POST', '/passkey', {
@@ -1301,7 +1302,7 @@ describe('Device Transfer & Reconnection PIN Flow', () => {
 
     // Model the fresh lobby created by PeerExamServer.start for the same
     // schedule and room. A new lobby intentionally has no old admission row.
-    const reopenedSession = {
+    const reopenedSession: any = {
       ...declinedSession,
       examCode: 'ROOM5678',
       status: 'lobby_open' as const,
