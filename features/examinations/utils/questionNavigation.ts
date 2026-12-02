@@ -20,6 +20,10 @@ export function measuredQuestionScrollOffset(y: number, headerOffset = 8): numbe
   return Math.max(0, y - headerOffset);
 }
 
+export function measuredQuestionContentY(viewportY: number, scrollOffset: number): number {
+  return Math.max(0, viewportY + scrollOffset);
+}
+
 export function findNextUnansweredQuestionIndex<T>(
   questions: T[],
   currentIndex: number,

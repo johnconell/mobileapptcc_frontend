@@ -1,14 +1,23 @@
-import React, { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react';
-import { FlatList, Pressable, StyleSheet, Text, View } from 'react-native';
-import type { LayoutChangeEvent, ViewToken } from 'react-native';
+import React, { forwardRef, memo, useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react';
+import { FlatList, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import type { LayoutChangeEvent, NativeScrollEvent, NativeSyntheticEvent, ViewToken } from 'react-native';
 import { ChevronLeft, ChevronRight } from 'lucide-react-native';
 import type { Question } from '@/shared/types';
 import type { ExamNavMode } from '@/features/examinations/stores/examStore';
 import { Row } from '@/shared/components/ui/primitives';
 import { useThemeTokens } from '@/shared/contexts/ThemeContext';
-import { measuredQuestionScrollOffset } from '@/features/examinations/utils/questionNavigation';
+import { resolveMeasuredJumpTarget } from '@/features/examinations/utils/measuredQuestionJump';
 
 type MeasuredQuestionPosition = { y: number; height: number };
+type JumpDebug = {
+  questionNumber: number;
+  mode: 'scroll' | 'one';
+  refReady: boolean;
+  measured: boolean;
+  targetY: number | null;
+  before: number;
+  after: number | null;
+};
 
 export interface ExamQuestionWorkspaceHandle {
   scrollToIndex: (index: number, animated?: boolean) => void;
@@ -29,6 +38,29 @@ export interface ExamQuestionWorkspaceProps {
   onNextTutorialPress?: (action: () => void) => void;
 }
 
+const QuestionFrame = memo(function QuestionFrame({
+  question,
+  index,
+  renderQuestion,
+  highlighted,
+  accent,
+  onLayout,
+}: {
+  question: Question;
+  index: number;
+  renderQuestion: (question: Question, index: number) => React.ReactElement;
+  highlighted: boolean;
+  accent: string;
+  onLayout?: (event: LayoutChangeEvent) => void;
+}) {
+  return (
+    <View style={styles.item} onLayout={onLayout}>
+      {renderQuestion(question, index)}
+      {highlighted ? <View pointerEvents="none" style={[styles.jumpHighlight, { borderColor: accent }]} /> : null}
+    </View>
+  );
+});
+
 export const ExamQuestionWorkspace = forwardRef<ExamQuestionWorkspaceHandle, ExamQuestionWorkspaceProps>(
   function ExamQuestionWorkspace({
     questions,
@@ -45,198 +77,235 @@ export const ExamQuestionWorkspace = forwardRef<ExamQuestionWorkspaceHandle, Exa
   }, forwardedRef) {
     const { theme } = useThemeTokens();
     const listRef = useRef<FlatList<Question>>(null);
-    const measuredPositionsRef = useRef(new Map<number, MeasuredQuestionPosition>());
+    const scrollRef = useRef<ScrollView>(null);
+    const positionsRef = useRef(new Map<number, MeasuredQuestionPosition>());
+    const scrollOffsetRef = useRef(0);
+    const contentHeightRef = useRef(0);
+    const viewportHeightRef = useRef(0);
+    const pendingTargetRef = useRef<number | null>(null);
     const programmaticTargetRef = useRef<number | null>(null);
-    const retryCountRef = useRef(0);
+    const retryRef = useRef(0);
     const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-    const releaseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const debugTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const debugSnapshotTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const debugSnapshotReadyRef = useRef(false);
     const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const [layoutsReadyCount, setLayoutsReadyCount] = useState(0);
     const [highlightedIndex, setHighlightedIndex] = useState<number | null>(null);
-    const questionOrderRef = useRef(questions);
-    if (questionOrderRef.current !== questions) {
-      questionOrderRef.current = questions;
-      measuredPositionsRef.current.clear();
-      programmaticTargetRef.current = null;
-      if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
-      retryTimerRef.current = null;
-      if (releaseTimerRef.current) clearTimeout(releaseTimerRef.current);
-      releaseTimerRef.current = null;
-    }
+    const [jumpDebug, setJumpDebug] = useState<JumpDebug | null>(null);
     const singleMode = navMode === 'one_at_a_time';
     const safeIndex = Math.min(Math.max(0, currentIndex), Math.max(0, questions.length - 1));
-    const data = singleMode ? (questions[safeIndex] ? [questions[safeIndex]] : []) : questions;
+    const questionOrderKey = questions.map((question) => question.id).join('|');
 
-    const brieflyHighlight = useCallback((index: number) => {
+    const showDebug = useCallback((info: Omit<JumpDebug, 'after'>) => {
+      if (debugTimerRef.current) clearTimeout(debugTimerRef.current);
+      if (debugSnapshotTimerRef.current) clearTimeout(debugSnapshotTimerRef.current);
+      debugSnapshotReadyRef.current = false;
+      setJumpDebug({ ...info, after: null });
+      debugSnapshotTimerRef.current = setTimeout(() => {
+        setJumpDebug((state) => state ? { ...state, after: scrollOffsetRef.current } : state);
+        debugSnapshotReadyRef.current = true;
+        debugSnapshotTimerRef.current = null;
+      }, 500);
+      debugTimerRef.current = setTimeout(() => {
+        setJumpDebug(null);
+        debugTimerRef.current = null;
+      }, 6000);
+    }, []);
+
+    const finishHighlight = useCallback((index: number) => {
       setHighlightedIndex(index);
       if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
       highlightTimerRef.current = setTimeout(() => {
-        setHighlightedIndex((current) => current === index ? null : current);
+        setHighlightedIndex((value) => value === index ? null : value);
         highlightTimerRef.current = null;
       }, 1100);
     }, []);
 
-    const scrollToMeasuredPosition = useCallback((index: number): boolean => {
-      const position = measuredPositionsRef.current.get(index);
-      if (!position || singleMode) return false;
-      if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
-      retryTimerRef.current = null;
-      listRef.current?.scrollToOffset({
-        offset: measuredQuestionScrollOffset(position.y),
-        animated: false,
-      });
-      brieflyHighlight(index);
+    const performMeasuredJump = useCallback((index: number) => {
+      const target = resolveMeasuredJumpTarget(questions, index, positionsRef.current);
+      if (!target || target.status !== 'ready' || !scrollRef.current) return false;
+      const number = target.questionNumber;
+      const targetOffset = target.targetY;
+      programmaticTargetRef.current = index;
+      pendingTargetRef.current = null;
+      retryRef.current = 0;
+      showDebug({ questionNumber: number, mode: 'scroll', refReady: true, measured: true, targetY: targetOffset, before: scrollOffsetRef.current });
+      scrollRef.current.scrollTo({ y: targetOffset, animated: false });
+      finishHighlight(index);
+
+      const verify = (attempt: number) => {
+        retryTimerRef.current = setTimeout(() => {
+          retryTimerRef.current = null;
+          if (programmaticTargetRef.current !== index) return;
+          const maxOffset = Math.max(0, contentHeightRef.current - viewportHeightRef.current);
+          const expectedOffset = Math.min(targetOffset, maxOffset);
+          const actual = scrollOffsetRef.current;
+          setJumpDebug((state) => state?.questionNumber === number ? { ...state, after: actual } : state);
+          if (Math.abs(actual - expectedOffset) <= 8) {
+            programmaticTargetRef.current = null;
+            onVisibleIndexChange?.(index);
+            return;
+          }
+          if (attempt >= 3) {
+            console.warn(`[ExamQuestionWorkspace] JUMP-DEBUG - scroll mismatch for question ${number}: expected ${expectedOffset}, got ${actual}`);
+            programmaticTargetRef.current = null;
+            return;
+          }
+          retryRef.current = attempt + 1;
+          scrollRef.current?.scrollTo({ y: targetOffset, animated: false });
+          verify(attempt + 1);
+        }, 120);
+      };
+      verify(0);
       return true;
-    }, [brieflyHighlight, singleMode]);
+    }, [finishHighlight, onVisibleIndexChange, questions, showDebug]);
 
-    const recordQuestionLayout = useCallback((index: number, event: LayoutChangeEvent) => {
-      const { y, height } = event.nativeEvent.layout;
-      measuredPositionsRef.current.set(index, { y, height });
-      if (programmaticTargetRef.current === index) scrollToMeasuredPosition(index);
-    }, [scrollToMeasuredPosition]);
+    const recordScrollLayout = useCallback((question: Question, index: number, event: LayoutChangeEvent) => {
+      const y = event.nativeEvent.layout.y;
+      const height = event.nativeEvent.layout.height;
+      const number = question.number ?? index + 1;
+      positionsRef.current.set(number, { y, height });
+      setLayoutsReadyCount(positionsRef.current.size);
+      if (pendingTargetRef.current === index) performMeasuredJump(index);
+    }, [performMeasuredJump]);
 
-    const clearProgrammaticJump = useCallback((index?: number) => {
-      if (index !== undefined && programmaticTargetRef.current !== index) return;
+    const handleScroll = useCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => {
+      const offset = event.nativeEvent.contentOffset.y;
+      scrollOffsetRef.current = offset;
+      if (!debugSnapshotReadyRef.current) {
+        setJumpDebug((state) => state ? { ...state, after: offset } : state);
+      }
+      if (singleMode || programmaticTargetRef.current !== null || !questions.length) return;
+      let visibleIndex = 0;
+      for (let index = 0; index < questions.length; index += 1) {
+        const question = questions[index];
+        const position = positionsRef.current.get(question.number ?? index + 1);
+        if (position && position.y <= offset + 8) visibleIndex = index;
+        else if (position && position.y > offset + 8) break;
+      }
+      onVisibleIndexChange?.(visibleIndex);
+    }, [onVisibleIndexChange, questions, singleMode]);
+
+    useEffect(() => {
+      positionsRef.current.clear();
+      setLayoutsReadyCount(0);
+      pendingTargetRef.current = null;
       programmaticTargetRef.current = null;
-      if (releaseTimerRef.current) clearTimeout(releaseTimerRef.current);
-      releaseTimerRef.current = null;
-    }, []);
+      scrollOffsetRef.current = 0;
+    }, [questionOrderKey]);
 
     useEffect(() => () => {
       if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
-      if (releaseTimerRef.current) clearTimeout(releaseTimerRef.current);
+      if (debugTimerRef.current) clearTimeout(debugTimerRef.current);
+      if (debugSnapshotTimerRef.current) clearTimeout(debugSnapshotTimerRef.current);
       if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
     }, []);
 
     useImperativeHandle(forwardedRef, () => ({
-      scrollToIndex: (index, _animated = true) => {
+      scrollToIndex: (index, animated = false) => {
         if (!questions.length) return;
-        const safeTarget = Math.min(Math.max(0, index), Math.max(0, questions.length - 1));
+        const target = Math.min(Math.max(0, index), questions.length - 1);
         if (singleMode) {
-          brieflyHighlight(safeTarget);
+          showDebug({ questionNumber: (questions[target]?.number ?? target + 1), mode: 'one', refReady: Boolean(listRef.current), measured: false, targetY: null, before: scrollOffsetRef.current });
+          finishHighlight(target);
           return;
         }
-        if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
-        highlightTimerRef.current = null;
-        setHighlightedIndex(null);
-        programmaticTargetRef.current = safeTarget;
-        retryCountRef.current = 0;
-        if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
-        if (releaseTimerRef.current) clearTimeout(releaseTimerRef.current);
-        releaseTimerRef.current = setTimeout(() => clearProgrammaticJump(safeTarget), 2500);
-        if (!scrollToMeasuredPosition(safeTarget)) {
-          listRef.current?.scrollToIndex({ index: safeTarget, animated: false, viewPosition: 0 });
+        const question = questions[target];
+        const measuredTarget = resolveMeasuredJumpTarget(questions, target, positionsRef.current);
+        if (!question || !measuredTarget) return;
+        showDebug({ questionNumber: measuredTarget.questionNumber, mode: 'scroll', refReady: Boolean(scrollRef.current), measured: measuredTarget.status === 'ready', targetY: measuredTarget.status === 'ready' ? measuredTarget.targetY : null, before: scrollOffsetRef.current });
+        if (measuredTarget.status === 'pending') {
+          pendingTargetRef.current = target;
+          return;
         }
+        performMeasuredJump(target);
       },
       scrollToOffset: (offset, animated = true) => {
         if (singleMode) return;
-        listRef.current?.scrollToOffset({ offset, animated });
+        scrollRef.current?.scrollTo({ y: offset, animated });
       },
-    }), [brieflyHighlight, clearProgrammaticJump, questions.length, scrollToMeasuredPosition, singleMode]);
+    }), [finishHighlight, performMeasuredJump, questions, showDebug, singleMode]);
 
     const onViewableItemsChanged = useCallback(({ viewableItems }: { viewableItems: ViewToken[] }) => {
       if (singleMode) return;
-      const target = programmaticTargetRef.current;
-      if (target !== null) {
-        if (viewableItems.some((item) => item.isViewable && item.index === target)) {
-          clearProgrammaticJump(target);
-          onVisibleIndexChange?.(target);
-        }
-        return;
-      }
       const first = viewableItems.find((item) => item.isViewable && typeof item.index === 'number');
       if (typeof first?.index === 'number') onVisibleIndexChange?.(first.index);
-    }, [clearProgrammaticJump, singleMode, onVisibleIndexChange]);
+    }, [onVisibleIndexChange, singleMode]);
 
-    const renderItem = useCallback(({ item }: { item: Question }) => {
-      const index = singleMode ? safeIndex : questions.indexOf(item);
+    const renderFlatItem = useCallback(({ item }: { item: Question }) => {
+      const index = questions.indexOf(item);
       return (
-        <View
-          style={styles.item}
-          onLayout={singleMode ? undefined : (event) => recordQuestionLayout(index, event)}
-        >
+        <View style={styles.item}>
           {renderQuestion(item, index)}
-          {highlightedIndex === index ? (
-            <View pointerEvents="none" style={[styles.jumpHighlight, { borderColor: theme.accent }]} />
-          ) : null}
+          {highlightedIndex === index ? <View pointerEvents="none" style={[styles.jumpHighlight, { borderColor: theme.accent }]} /> : null}
         </View>
       );
-    }, [singleMode, safeIndex, questions, renderQuestion, recordQuestionLayout, highlightedIndex, theme.accent]);
-
-    const handleScrollToIndexFailed = useCallback((info: { index: number; averageItemLength: number }) => {
-      if (programmaticTargetRef.current !== info.index) return;
-      if (scrollToMeasuredPosition(info.index)) return;
-      retryCountRef.current += 1;
-      if (retryCountRef.current > 5) {
-        if (__DEV__) console.warn(`[ExamQuestionWorkspace] Could not measure jump target ${info.index + 1} after 5 retries.`);
-        return;
-      }
-
-      // This estimate only brings the virtualized list near the target. The row's
-      // onLayout callback immediately replaces it with the measured position.
-      listRef.current?.scrollToOffset({
-        offset: Math.max(0, info.averageItemLength * info.index - 8),
-        animated: false,
-      });
-      if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
-      retryTimerRef.current = setTimeout(() => {
-        retryTimerRef.current = null;
-        if (scrollToMeasuredPosition(info.index)) return;
-        if (programmaticTargetRef.current === info.index) {
-          listRef.current?.scrollToIndex({ index: info.index, animated: false, viewPosition: 0 });
-        }
-      }, 100);
-    }, [scrollToMeasuredPosition]);
+    }, [highlightedIndex, questions, renderQuestion, theme.accent]);
 
     return (
       <View testID={testID} style={styles.root}>
-        <FlatList
-          ref={listRef}
-          data={data}
-          extraData={currentIndex}
-          keyExtractor={(item) => item.id}
-          renderItem={renderItem}
-          contentContainerStyle={styles.content}
-          showsVerticalScrollIndicator={false}
-          scrollEnabled={!singleMode}
-          removeClippedSubviews
-          initialNumToRender={4}
-          maxToRenderPerBatch={4}
-          windowSize={7}
-          onViewableItemsChanged={onViewableItemsChanged}
-          viewabilityConfig={viewabilityConfig}
-          onScrollToIndexFailed={handleScrollToIndexFailed}
-          onMomentumScrollEnd={onTutorialScrollEnd}
-          onScrollEndDrag={onTutorialScrollEnd}
-        />
+        {singleMode ? (
+          <FlatList
+            ref={listRef}
+            data={questions[safeIndex] ? [questions[safeIndex]] : []}
+            extraData={currentIndex}
+            keyExtractor={(item) => item.id}
+            renderItem={({ item }) => (
+              <View style={styles.item}>
+                {renderQuestion(item, safeIndex)}
+                {highlightedIndex === safeIndex ? <View pointerEvents="none" style={[styles.jumpHighlight, { borderColor: theme.accent }]} /> : null}
+              </View>
+            )}
+            contentContainerStyle={styles.content}
+            showsVerticalScrollIndicator={false}
+            scrollEnabled={false}
+          />
+        ) : (
+          <ScrollView
+            ref={scrollRef}
+            contentContainerStyle={styles.content}
+            showsVerticalScrollIndicator={false}
+            onScroll={handleScroll}
+            scrollEventThrottle={16}
+            onLayout={(event) => { viewportHeightRef.current = event.nativeEvent.layout.height; }}
+            onContentSizeChange={(_width, height) => { contentHeightRef.current = height; }}
+            onMomentumScrollEnd={onTutorialScrollEnd}
+            onScrollEndDrag={onTutorialScrollEnd}
+          >
+            {questions.map((question, index) => (
+              <QuestionFrame
+                key={question.id}
+                question={question}
+                index={index}
+                renderQuestion={renderQuestion}
+                highlighted={highlightedIndex === index}
+                accent={theme.accent}
+                onLayout={(event) => recordScrollLayout(question, index, event)}
+              />
+            ))}
+          </ScrollView>
+        )}
         {singleMode && questions.length > 0 ? (
           <Row style={styles.navigation}>
-            <Pressable
-              onPress={() => onCurrentIndexChange(Math.max(0, safeIndex - 1))}
-              disabled={safeIndex <= 0 || disabled}
-              accessibilityRole="button"
-              accessibilityLabel="Previous question"
-              style={[styles.navButton, { backgroundColor: theme.surfaceAlt, borderColor: theme.border }, (safeIndex <= 0 || disabled) && styles.disabled]}
-            >
+            <Pressable onPress={() => onCurrentIndexChange(Math.max(0, safeIndex - 1))} disabled={safeIndex <= 0 || disabled} accessibilityRole="button" accessibilityLabel="Previous question" style={[styles.navButton, { backgroundColor: theme.surfaceAlt, borderColor: theme.border }, (safeIndex <= 0 || disabled) && styles.disabled]}>
               <ChevronLeft size={18} color={theme.accentText} strokeWidth={2.2} />
               <Text numberOfLines={1} style={[styles.navText, { color: theme.accentText }]}>Previous</Text>
             </Pressable>
             <Text numberOfLines={1} style={[styles.index, { color: theme.textSecondary }]}>{`Q. ${safeIndex + 1} of ${questions.length}`}</Text>
-            <Pressable
-              ref={nextTutorialRef}
-              onPress={() => {
-                const action = () => onCurrentIndexChange(Math.min(questions.length - 1, safeIndex + 1));
-                onNextTutorialPress ? onNextTutorialPress(action) : action();
-              }}
-              disabled={safeIndex >= questions.length - 1 || disabled}
-              accessibilityRole="button"
-              accessibilityLabel="Next question"
-              testID={nextTutorialRef ? 'tutorial-next-question' : undefined}
-              style={[styles.navButton, { backgroundColor: theme.surfaceAlt, borderColor: theme.border }, (safeIndex >= questions.length - 1 || disabled) && styles.disabled]}
-            >
+            <Pressable ref={nextTutorialRef} onPress={() => {
+              const action = () => onCurrentIndexChange(Math.min(questions.length - 1, safeIndex + 1));
+              onNextTutorialPress ? onNextTutorialPress(action) : action();
+            }} disabled={safeIndex >= questions.length - 1 || disabled} accessibilityRole="button" accessibilityLabel="Next question" testID={nextTutorialRef ? 'tutorial-next-question' : undefined} style={[styles.navButton, { backgroundColor: theme.surfaceAlt, borderColor: theme.border }, (safeIndex >= questions.length - 1 || disabled) && styles.disabled]}>
               <Text numberOfLines={1} style={[styles.navText, { color: theme.accentText }]}>Next</Text>
               <ChevronRight size={18} color={theme.accentText} strokeWidth={2.2} />
             </Pressable>
           </Row>
+        ) : null}
+        {jumpDebug ? (
+          <View pointerEvents="none" style={styles.debugBanner}>
+            <Text style={styles.debugText}>{`JUMP-DEBUG - jump ${jumpDebug.questionNumber} | mode=${jumpDebug.mode} | refReady=${jumpDebug.refReady} | measured=${jumpDebug.measured} | targetY=${jumpDebug.targetY ?? 'pending'} | scrollOffsetBefore=${Math.round(jumpDebug.before)} | scrollOffsetAfter(500ms)=${jumpDebug.after === null ? 'pending' : Math.round(jumpDebug.after)} | layouts=${layoutsReadyCount}/${questions.length}`}</Text>
+          </View>
         ) : null}
       </View>
     );
@@ -255,4 +324,6 @@ const styles = StyleSheet.create({
   navText: { fontSize: 13, fontWeight: '600' },
   index: { fontSize: 12, fontWeight: '500' },
   disabled: { opacity: 0.45 },
+  debugBanner: { position: 'absolute', left: 8, right: 8, bottom: 4, paddingHorizontal: 8, paddingVertical: 6, borderRadius: 8, backgroundColor: 'rgba(15, 18, 28, 0.92)', zIndex: 1000 },
+  debugText: { color: '#FFFFFF', fontSize: 10, fontWeight: '600' },
 });

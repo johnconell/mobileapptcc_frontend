@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { AppState } from 'react-native';
 import NetInfo from '@react-native-community/netinfo';
 import { PeerExamClient } from '@/features/examinations/services/peerExamClient';
 import {
@@ -207,6 +208,9 @@ export function usePeerAutoReconnect({
     };
 
     const networkSubscription = NetInfo.addEventListener(onNetworkState);
+    const appStateSubscription = AppState.addEventListener('change', (state) => {
+      if (!cancelled && state === 'active') void attemptRejoin();
+    });
     const peerUnsubscribe = PeerExamClient.subscribeConnection((event) => {
       if (cancelled) return;
       if (event === 'drop') {
@@ -229,6 +233,7 @@ export function usePeerAutoReconnect({
       activeRef.current = false;
       clearRetry();
       networkSubscription();
+      appStateSubscription.remove();
       peerUnsubscribe();
     };
   }, [attemptRejoin, clearRetry, enabled, scheduleRetry, setReconnectState]);

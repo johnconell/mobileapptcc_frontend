@@ -21,9 +21,11 @@ type ViolationRecord = {
 interface UseUnpinnedViolationMonitorOptions {
   enabled: boolean;
   pinConfirmed: boolean;
+  recoveryReleaseAuthorized?: boolean;
   isEndingExamRef: MutableRefObject<boolean>;
   violationCount: number;
   maxViolations: number;
+  warningOpenRef: MutableRefObject<boolean>;
   recordViolation: (
     type: SecurityViolationType,
     message?: string,
@@ -34,21 +36,24 @@ interface UseUnpinnedViolationMonitorOptions {
 export function useUnpinnedViolationMonitor(options: UseUnpinnedViolationMonitorOptions) {
   const [warningOpen, setWarningOpen] = useState(false);
   const [violationMessage, setViolationMessage] = useState('');
+  const [warningCount, setWarningCount] = useState(0);
+  const [warningMax, setWarningMax] = useState(options.maxViolations);
   const [pinError, setPinError] = useState<string | null>(null);
   const [isRepinning, setIsRepinning] = useState(false);
   const pinStateRef = useRef(initialPinMonitorState());
-  const warningOpenRef = useRef(false);
   const currentPinnedRef = useRef(false);
   const optionsRef = useRef(options);
   optionsRef.current = options;
 
   useEffect(() => {
     if (Platform.OS !== 'android') {
+      options.warningOpenRef.current = false;
       currentPinnedRef.current = true;
       return;
     }
 
     if (!options.enabled || !options.pinConfirmed) {
+      options.warningOpenRef.current = false;
       pinStateRef.current = initialPinMonitorState();
       currentPinnedRef.current = false;
       return;
@@ -73,16 +78,20 @@ export function useUnpinnedViolationMonitor(options: UseUnpinnedViolationMonitor
         currentPinnedRef.current = pinned;
 
         const currentOptions = optionsRef.current;
+        if (currentOptions.recoveryReleaseAuthorized) {
+          pinStateRef.current = initialPinMonitorState();
+          return;
+        }
         const transition = observePinState(pinStateRef.current, {
           active: ExamLifecycle.peek().status === 'ACTIVE',
           isEndingExam: currentOptions.isEndingExamRef.current,
           isPinned: pinned,
-          warningOpen: warningOpenRef.current,
+          warningOpen: currentOptions.warningOpenRef.current,
         });
         pinStateRef.current = transition.state;
         if (!transition.unpinned || currentOptions.isEndingExamRef.current) return;
 
-        warningOpenRef.current = true;
+        currentOptions.warningOpenRef.current = true;
         const result = await currentOptions.recordViolation(
           'UNPINNED',
           'The examinee unpinned the app during the examination.',
@@ -93,14 +102,14 @@ export function useUnpinnedViolationMonitor(options: UseUnpinnedViolationMonitor
         const limit = result?.maxViolations ?? currentOptions.maxViolations;
         dispatchViolationLimitAction(count, limit, {
           showWarning: () => {
-            setViolationMessage(
-              `You unpinned the app. Violation ${count} of ${limit}. Tap Return to exam to continue.`,
-            );
+            setWarningCount(count);
+            setWarningMax(limit);
+            setViolationMessage('Your phone was unpinned. This was recorded and sent to your proctor.');
             setPinError(null);
             setWarningOpen(true);
           },
           forceSubmit: () => {
-            warningOpenRef.current = false;
+            currentOptions.warningOpenRef.current = false;
             setWarningOpen(false);
             currentOptions.isEndingExamRef.current = true;
             currentOptions.onForceSubmit();
@@ -117,7 +126,12 @@ export function useUnpinnedViolationMonitor(options: UseUnpinnedViolationMonitor
       disposed = true;
       clearInterval(timer);
     };
-  }, [options.enabled, options.pinConfirmed]);
+  }, [
+    options.enabled,
+    options.pinConfirmed,
+    options.recoveryReleaseAuthorized,
+    options.warningOpenRef,
+  ]);
 
   const returnToExam = useCallback(async () => {
     if (isRepinning || optionsRef.current.isEndingExamRef.current) return;
@@ -130,7 +144,7 @@ export function useUnpinnedViolationMonitor(options: UseUnpinnedViolationMonitor
       while (Date.now() < deadline) {
         if (currentPinnedRef.current) {
           pinStateRef.current = initialPinMonitorState(true);
-          warningOpenRef.current = false;
+          optionsRef.current.warningOpenRef.current = false;
           setWarningOpen(false);
           return;
         }
@@ -146,6 +160,8 @@ export function useUnpinnedViolationMonitor(options: UseUnpinnedViolationMonitor
 
   return {
     warningOpen,
+    warningCount,
+    warningMax,
     violationMessage,
     pinError,
     isRepinning,

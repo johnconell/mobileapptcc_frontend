@@ -70,6 +70,8 @@ type RecoveryHeartbeat = {
   startedAt?: string;
   endsAt?: string;
   durationMinutes?: number;
+  violationCount?: number;
+  violationLimit?: number;
 };
 
 async function readRecoveryHeartbeat(): Promise<RecoveryHeartbeat | null> {
@@ -92,6 +94,7 @@ async function wipeEndedLocalSession(notice?: string): Promise<void> {
     ExamLifecycle.clear(),
     clearApplicantExamMaterial(),
     appStorage.deleteItem('tcc.student.transferred_restored_notice_pending'),
+    appStorage.deleteItem('tcc.student.violation_resume_notice_pending'),
   ]);
   useExamStore.getState().reset();
   useStudentStore.getState().reset();
@@ -376,6 +379,20 @@ export async function tryResumeStudentExam(): Promise<ResumeExamResult> {
         remainingSeconds: heartbeat.remainingSeconds,
         durationMinutes: authoritativeDuration,
       });
+    }
+
+    if (Number.isInteger(heartbeat?.violationCount)) {
+      const { SecurityRepository } = await import('@/features/examinations/repositories/SecurityRepository');
+      const studentKey = String(student.id || student.studentId);
+      const syncedCount = await SecurityRepository.syncViolationCount(
+        sessionId,
+        studentKey,
+        heartbeat!.violationCount as number,
+        heartbeat!.violationLimit,
+      ).catch(() => heartbeat!.violationCount as number);
+      if (syncedCount > 0) {
+        await appStorage.setItem('tcc.student.violation_resume_notice_pending', '1').catch(() => undefined);
+      }
     }
 
     await ExamLifecycle.apply('ACTIVE', { sessionId });

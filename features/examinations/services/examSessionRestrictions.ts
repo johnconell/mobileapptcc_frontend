@@ -1,5 +1,5 @@
 import { Platform } from 'react-native';
-import { isExamLocked, stopExamLock } from './ExamSecurityService';
+import { isExamLocked, startExamLock, stopExamLock } from './ExamSecurityService';
 import {
   readGuidedAccessStatus,
   requestAutonomousSingleAppMode,
@@ -66,6 +66,65 @@ export async function releaseExamSessionRestrictions(
       'Android screen pinning is still active. Use the system unpin gesture before joining another examination.',
     );
   }
+}
+
+/**
+ * Temporarily releases exam kiosk restrictions only for a verified proctor
+ * network outage. iOS permits this automatically only on supported managed
+ * devices; BYOD recovery remains an explicit system-level action.
+ */
+export async function releaseKioskForNetworkRecovery(
+  platform: 'android' | 'ios' | 'other' =
+    Platform.OS === 'android' ? 'android' : Platform.OS === 'ios' ? 'ios' : 'other',
+  releaseLock: () => Promise<void> = stopExamLock,
+  readLockState: () => Promise<boolean> = isExamLocked,
+  readGuidedStatus: () => GuidedAccessStatus = readGuidedAccessStatus,
+  requestGuidedAccess: (enabled: boolean) => Promise<boolean> = requestAutonomousSingleAppMode,
+): Promise<boolean> {
+  if (platform === 'ios') {
+    if (readGuidedStatus() !== 'enabled') return readGuidedStatus() === 'disabled';
+    if (!(await requestGuidedAccess(false))) return false;
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      if (readGuidedStatus() === 'disabled') return true;
+    }
+    return false;
+  }
+  if (platform !== 'android') return true;
+
+  await releaseLock();
+  if (!(await readLockState())) return true;
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  await releaseLock();
+  return !(await readLockState());
+}
+
+export async function restoreKioskAfterNetworkRecovery(
+  platform: 'android' | 'ios' | 'other' =
+    Platform.OS === 'android' ? 'android' : Platform.OS === 'ios' ? 'ios' : 'other',
+  startLock: () => Promise<void> = startExamLock,
+  readLockState: () => Promise<boolean> = isExamLocked,
+  readGuidedStatus: () => GuidedAccessStatus = readGuidedAccessStatus,
+  requestGuidedAccess: (enabled: boolean) => Promise<boolean> = requestAutonomousSingleAppMode,
+): Promise<boolean> {
+  if (platform === 'ios') {
+    if (readGuidedStatus() === 'enabled') return true;
+    if (!(await requestGuidedAccess(true))) return false;
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      if (readGuidedStatus() === 'enabled') return true;
+    }
+    return false;
+  }
+  if (platform !== 'android') return true;
+  if (await readLockState()) return true;
+
+  await startLock();
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    if (await readLockState()) return true;
+  }
+  return false;
 }
 
 /** Route every legitimate exam ending through the same verified unpin path. */

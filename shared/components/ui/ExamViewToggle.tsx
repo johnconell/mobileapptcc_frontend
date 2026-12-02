@@ -39,7 +39,7 @@ function ExamViewToggleComponent({ mode, onToggle, disabled = false, testID, tut
       ]}
     >
       <Icon size={16} color={theme.accentText} strokeWidth={2.2} />
-      <Text numberOfLines={1} style={[styles.label, { color: theme.textPrimary }]}>{label}</Text>
+      <Text numberOfLines={1} maxFontSizeMultiplier={1.2} style={[styles.label, { color: theme.textPrimary }]}>{label}</Text>
     </Pressable>
   );
 }
@@ -49,6 +49,7 @@ export const ExamViewToggle = memo(ExamViewToggleComponent);
 const styles = StyleSheet.create({
   button: {
     minHeight: 40,
+    flexShrink: 0,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',

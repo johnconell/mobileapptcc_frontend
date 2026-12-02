@@ -7,6 +7,7 @@ import { ExamLifecycle } from '@/features/examinations/services/examLifecycle';
 import { SecurityRepository } from '@/features/examinations/repositories/SecurityRepository';
 import { useKioskMode } from '@/features/examinations/hooks/useKioskMode';
 import { useViolationMonitor } from '@/features/monitoring/hooks/useViolationMonitor';
+import { canRecordExitAttempt } from '@/features/examinations/services/unpinnedViolation';
 import {
   clampViolationLimit,
   formatViolationCounter,
@@ -21,6 +22,7 @@ interface UseExamSecurityOptions {
   studentName: string | null;
   onMaxViolations?: () => void;
   isEndingExamRef?: MutableRefObject<boolean>;
+  unpinnedWarningVisibleRef?: MutableRefObject<boolean>;
   /** Optional: open submit confirmation from the security overlay */
   onRequestSubmit?: () => void;
 }
@@ -37,6 +39,7 @@ export function useExamSecurity(options: UseExamSecurityOptions) {
     onMaxViolations,
     onRequestSubmit,
     isEndingExamRef,
+    unpinnedWarningVisibleRef,
   } = options;
 
   const [paused, setPaused] = useState(false);
@@ -47,8 +50,8 @@ export function useExamSecurity(options: UseExamSecurityOptions) {
   const maxViolationsHandledRef = useRef(false);
   const suppressUntilRef = useRef(0);
   const pausedRef = useRef(false);
+  const warningVisibleRef = useRef(false);
   const exitInFlightRef = useRef(false);
-  const backgroundExitRecordedRef = useRef(false);
   const lastExitRecordedAtRef = useRef(0);
   const incidentMonitor = useViolationMonitor({
     enabled,
@@ -70,6 +73,8 @@ export function useExamSecurity(options: UseExamSecurityOptions) {
     ) {
       maxViolationsHandledRef.current = true;
       armedRef.current = false;
+      warningVisibleRef.current = false;
+      pausedRef.current = true;
       setWarningVisible(false);
       setPaused(true);
       onMaxViolations?.();
@@ -83,13 +88,20 @@ export function useExamSecurity(options: UseExamSecurityOptions) {
 
   const handleExitAttempt = useCallback(() => {
     if (
-      !enabled ||
-      isEndingExamRef?.current ||
-      !armedRef.current ||
-      ExamLifecycle.peek().status !== 'ACTIVE' ||
-      exitInFlightRef.current ||
-      Date.now() < suppressUntilRef.current ||
-      Date.now() - lastExitRecordedAtRef.current < EXIT_EVENT_DEDUPE_MS
+      !canRecordExitAttempt({
+        enabled,
+        isEndingExam: Boolean(isEndingExamRef?.current),
+        armed: armedRef.current,
+        active: ExamLifecycle.peek().status === 'ACTIVE',
+        exitInFlight: exitInFlightRef.current,
+        maxViolationsHandled: maxViolationsHandledRef.current,
+        warningActive:
+          warningVisibleRef.current || pausedRef.current || Boolean(unpinnedWarningVisibleRef?.current),
+        now: Date.now(),
+        suppressUntil: suppressUntilRef.current,
+        lastExitRecordedAt: lastExitRecordedAtRef.current,
+        dedupeMs: EXIT_EVENT_DEDUPE_MS,
+      })
     ) {
       return;
     }
@@ -108,10 +120,11 @@ export function useExamSecurity(options: UseExamSecurityOptions) {
         );
         if (!result || !enabled || maxViolationsHandledRef.current) return;
 
-        const counter = formatViolationCounter(result.violationCount, result.maxViolations);
         if (shouldAutoSubmitForViolation(result.violationCount, result.maxViolations)) {
           maxViolationsHandledRef.current = true;
           armedRef.current = false;
+          warningVisibleRef.current = false;
+          pausedRef.current = true;
           setPaused(true);
           setWarningVisible(false);
           onMaxViolations?.();
@@ -119,11 +132,10 @@ export function useExamSecurity(options: UseExamSecurityOptions) {
         }
 
         pausedRef.current = true;
+        warningVisibleRef.current = true;
         setPaused(true);
         setWarningVisible(true);
-        setWarningMessage(
-          `${counter}. You left the examination. Return to the examination to continue.`,
-        );
+        setWarningMessage('Your attempt to leave the examination was recorded and sent to your proctor.');
       } catch (error) {
         console.error('[SECURITY INCIDENT] Could not record exit event.', error);
       } finally {
@@ -134,6 +146,7 @@ export function useExamSecurity(options: UseExamSecurityOptions) {
 
   const handleReturnToExam = useCallback(() => {
     if (pausedRef.current) {
+      warningVisibleRef.current = true;
       setWarningVisible(true);
     }
   }, []);
@@ -176,7 +189,7 @@ export function useExamSecurity(options: UseExamSecurityOptions) {
     if (!enabled) {
       armedRef.current = false;
       maxViolationsHandledRef.current = false;
-      backgroundExitRecordedRef.current = false;
+      warningVisibleRef.current = false;
       void ExamSecurityService.getCapabilities().then(setCapabilities);
       return;
     }
@@ -191,7 +204,6 @@ export function useExamSecurity(options: UseExamSecurityOptions) {
 
     const appStateSub = AppState.addEventListener('change', (state) => {
       if (state === 'active') {
-        backgroundExitRecordedRef.current = false;
         handleReturnToExam();
         return;
       }
@@ -214,6 +226,8 @@ export function useExamSecurity(options: UseExamSecurityOptions) {
   }, [enabled, handleExitAttempt, handleReturnToExam]);
 
   const acknowledgeWarning = useCallback(() => {
+    warningVisibleRef.current = false;
+    pausedRef.current = false;
     setWarningVisible(false);
     setPaused(false);
     suppressUntilRef.current = Date.now() + 1000;
@@ -221,6 +235,8 @@ export function useExamSecurity(options: UseExamSecurityOptions) {
   }, []);
 
   const requestSubmitFromWarning = useCallback(() => {
+    warningVisibleRef.current = false;
+    pausedRef.current = false;
     setWarningVisible(false);
     setPaused(false);
     onRequestSubmit?.();

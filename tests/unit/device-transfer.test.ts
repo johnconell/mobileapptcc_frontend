@@ -869,14 +869,14 @@ describe('Device Transfer & Reconnection PIN Flow', () => {
     await harness.dispatch('POST', '/violation', {
       participation_token: 'old-token-phone1',
       local_event_id: '01234567-89ab-cdef-0123-456789abcdef',
-      type: 'screen_lock',
+      type: 'UNPINNED',
       device_id: 'phone-1',
-      message: 'Screen locked during exam',
+      message: 'The examinee unpinned the app during the examination.',
     });
 
     // Check violations in session
     const auditEvent = session.violations.find((v) => v.type === 'transfer_grant_created');
-    const secEvent = session.violations.find((v) => v.type === 'screen_lock');
+    const secEvent = session.violations.find((v) => v.type === 'UNPINNED');
     assert.equal(auditEvent?.kind, 'audit');
     assert.equal(secEvent?.kind, 'violation');
 
@@ -885,7 +885,7 @@ describe('Device Transfer & Reconnection PIN Flow', () => {
     assert.ok(snapshot);
     assert.equal(snapshot.violationsDetected, 1, 'Only genuine security violations count toward violationsDetected');
     assert.equal(snapshot.recentViolations?.length, 1);
-    assert.equal(snapshot.recentViolations?.[0].type, 'screen_lock');
+    assert.equal(snapshot.recentViolations?.[0].type, 'UNPINNED');
 
     // Test failure capping: record 60 wrong PIN failures
     for (let i = 0; i < 60; i++) {
@@ -1146,5 +1146,275 @@ describe('Device Transfer & Reconnection PIN Flow', () => {
     });
     assert.equal(submitRes.status, 403);
   });
-});
 
+  it('30. A student already in the lobby still gets the duplicate examination-key message', async () => {
+    const session = harness.getSession();
+    assert.ok(session);
+    session.status = 'lobby_open';
+    const student = session.students[1001];
+    student.status = 'waiting';
+    student.approvalStatus = 'pending';
+    student.deviceId = 'phone-1';
+    student.lastActivityAt = new Date().toISOString();
+
+    const response = await harness.dispatch('POST', '/passkey', {
+      passkey: validPasskey,
+      device_id: 'phone-1',
+    });
+    assert.equal(response.status, 200);
+    assert.equal(response.body.data.classification, 'already_in_lobby');
+    assert.match(response.body.data.message, /already inside the lobby/i);
+  });
+
+  it('31. A declined LAN admission can validate and rejoin with a new token while the old token stays invalid', async () => {
+    const session = harness.getSession();
+    assert.ok(session);
+    session.status = 'lobby_open';
+    await PeerExamServer.setStudentApproval(1001, 'declined');
+    const oldToken = session.students[1001].token;
+
+    const passkeyRes = await harness.dispatch('POST', '/passkey', {
+      passkey: validPasskey,
+      device_id: 'phone-1',
+    });
+    assert.equal(passkeyRes.status, 200);
+    assert.equal(passkeyRes.body.data.classification, 'valid');
+
+    const otherDevicePasskey = await harness.dispatch('POST', '/passkey', {
+      passkey: validPasskey,
+      device_id: 'phone-2',
+    });
+    assert.equal(otherDevicePasskey.status, 403);
+    const otherDevicePackage = await harness.dispatch('POST', '/package', {
+      passkey: validPasskey,
+      device_id: 'phone-2',
+    });
+    assert.equal(otherDevicePackage.status, 403);
+    const unidentifiedPackage = await harness.dispatch('POST', '/package', {
+      passkey: validPasskey,
+    });
+    assert.equal(unidentifiedPackage.status, 403);
+
+    // The package is requested before /join in the student flow. It must be
+    // available again on the same device after a decline.
+    const retryPackage = await harness.dispatch('POST', '/package', {
+      passkey: validPasskey,
+      device_id: 'phone-1',
+    });
+    assert.equal(retryPackage.status, 200);
+    assert.ok(Array.isArray(retryPackage.body.data.questions));
+
+    let notifications = 0;
+    const unsubscribe = PeerExamServer.subscribe(() => {
+      notifications += 1;
+    });
+    const joinRes = await harness.dispatch('POST', '/join', {
+      passkey: validPasskey,
+      device_id: 'phone-1',
+    });
+    unsubscribe();
+    assert.equal(joinRes.status, 200);
+    const newToken = joinRes.body.data.participation_token;
+    assert.ok(newToken);
+    assert.notEqual(newToken, oldToken);
+
+    const student = session.students[1001];
+    assert.equal(student.approvalStatus, 'pending');
+    assert.equal(student.status, 'waiting');
+    assert.equal(student.declinedAt, null);
+    assert.equal(session.tokenMap[oldToken], undefined);
+    assert.equal(session.removedStudents?.[oldToken]?.registrationId, 1001);
+    assert.equal(session.tokenMap[newToken], 1001);
+
+    const oldHeartbeat = await harness.dispatch('POST', '/heartbeat', {
+      participation_token: oldToken,
+      device_id: 'phone-1',
+    });
+    assert.equal(oldHeartbeat.status, 403);
+
+    const newHeartbeat = await harness.dispatch('POST', '/heartbeat', {
+      participation_token: newToken,
+      device_id: 'phone-1',
+    });
+    assert.equal(newHeartbeat.status, 200);
+    assert.equal(newHeartbeat.body.data.approvalStatus, 'pending');
+
+    const snapshot = await PeerExamServer.snapshot();
+    assert.equal(snapshot?.students.filter((row) => row.id === '1001' && row.approvalStatus === 'pending').length, 1);
+    assert.equal(snapshot?.waitingCount, 1);
+    assert.ok(notifications > 0, 'The new pending request notifies proctor listeners');
+    const persisted = await OfflineStore.getPeerSession<any>();
+    assert.equal(persisted?.students?.[1001]?.token, newToken);
+    assert.equal(persisted?.students?.[1001]?.approvalStatus, 'pending');
+  });
+
+  it('32. A proctor can approve a retried admission and the student can enter', async () => {
+    const session = harness.getSession();
+    assert.ok(session);
+    session.status = 'lobby_open';
+    await PeerExamServer.setStudentApproval(1001, 'declined');
+
+    const joinRes = await harness.dispatch('POST', '/join', {
+      passkey: validPasskey,
+      device_id: 'phone-1',
+    });
+    assert.equal(joinRes.status, 200);
+    const token = joinRes.body.data.participation_token;
+
+    await PeerExamServer.setStudentApproval(1001, 'approved');
+    const ack = await harness.dispatch('POST', '/ack-start', {
+      participation_token: token,
+      phase: 'entered',
+    });
+    assert.equal(ack.status, 200);
+    assert.equal(ack.body.data.phase, 'entered');
+    assert.equal(session.students[1001].status, 'taking_exam');
+    assert.equal(session.students[1001].approvalStatus, 'approved');
+  });
+
+  it('33. A student can retry after three declines and then be approved', async () => {
+    const session = harness.getSession();
+    assert.ok(session);
+    session.status = 'lobby_open';
+    await PeerExamServer.setStudentApproval(1001, 'declined');
+
+    const firstRetry = await harness.dispatch('POST', '/join', {
+      passkey: validPasskey,
+      device_id: 'phone-1',
+    });
+    assert.equal(firstRetry.status, 200);
+    const firstRetryToken = firstRetry.body.data.participation_token;
+
+    await PeerExamServer.setStudentApproval(1001, 'declined');
+    const secondRetryPasskey = await harness.dispatch('POST', '/passkey', {
+      passkey: validPasskey,
+      device_id: 'phone-1',
+    });
+    assert.equal(secondRetryPasskey.status, 200);
+
+    const secondRetry = await harness.dispatch('POST', '/join', {
+      passkey: validPasskey,
+      device_id: 'phone-1',
+    });
+    assert.equal(secondRetry.status, 200);
+    const secondRetryToken = secondRetry.body.data.participation_token;
+    assert.notEqual(secondRetryToken, firstRetryToken);
+    assert.equal(session.students[1001].approvalStatus, 'pending');
+    assert.equal(session.students[1001].status, 'waiting');
+    assert.equal(session.tokenMap[firstRetryToken], undefined);
+    assert.ok(session.removedStudents?.[firstRetryToken]);
+
+    await PeerExamServer.setStudentApproval(1001, 'declined');
+    const thirdRetry = await harness.dispatch('POST', '/join', {
+      passkey: validPasskey,
+      device_id: 'phone-1',
+    });
+    assert.equal(thirdRetry.status, 200);
+    const thirdRetryToken = thirdRetry.body.data.participation_token;
+    assert.notEqual(thirdRetryToken, secondRetryToken);
+    await PeerExamServer.setStudentApproval(1001, 'approved');
+
+    const approvedHeartbeat = await harness.dispatch('POST', '/heartbeat', {
+      participation_token: thirdRetryToken,
+      device_id: 'phone-1',
+    });
+    assert.equal(approvedHeartbeat.status, 200);
+    assert.equal(approvedHeartbeat.body.data.approvalStatus, 'approved');
+    const snapshot = await PeerExamServer.snapshot();
+    assert.equal(snapshot?.students.filter((row) => row.id === '1001').length, 1);
+  });
+
+  it('34. Reopened admission does not unblock terminated, submitted, or late-admission students', async () => {
+    const session = harness.getSession();
+    assert.ok(session);
+
+    session.status = 'lobby_open';
+    const terminated = session.students[1001];
+    terminated.approvalStatus = 'declined';
+    terminated.status = 'terminated';
+    terminated.declinedAt = new Date().toISOString();
+    const terminatedJoin = await harness.dispatch('POST', '/join', {
+      passkey: validPasskey,
+      device_id: 'phone-1',
+    });
+    assert.equal(terminatedJoin.status, 403);
+    assert.equal(terminated.status, 'terminated');
+    assert.notEqual(terminated.approvalStatus, 'pending');
+
+    terminated.status = 'finished';
+    terminated.approvalStatus = 'pending';
+    terminated.submittedAt = new Date().toISOString();
+    const submittedPasskey = await harness.dispatch('POST', '/passkey', {
+      passkey: validPasskey,
+      device_id: 'phone-1',
+    });
+    assert.equal(submittedPasskey.status, 200);
+    assert.equal(submittedPasskey.body.data.classification, 'already_completed');
+    const submittedPackage = await harness.dispatch('POST', '/package', {
+      passkey: validPasskey,
+      device_id: 'phone-1',
+    });
+    assert.equal(submittedPackage.status, 403);
+    const submittedJoin = await harness.dispatch('POST', '/join', {
+      passkey: validPasskey,
+      device_id: 'phone-1',
+    });
+    assert.equal(submittedJoin.status, 403);
+    assert.equal(terminated.status, 'finished');
+
+    terminated.submittedAt = null;
+    terminated.status = 'declined';
+    terminated.approvalStatus = 'declined';
+    terminated.submissionConfirmed = false;
+    terminated.declinedAt = new Date().toISOString();
+    session.status = 'in_progress';
+    const latePasskey = await harness.dispatch('POST', '/passkey', {
+      passkey: validPasskey,
+      device_id: 'phone-1',
+    });
+    assert.equal(latePasskey.status, 409);
+    assert.match(latePasskey.body.message, /late admission is not allowed/i);
+    const lateJoin = await harness.dispatch('POST', '/join', {
+      passkey: validPasskey,
+      device_id: 'phone-1',
+    });
+    assert.equal(lateJoin.status, 409);
+    assert.equal(terminated.approvalStatus, 'declined');
+  });
+
+  it('35. Concurrent joins after decline produce only one pending request', async () => {
+    const session = harness.getSession();
+    assert.ok(session);
+    session.status = 'lobby_open';
+    await PeerExamServer.setStudentApproval(1001, 'declined');
+
+    const request = () => harness.dispatch('POST', '/join', {
+      passkey: validPasskey,
+      device_id: 'phone-1',
+    });
+    const [first, second] = await Promise.all([request(), request()]);
+    assert.equal([first.status, second.status].filter((status) => status === 200).length, 1);
+    assert.equal([first.status, second.status].filter((status) => status === 409).length, 1);
+
+    const snapshot = await PeerExamServer.snapshot();
+    const pendingRows = snapshot?.students.filter((row) => row.id === '1001' && row.approvalStatus === 'pending') ?? [];
+    assert.equal(pendingRows.length, 1);
+    assert.equal(session.students[1001].approvalStatus, 'pending');
+  });
+
+  it('26. Submit with final_reason = policy_violation records terminationReason on proctor server', async () => {
+    const submitRes = await harness.dispatch('POST', '/submit', {
+      participation_token: 'old-token-phone1',
+      idempotency_key: 'sub_policy_violation_0001',
+      answers: { '1': 'A' },
+      final_reason: 'policy_violation',
+    });
+    assert.equal(submitRes.status, 200);
+    assert.equal(submitRes.body.data.submitted, true);
+
+    const snap = await PeerExamServer.snapshot();
+    const stu = snap?.students.find((s) => s.id === '1001');
+    assert.equal(stu?.status, 'finished');
+    assert.equal(stu?.terminationReason, 'policy_violation');
+  });
+});

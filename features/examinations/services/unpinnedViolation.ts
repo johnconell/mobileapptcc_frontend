@@ -62,3 +62,39 @@ export function dispatchViolationLimitAction(
   actions.showWarning();
   return 'warning';
 }
+
+export type ExitAttemptGuardInput = {
+  enabled: boolean;
+  isEndingExam: boolean;
+  armed: boolean;
+  active: boolean;
+  exitInFlight: boolean;
+  maxViolationsHandled: boolean;
+  warningActive: boolean;
+  now: number;
+  suppressUntil: number;
+  lastExitRecordedAt: number;
+  dedupeMs: number;
+};
+
+/**
+ * Allows at most one EXIT_EXAMINATION recording per exit gesture and skips
+ * counting when the warning overlay is active or max violations is handled.
+ */
+export function canRecordExitAttempt(input: ExitAttemptGuardInput): boolean {
+  if (
+    !input.enabled ||
+    input.isEndingExam ||
+    !input.armed ||
+    !input.active ||
+    input.exitInFlight ||
+    input.maxViolationsHandled ||
+    input.warningActive
+  ) {
+    return false;
+  }
+
+  if (input.now < input.suppressUntil) return false;
+  if (input.now - input.lastExitRecordedAt < input.dedupeMs) return false;
+  return true;
+}

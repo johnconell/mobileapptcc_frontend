@@ -41,7 +41,7 @@ export type OfflineRoomDecision =
         | 'empty_room'
         | 'assignment_data_unavailable'
         | 'unauthorized_proctor'
-        | 'online_claim_required'
+        | 'unassigned_room'
         | 'active_room_conflict';
       message: string;
       recoveryRequired: boolean;
@@ -215,7 +215,7 @@ export function validateOfflineProctorRoom(input: {
       ok: false,
       code: 'unauthorized_proctor',
       message:
-        'This room is assigned to another proctor. Please select your assigned room or an available unassigned room.',
+        'This room is assigned to another proctor. Please select your assigned room.',
       recoveryRequired: false,
     };
   }
@@ -247,13 +247,10 @@ export function validateOfflineProctorRoom(input: {
     };
   }
 
-  if (input.claimConfirmed) return { ok: true };
-
   return {
     ok: false,
-    code: 'online_claim_required',
-    message:
-      'This room is unassigned. Please confirm the room claim before opening the examination room.',
+    code: 'unassigned_room',
+    message: 'This room is unassigned. Only rooms assigned to you may be opened.',
     recoveryRequired: false,
   };
 }

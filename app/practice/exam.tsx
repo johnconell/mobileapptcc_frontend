@@ -44,6 +44,58 @@ function categoryKeyOf(question: Question): string {
   return (question.category || question.subjectId || 'General').trim() || 'General';
 }
 
+type PracticeExamQuestionItemProps = {
+  question: Question;
+  index: number;
+  totalQuestions: number;
+  firstChoiceRef?: React.Ref<View>;
+  firstChoiceOnPress?: (action: () => void) => void;
+  flagButtonRef?: React.Ref<View>;
+  flagButtonOnPress?: (action: () => void) => void;
+};
+
+const PracticeExamQuestionItem = React.memo(function PracticeExamQuestionItem({
+  question,
+  index,
+  totalQuestions,
+  firstChoiceRef,
+  firstChoiceOnPress,
+  flagButtonRef,
+  flagButtonOnPress,
+}: PracticeExamQuestionItemProps) {
+  const selectedAnswer = usePracticeStore(
+    useCallback((state) => state.answers[question.id]?.selectedAnswer ?? null, [question.id]),
+  );
+  const isFlagged = usePracticeStore(
+    useCallback((state) => Boolean(state.flags[question.id]), [question.id]),
+  );
+  const onSelect = useCallback(
+    (choice: ChoiceKey) => usePracticeStore.getState().selectAnswer(question.id, choice),
+    [question.id],
+  );
+  const onToggleFlag = useCallback(
+    () => usePracticeStore.getState().toggleFlag(question.id),
+    [question.id],
+  );
+
+  return (
+    <QuestionCard
+      question={question}
+      questionNumber={question.number ?? index + 1}
+      totalQuestions={totalQuestions}
+      selectedAnswer={selectedAnswer}
+      isFlagged={isFlagged}
+      onSelect={onSelect}
+      onToggleFlag={onToggleFlag}
+      firstChoiceRef={firstChoiceRef}
+      firstChoiceOnPress={firstChoiceOnPress}
+      flagButtonRef={flagButtonRef}
+      flagButtonOnPress={flagButtonOnPress}
+      disabled={false}
+    />
+  );
+});
+
 function PracticeExamScreenInner() {
   const router = useRouter();
   const insetsContext = useContext(SafeAreaInsetsContext);
@@ -256,19 +308,14 @@ function PracticeExamScreenInner() {
         onCurrentIndexChange={setCurrentIndex}
         onVisibleIndexChange={(index) => setCurrentIndex(index)}
         renderQuestion={(question, index) => (
-          <QuestionCard
+          <PracticeExamQuestionItem
             question={question}
-            questionNumber={question.number ?? index + 1}
+            index={index}
             totalQuestions={total}
-            selectedAnswer={answers[question.id]?.selectedAnswer ?? null}
-            isFlagged={Boolean(flags[question.id])}
-            onSelect={(choice) => selectAnswer(question.id, choice)}
-            onToggleFlag={() => toggleFlag(question.id)}
             firstChoiceRef={index === 0 ? choiceTutorial.ref : undefined}
             firstChoiceOnPress={index === 0 ? choiceTutorial.run : undefined}
             flagButtonRef={index === safeIndex ? flagTutorial.ref : undefined}
             flagButtonOnPress={index === safeIndex ? flagTutorial.run : undefined}
-            disabled={false}
           />
         )}
       />

@@ -204,6 +204,7 @@ function useLobbyController() {
       if (isRemovedRef.current) return;
       isRemovedRef.current = true;
       await appStorage.deleteItem(STORAGE_KEYS.participationToken);
+      await appStorage.deleteItem(STORAGE_KEYS.studentProgress);
       await appStorage.deleteItem('tcc.student.exam.passkey');
       await clearApplicantExamMaterial().catch(() => undefined);
       useExamStore.getState().reset();
@@ -290,6 +291,7 @@ function useLobbyController() {
           isRemovedRef.current = true;
           cancelled = true;
           await appStorage.deleteItem(STORAGE_KEYS.participationToken);
+          await appStorage.deleteItem(STORAGE_KEYS.studentProgress);
           await appStorage.deleteItem('tcc.student.exam.passkey');
           await clearApplicantExamMaterial().catch(() => undefined);
           useExamStore.getState().reset();
@@ -714,14 +716,19 @@ export default function StudentLobbyScreen() {
   };
 
   const handleDeclinedAdmission = async () => {
+    const { scannedScheduleId, scannedSessionId } = useStudentStore.getState();
     await Promise.allSettled([
       appStorage.deleteItem(STORAGE_KEYS.participationToken),
-      appStorage.deleteItem(STORAGE_KEYS.examinationCode),
+      appStorage.deleteItem(STORAGE_KEYS.studentProgress),
+      appStorage.deleteItem('tcc.student.exam.passkey'),
       PeerExamClient.clear(),
     ]);
     useStudentStore.getState().reset();
+    if (scannedScheduleId && scannedSessionId) {
+      useStudentStore.getState().setScannedSession(scannedScheduleId, scannedSessionId);
+    }
     useLobbyStore.getState().reset();
-    router.replace('/');
+    router.replace('/(student)/passkey');
   };
 
   if (!hasError) {
@@ -812,7 +819,7 @@ export default function StudentLobbyScreen() {
                   : packDownloadError
                     ? packDownloadError
                    : approvalStatus === 'declined'
-                     ? 'The proctor declined this admission request. You cannot enter this examination room.'
+                     ? 'The proctor declined your request. You can request again while the lobby is open and the exam has not started.'
                    : approvalStatus !== 'approved'
                      ? 'Your request was sent. You will be admitted automatically after the proctor approves it.'
                    : controller.state === 'STARTING' || authority === 'ACTIVE'
@@ -832,7 +839,7 @@ export default function StudentLobbyScreen() {
 
           {approvalStatus === 'declined' ? (
             <View style={styles.startingBox}>
-              <Button title="Return to Join Screen" onPress={() => void handleDeclinedAdmission()} />
+              <Button title="Request again" onPress={() => void handleDeclinedAdmission()} />
             </View>
           ) : null}
 
@@ -1216,7 +1223,7 @@ export function LobbyRedesign({
     statusBody = packDownloadError;
   } else if (isDeclined) {
     statusTitle = 'Admission Declined';
-    statusBody = 'The proctor declined this admission request. You cannot enter this examination room.';
+    statusBody = 'The proctor declined your request. You can request again while the lobby is open and the exam has not started.';
   } else if (approvalStatus !== 'approved') {
     statusTitle = 'Waiting for Proctor Approval';
     statusBody = 'Your request was sent. You will be admitted automatically after the proctor approves it.';
@@ -1364,11 +1371,11 @@ export function LobbyRedesign({
         {isDeclined ? (
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel="Return to Join Screen"
+            accessibilityLabel="Request again"
             onPress={() => void onDeclinedAdmission()}
             style={[redesignStyles.smallAction, { backgroundColor: theme.primary }]}
           >
-            <Text style={[redesignStyles.smallActionText, { color: theme.white }]}>Return to Join Screen</Text>
+            <Text style={[redesignStyles.smallActionText, { color: theme.white }]}>Request again</Text>
           </Pressable>
         ) : null}
       </View>

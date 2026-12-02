@@ -11,6 +11,7 @@ import { QuestionRepository } from '../repositories/QuestionRepository';
 import { useExamStore } from '../stores/examStore';
 import { ExamProgressStore } from './examProgressStore';
 import { clearApplicantExamMaterial } from '@/features/applicants/services/applicantExamCleanup';
+import { SecurityRepository } from '@/features/examinations/repositories/SecurityRepository';
 
 export const SUBMISSION_RETRY_CONFIG = {
   maxAttempts: 5,
@@ -305,6 +306,7 @@ export const ExamSubmissionCoordinator = {
     }
 
     try {
+      await SecurityRepository.flushPending().catch(() => undefined);
       const result = await QuestionRepository.submitAnswers({
         sessionId: current.sessionId,
         studentId: current.studentId,
@@ -312,6 +314,7 @@ export const ExamSubmissionCoordinator = {
         choiceMaps: current.choiceMaps,
         idempotencyKey: current.idempotencyKey,
         attemptId: current.attemptId,
+        finalReason: current.finalReason,
       });
 
       const peerAcknowledgement = await ExamSubmissionStore.load();

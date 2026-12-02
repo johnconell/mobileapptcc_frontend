@@ -297,7 +297,15 @@ function ProctorLobbyContent() {
       return;
     }
     const current = pendingRequestsRef.current;
-    if (current.some((request) => request.id === student.id)) return;
+    const existingIndex = current.findIndex((request) => request.id === student.id);
+    if (existingIndex >= 0) {
+      const existingRequest = current[existingIndex];
+      if (existingRequest.approvalStatus === 'pending' && existingRequest.status !== 'declined') return;
+      const reopened = [...current];
+      reopened[existingIndex] = student;
+      replacePendingRequests(reopened);
+      return;
+    }
     replacePendingRequests([...current, student]);
   };
 
@@ -697,7 +705,14 @@ function ProctorLobbyContent() {
             previous.status === 'not_arrived' ||
             previous.isConnected === false ||
             previous.approvalRequestedAt !== student.approvalRequestedAt;
-          if (becameEligible) queueAdmissionRequest(student);
+          if (becameEligible) {
+            queueAdmissionRequest(student);
+            pushNotification(
+              'connect',
+              'Student Joining Request',
+              `${student.fullName} is requesting to join the examination lobby. Review the request and approve or decline it.`,
+            );
+          }
         });
         replacePendingRequests(
           pendingRequestsRef.current
@@ -2001,6 +2016,28 @@ function ProctorLobbyContent() {
                             <View style={[styles.examSetChip, { backgroundColor: isDark ? themeColors.accentMuted : themeColors.accent }]}>
                               <Text style={[styles.examSetChipText, { color: isDark ? themeColors.accent : '#FFFFFF' }]}>{item.examSet || 'Set 1'}</Text>
                             </View>
+                            {(() => {
+                              const limit = lobby.violationLimit ?? DEFAULT_MAX_VIOLATIONS;
+                              const count = item.violationCount ?? 0;
+                              const isCritical = count > 0 && count >= Math.max(1, limit - 1);
+                              const chipBg = isCritical
+                                ? (isDark ? '#3A2326' : '#FDEAEA')
+                                : count > 0
+                                  ? (isDark ? '#3A301E' : '#FFF3D7')
+                                  : (isDark ? '#272B32' : '#EEF0F4');
+                              const chipText = isCritical
+                                ? (isDark ? '#FFB9C0' : '#9F2420')
+                                : count > 0
+                                  ? (isDark ? '#F6D98A' : '#785000')
+                                  : (isDark ? '#D6DAE3' : '#5E5A50');
+                              return (
+                                <View style={[styles.examSetChip, { backgroundColor: chipBg }]}>
+                                  <Text style={[styles.examSetChipText, { color: chipText }]} maxFontSizeMultiplier={1.2}>
+                                    {`Violations ${count}/${limit}`}
+                                  </Text>
+                                </View>
+                              );
+                            })()}
                           </View>
                           {item.deviceTransferred && item.approvalStatus === 'pending' ? (
                             <View
@@ -2423,9 +2460,20 @@ function ProctorLobbyContent() {
               <DetailRow label="Time Connected" value={formatTime(selected.joinedAt)} />
               <DetailRow label="Time Started" value={formatTime(selected.startedAt)} />
               <DetailRow label="Last Activity" value={formatTime(selected.lastActivityAt)} />
-              {selected.terminationReason ? (
-                <DetailRow label="Termination" value={selected.terminationReason.replace('_', ' ')} />
-              ) : null}
+              {(() => {
+                const liveStudent = studentsList.find((candidate) => candidate.id === selected.id) ?? selected;
+                const limit = lobby.violationLimit ?? DEFAULT_MAX_VIOLATIONS;
+                const count = liveStudent.violationCount ?? 0;
+                const termination = liveStudent.terminationReason;
+                return (
+                  <>
+                    <DetailRow label="Violations" value={`${count}/${limit}`} />
+                    {termination ? (
+                      <DetailRow label="Termination" value={termination.replace(/_/g, ' ')} />
+                    ) : null}
+                  </>
+                );
+              })()}
 
               {selected.status === 'disconnected' ? (
                 <View style={[styles.reconnectBox, { backgroundColor: isDark ? '#2A1818' : themeColors.accentMuted }]}>
@@ -4038,8 +4086,9 @@ const styles = StyleSheet.create({
   },
   statusRowIdLine: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     alignItems: 'center',
-    gap: 8,
+    gap: 6,
     marginTop: 2,
   },
   examSetChip: {

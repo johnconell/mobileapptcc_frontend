@@ -162,6 +162,12 @@ export default function ProctorExaminationTabScreen() {
     questionsChangedToday: 0,
     reason: null,
   });
+  const packUpdateInFlightRef = useRef(false);
+  const lastAutomaticPackAttemptAtRef = useRef(0);
+  const previousInternetReachableRef = useRef<boolean | null>(null);
+  const packUpdateBlocksNewRoom =
+    packNotice.updateRequired &&
+    (packNotice.reason !== 'stale_day' || internetAvailable === true);
 
   const refreshPackData = useCallback(async () => {
     try {
@@ -175,22 +181,102 @@ export default function ProctorExaminationTabScreen() {
       setPack(summary);
       setTodayStatus(today);
       setOpenedRooms(rooms);
+      const updateRequired = status.updateRequired || !today.downloadedToday;
+      const updateReason = status.reason ?? (!today.downloadedToday ? 'stale_day' : null);
+      const updateMessage = status.updateRequired
+        ? status.message
+        : !today.downloadedToday
+          ? "Download today's latest examination pack before opening a room."
+          : status.message;
       setPackNotice({
-        updateRequired: status.updateRequired || !today.downloadedToday,
-        message: status.message,
+        updateRequired,
+        message: updateMessage,
         rescheduledSince: status.rescheduledSince,
         rescheduledToday: status.rescheduledToday,
         questionsChangedSince: status.questionsChangedSince,
         questionsChangedToday: status.questionsChangedToday,
-        reason: status.reason,
+        reason: updateReason,
       });
+
+      if (
+        !updateRequired ||
+        packUpdateInFlightRef.current ||
+        Date.now() - lastAutomaticPackAttemptAtRef.current < 60_000
+      ) return;
+      const network = await Network.getNetworkStateAsync().catch(() => null);
+      if (network?.isInternetReachable !== true) return;
+
+      const hasActiveRoom = Object.values(rooms).some(
+        (room) => room.status === 'lobby_open' || room.status === 'in_progress',
+      );
+      if (hasActiveRoom) {
+        setPackNotice((current) => ({
+          ...current,
+          message: 'An examination room is active. Finish the active room before updating the exam pack.',
+        }));
+        return;
+      }
+
+      lastAutomaticPackAttemptAtRef.current = Date.now();
+      packUpdateInFlightRef.current = true;
+      setRefreshing(true);
+      try {
+        const update = await ensureExamPackCached({
+          force: true,
+          includeAuth: true,
+          allowCacheFallback: false,
+        });
+        if (!update.ok) throw new Error(update.message);
+
+        await queryClient.invalidateQueries({ queryKey: QUERY_KEYS.schedules });
+        const [freshSummary, freshToday, freshRooms, freshStatus] = await Promise.all([
+          OfflineStore.getPackSummary(),
+          OfflineStore.isPackDownloadedToday(),
+          OfflineStore.getOpenedRooms(),
+          OfflineExamRepository.checkPackUpdateStatus(),
+        ]);
+        setPack(freshSummary);
+        setTodayStatus(freshToday);
+        setOpenedRooms(freshRooms);
+        setPackNotice({
+          updateRequired: freshStatus.updateRequired || !freshToday.downloadedToday,
+          message: freshStatus.updateRequired
+            ? freshStatus.message
+            : !freshToday.downloadedToday
+              ? "Download today's latest examination pack before opening a room."
+              : freshStatus.message,
+          rescheduledSince: freshStatus.rescheduledSince,
+          rescheduledToday: freshStatus.rescheduledToday,
+          questionsChangedSince: freshStatus.questionsChangedSince,
+          questionsChangedToday: freshStatus.questionsChangedToday,
+          reason: freshStatus.reason ?? (!freshToday.downloadedToday ? 'stale_day' : null),
+        });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : 'Unknown download error.';
+        console.error('[EXAM SCHEDULES] Automatic exam pack update failed:', {
+          errorName: error instanceof Error ? error.name : 'UnknownError',
+          message,
+        });
+        setPackNotice({
+          updateRequired: true,
+          message: `Automatic exam pack update failed: ${message}`,
+          rescheduledSince: status.rescheduledSince,
+          rescheduledToday: status.rescheduledToday,
+          questionsChangedSince: status.questionsChangedSince,
+          questionsChangedToday: status.questionsChangedToday,
+          reason: updateReason,
+        });
+      } finally {
+        packUpdateInFlightRef.current = false;
+        setRefreshing(false);
+      }
     } catch (error) {
       console.error('[EXAM SCHEDULES] Cached pack could not be read:', {
         errorName: error instanceof Error ? error.name : 'StorageError',
       });
       setPackReadError(error instanceof Error ? error.message : 'Saved examination data could not be read.');
     }
-  }, []);
+  }, [queryClient]);
 
   useEffect(() => {
     if (!profile) {
@@ -210,9 +296,17 @@ export default function ProctorExaminationTabScreen() {
     const refreshConnection = async () => {
       const state = await Network.getNetworkStateAsync().catch(() => null);
       if (!active) return;
-      if (state?.isInternetReachable === true) setInternetAvailable(true);
+      if (state?.isInternetReachable === true) {
+        setInternetAvailable(true);
+        if (previousInternetReachableRef.current === false) {
+          lastAutomaticPackAttemptAtRef.current = 0;
+          void refreshPackData();
+        }
+        previousInternetReachableRef.current = true;
+      }
       else if (state?.isInternetReachable === false || state?.isConnected === false) {
         setInternetAvailable(false);
+        previousInternetReachableRef.current = false;
       } else {
         setInternetAvailable(null);
       }
@@ -223,7 +317,14 @@ export default function ProctorExaminationTabScreen() {
       active = false;
       clearInterval(interval);
     };
-  }, []);
+  }, [refreshPackData]);
+
+  useEffect(() => {
+    const interval = setInterval(() => {
+      if (previousInternetReachableRef.current === true) void refreshPackData();
+    }, 30_000);
+    return () => clearInterval(interval);
+  }, [refreshPackData]);
 
   const [clockTick, setClockTick] = useState(0);
   useEffect(() => {
@@ -322,8 +423,21 @@ export default function ProctorExaminationTabScreen() {
   });
 
   const downloadPack = async () => {
+    if (packUpdateInFlightRef.current) return;
+
     // 1. Evaluate connectivity and pack status
     try {
+      const rooms = await OfflineStore.getOpenedRooms();
+      if (Object.values(rooms).some(
+        (room) => room.status === 'lobby_open' || room.status === 'in_progress',
+      )) {
+        Alert.alert(
+          'Room Active',
+          'Finish the active examination room before updating the exam pack.',
+        );
+        return;
+      }
+
       const netState = await Network.getNetworkStateAsync().catch(() => null);
       const decision = await evaluateProctorPackUpdate({
         isConnected: netState?.isConnected,
@@ -350,6 +464,7 @@ export default function ProctorExaminationTabScreen() {
     }
 
     setRefreshing(true);
+    packUpdateInFlightRef.current = true;
     try {
 
       // 3. Download/refresh the pack from cloud
@@ -413,6 +528,7 @@ export default function ProctorExaminationTabScreen() {
         );
       }
     } finally {
+      packUpdateInFlightRef.current = false;
       setRefreshing(false);
     }
   };
@@ -458,6 +574,18 @@ export default function ProctorExaminationTabScreen() {
 
   // Select a schedule first, then let the proctor choose an authorized room.
   const handleSelectTimeSlot = async (schedule: ExamSchedule, session: ExamSession) => {
+    if (packUpdateInFlightRef.current) {
+      Alert.alert('Updating Examination Pack', 'Please wait for the examination pack update to finish.');
+      return;
+    }
+    const alreadyOpened = Boolean(matchOpenedRoom(openedRooms, session));
+    if (packUpdateBlocksNewRoom && !alreadyOpened) {
+      Alert.alert(
+        'Examination Pack Update Required',
+        packNotice.message || 'Update the examination pack before opening a room.',
+      );
+      return;
+    }
     setSelectedSchedule(schedule);
     setSelectedSession(session);
     router.push({
@@ -469,6 +597,20 @@ export default function ProctorExaminationTabScreen() {
   // Open Room or Enter Existing Lobby
   const handleConfirmRoomAction = async () => {
     if (!selectedSlot) return;
+    if (!selectedSlot.isOpened && packUpdateInFlightRef.current) {
+      Alert.alert('Updating Examination Pack', 'Please wait for the examination pack update to finish.');
+      return;
+    }
+    if (
+      !selectedSlot.isOpened &&
+      packUpdateBlocksNewRoom
+    ) {
+      Alert.alert(
+        'Examination Pack Update Required',
+        packNotice.message || 'Update the examination pack before opening a room.',
+      );
+      return;
+    }
 
     const availability = getProctorScheduleAvailability(
       {
@@ -945,7 +1087,7 @@ export default function ProctorExaminationTabScreen() {
                   <Text style={[styles.topPackActionSub, { color: scheduleTheme.secondaryText }]} numberOfLines={2}>
                     {todayStatus.downloadedToday
                       ? packNotice.updateRequired
-                        ? 'Rescheduled students or updated questions available from cloud.'
+                        ? packNotice.message || 'Updated examination data is available from the cloud.'
                         : `Downloaded Today · ${pack?.students ?? 0} students · ${pack?.questions ?? 0} questions`
                       : (pack?.questions ?? 0) > 0
                         ? `Saved on ${todayStatus.packDate ?? 'previous date'} · Update before opening rooms.`
@@ -1047,6 +1189,7 @@ export default function ProctorExaminationTabScreen() {
                 onRetry={retryScheduleLoading}
                 onOpen={(entry) => void handleSelectTimeSlot(entry.schedule, entry.session)}
                 needsPackUpdate={packNotice.updateRequired || !todayStatus.downloadedToday}
+                packUpdateMessage={packNotice.message}
                 packUpdateBusy={refreshing}
                 onDownloadPack={() => void downloadPack()}
               />

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   findNextUnansweredQuestionIndex,
+  measuredQuestionContentY,
   measuredQuestionScrollOffset,
   questionNumberToIndex,
 } from './questionNavigation';
@@ -56,6 +57,12 @@ test('navigator rejects invalid visible numbers instead of targeting a different
   assert.equal(questionNumberToIndex(0, 100), null);
   assert.equal(questionNumberToIndex(101, 100), null);
   assert.equal(questionNumberToIndex(2.5, 100), null);
+});
+
+test('measured question viewport position resolves to exact content position after scrolling', () => {
+  assert.equal(measuredQuestionContentY(144, 1200), 1344);
+  assert.equal(measuredQuestionScrollOffset(measuredQuestionContentY(144, 1200)), 1336);
+  assert.equal(measuredQuestionContentY(-20, 10), 0);
 });
 
 test('next unanswered question number resolves to its exact displayed position', () => {

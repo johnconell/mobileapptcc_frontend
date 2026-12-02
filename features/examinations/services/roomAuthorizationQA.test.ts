@@ -36,12 +36,6 @@ const proctorCAuth: OfflinePackAuthorization = {
   schedule_ids: [10],
 };
 
-const proctorDAuth: OfflinePackAuthorization = {
-  actor_id: 4,
-  scope: 'assigned_rooms',
-  schedule_ids: [10],
-};
-
 // ROOM-001: Proctor A opens Room 101 -> Allowed
 test('ROOM-001: Proctor A opens assigned Room 101 (Success)', () => {
   const result = validateOfflineProctorRoom({
@@ -64,52 +58,37 @@ test('ROOM-002: Proctor A opens Room 102 assigned to Proctor B (Denied with clea
     assert.equal(result.code, 'unauthorized_proctor');
     assert.equal(
       result.message,
-      'This room is assigned to another proctor. Please select your assigned room or an available unassigned room.',
+      'This room is assigned to another proctor. Please select your assigned room.',
     );
   }
 });
 
-// ROOM-003: Proctor C claims unassigned Room 103 -> Allowed if eligible
-test('ROOM-003: Proctor C claims unassigned Room 103 (Allowed when confirmed)', () => {
-  // Before confirmation, prompts for claim confirmation
-  const unconfirmed = validateOfflineProctorRoom({
-    authorization: proctorCAuth,
-    schedule: testSchedule,
-    authority: { scheduleId: 10, roomId: 103 },
-  });
-  assert.equal(unconfirmed.ok, false);
-  if (!unconfirmed.ok) {
-    assert.equal(unconfirmed.code, 'online_claim_required');
-    assert.match(unconfirmed.message, /confirm the room claim/i);
-  }
-
-  // Once confirmed by proctor, claim succeeds
-  const confirmed = validateOfflineProctorRoom({
+// ROOM-003: Proctor C cannot claim unassigned Room 103.
+test('ROOM-003: Proctor C cannot claim unassigned Room 103', () => {
+  const result = validateOfflineProctorRoom({
     authorization: proctorCAuth,
     schedule: testSchedule,
     authority: { scheduleId: 10, roomId: 103 },
     claimConfirmed: true,
   });
-  assert.deepEqual(confirmed, { ok: true });
+  assert.equal(result.ok, false);
+  if (!result.ok) {
+    assert.equal(result.code, 'unassigned_room');
+    assert.match(result.message, /only rooms assigned to you/i);
+  }
 });
 
-// ROOM-004: Two proctors claim Room 103 -> Only one authoritative claim
-test('ROOM-004: Two proctors claim Room 103 (Only one authoritative claim permitted)', () => {
-  // Proctor C claims Room 103
-  const proctorCClaim = validateOfflineProctorRoom({
+// ROOM-004: Existing local sessions remain recoverable, but a new claim is denied.
+test('ROOM-004: Existing unassigned-room session is recoverable', () => {
+  const existingSession = validateOfflineProctorRoom({
     authorization: proctorCAuth,
     schedule: testSchedule,
     authority: { scheduleId: 10, roomId: 103 },
     locallyClaimed: true,
   });
-  assert.deepEqual(proctorCClaim, { ok: true });
+  assert.deepEqual(existingSession, { ok: true });
 
-  // Proctor D attempts to claim the same room when already owned by another active proctor
-  // The system checks opened room ownership where ownerId !== Proctor D
-  const proctorDOwnershipCheck = Boolean(3 !== proctorDAuth.actor_id);
-  assert.equal(proctorDOwnershipCheck, true);
-
-  // Proctor A (who already has assigned Room 101 duty) attempts to claim Room 103
+  // A proctor with an assigned duty cannot open the unassigned room.
   const proctorAConflict = validateOfflineProctorRoom({
     authorization: proctorAAuth,
     schedule: testSchedule,

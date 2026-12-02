@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  canRecordExitAttempt,
   dispatchViolationLimitAction,
   initialPinMonitorState,
   observePinState,
@@ -89,7 +90,7 @@ test('reaching the configured limit force-submits without opening the warning', 
 });
 
 test('an exit and an unpin share the configured count', () => {
-  const existingTypes = ['EXIT_EXAMINATION'];
+  const existingTypes = ['EXIT_EXAMINATION', 'UNPINNED'];
   const sharedCount = existingTypes.length + 1;
   let warnings = 0;
   let submissions = 0;
@@ -101,4 +102,26 @@ test('an exit and an unpin share the configured count', () => {
   assert.equal(action, 'force_submit');
   assert.equal(warnings, 0);
   assert.equal(submissions, 1);
+});
+
+test('duplicate exit attempts, active warning overlay, and handled max limit are not double counted', () => {
+  const base = {
+    enabled: true,
+    isEndingExam: false,
+    armed: true,
+    active: true,
+    exitInFlight: false,
+    maxViolationsHandled: false,
+    warningActive: false,
+    now: 10_000,
+    suppressUntil: 5_000,
+    lastExitRecordedAt: 8_000,
+    dedupeMs: 1_000,
+  };
+
+  assert.equal(canRecordExitAttempt(base), true);
+  assert.equal(canRecordExitAttempt({ ...base, now: 8_500 }), false);
+  assert.equal(canRecordExitAttempt({ ...base, exitInFlight: true }), false);
+  assert.equal(canRecordExitAttempt({ ...base, warningActive: true }), false);
+  assert.equal(canRecordExitAttempt({ ...base, maxViolationsHandled: true }), false);
 });

@@ -4,6 +4,7 @@ import type { EventSubscription } from 'expo-modules-core';
 
 type GuidedAccessModule = {
   isGuidedAccessEnabled: () => boolean;
+  requestGuidedAccess?: (enabled: boolean) => Promise<boolean>;
   addListener: (
     event: 'onGuidedAccessStatusChanged',
     listener: (event: { enabled: boolean }) => void,
@@ -54,9 +55,9 @@ export function requireGuidedAccess(): void {
 export async function requestAutonomousSingleAppMode(enabled: boolean): Promise<boolean> {
   if (Platform.OS !== 'ios') return false;
   const module = nativeModule();
-  if (!module || typeof (module as any).requestGuidedAccess !== 'function') return false;
+  if (!module?.requestGuidedAccess) return false;
   try {
-    return await (module as any).requestGuidedAccess(enabled);
+    return await module.requestGuidedAccess(enabled);
   } catch {
     return false;
   }

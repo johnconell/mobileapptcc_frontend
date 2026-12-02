@@ -244,6 +244,7 @@ export const QuestionRepository = {
     choiceMaps?: Record<string, ChoiceDisplayMap>;
     idempotencyKey?: string;
     attemptId?: string;
+    finalReason?: 'submitted' | 'time_expired' | 'proctor_terminated' | 'policy_violation';
   }): Promise<{
     success: true;
     submittedAt: string;
@@ -268,6 +269,7 @@ export const QuestionRepository = {
           choice_maps: payload.choiceMaps,
           idempotency_key: payload.idempotencyKey,
           attempt_id: payload.attemptId,
+          final_reason: payload.finalReason,
         },
         timeoutMs: 15000,
       });
@@ -328,6 +330,7 @@ export const QuestionRepository = {
           answers,
           idempotency_key: payload.idempotencyKey,
           attempt_id: payload.attemptId,
+          final_reason: payload.finalReason,
         },
       });
 

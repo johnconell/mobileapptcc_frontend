@@ -4,6 +4,7 @@ import { isWifiConnected } from '@/features/monitoring/services/campusWifiGate';
 import * as Network from 'expo-network';
 import { PeerExamClient } from '@/features/examinations/services/peerExamClient';
 import { shouldOfferReconnectExit } from '@/features/monitoring/services/reconnectExitPolicy';
+import { observeProctorDisconnectProbe } from '@/features/monitoring/services/proctorDisconnectRecovery';
 
 export type WifiDisconnectReason =
   | 'wifi_lost'               // Wi-Fi turned off or disconnected entirely
@@ -50,9 +51,12 @@ export function useWifiExamGate({
   const [disconnectReason, setDisconnectReason] = useState<WifiDisconnectReason | null>(null);
   const [graceSecondsRemaining, setGraceSecondsRemaining] = useState<number | null>(null);
   const [reconnectFailed, setReconnectFailed] = useState(false);
+  const [proctorDisconnectConfirmed, setProctorDisconnectConfirmed] = useState(false);
+  const [wifiNetworkName, setWifiNetworkName] = useState<string | null>(null);
   const wasConnected = useRef(true);
   const disconnectStartTime = useRef<number | null>(null);
   const tickRef = useRef<() => void>(() => {});
+  const proctorDisconnectFailures = useRef(0);
 
   const effectiveGraceSeconds =
     typeof gracePeriodSeconds === 'number' && gracePeriodSeconds > 0
@@ -96,8 +100,10 @@ export function useWifiExamGate({
       setDisconnectReason(null);
       setGraceSecondsRemaining(null);
       setReconnectFailed(false);
+      setProctorDisconnectConfirmed(false);
       wasConnected.current = true;
       disconnectStartTime.current = null;
+      proctorDisconnectFailures.current = 0;
       return true;
     }
 
@@ -111,90 +117,102 @@ export function useWifiExamGate({
       setDisconnectReason(null);
       setGraceSecondsRemaining(null);
       setReconnectFailed(false);
+      setProctorDisconnectConfirmed(false);
+      setWifiNetworkName(null);
       wasConnected.current = true;
       disconnectStartTime.current = null;
+      proctorDisconnectFailures.current = 0;
       return;
     }
 
     let cancelled = false;
+    let tickInFlight = false;
 
     const tick = async () => {
-      const netState = await Network.getNetworkStateAsync();
-      const isWifi = netState.type === Network.NetworkStateType.WIFI;
-
-      const isPeer = await PeerExamClient.isActive();
-      let serverReachable = true;
-      let reason: WifiDisconnectReason = 'wifi_lost';
-
-      if (!isWifi) {
-        // Wi-Fi is completely off (cellular or no connection).
-        serverReachable = false;
-        reason = 'wifi_lost';
-      } else if (isPeer) {
-        // Student is on SOME Wi-Fi. First check whether it is the CORRECT network
-        // by comparing SSIDs. On Android 10+ SSID may be empty without fine-location
-        // permission — in that case fall through to a ping-based check only.
-        const peerTarget = await PeerExamClient.getTarget();
+      if (cancelled || tickInFlight) return;
+      tickInFlight = true;
+      try {
+        const netState = await Network.getNetworkStateAsync();
+        const isWifi = netState.type === Network.NetworkStateType.WIFI;
         const currentSsid = ((netState as Record<string, unknown>).ssid as string | undefined) ?? '';
+        const isPeer = await PeerExamClient.isActive();
+        const peerTarget = isPeer ? await PeerExamClient.getTarget() : null;
         const expectedSsid = peerTarget?.wifiSsid ?? '';
-
         const cleanCurrent = currentSsid.replace(/^"|"$/g, '').trim();
         const cleanExpected = expectedSsid.replace(/^"|"$/g, '').trim();
+        let serverReachable = true;
+        let reason: WifiDisconnectReason = 'wifi_lost';
 
-        const ssidsKnown =
-          cleanCurrent.length > 0 &&
-          cleanExpected.length > 0 &&
-          cleanCurrent.toLowerCase() !== '<unknown ssid>';
-
-        if (ssidsKnown && cleanCurrent.toLowerCase() !== cleanExpected.toLowerCase()) {
-          // Student switched to a different Wi-Fi network.
+        if (!isWifi) {
           serverReachable = false;
-          reason = 'wrong_network';
-        } else {
-          // SSIDs match (or we can't read them) — check if the proctor is reachable.
-          serverReachable = await PeerExamClient.ping();
-          if (!serverReachable) {
-            // Reconnect through the single LAN-only student reconnect loop.
-            reason = 'proctor_network_change';
+          reason = 'wifi_lost';
+        } else if (isPeer) {
+          const ssidsKnown =
+            cleanCurrent.length > 0 &&
+            cleanExpected.length > 0 &&
+            cleanCurrent.toLowerCase() !== '<unknown ssid>';
+
+          if (ssidsKnown && cleanCurrent.toLowerCase() !== cleanExpected.toLowerCase()) {
+            serverReachable = false;
+            reason = 'wrong_network';
+          } else {
+            serverReachable = await PeerExamClient.ping();
+            if (!serverReachable) reason = 'proctor_network_change';
           }
         }
-      }
 
-      if (cancelled) return;
+        if (cancelled) return;
+        setWifiNetworkName(
+          cleanCurrent.length > 0 && cleanCurrent.toLowerCase() !== '<unknown ssid>'
+            ? cleanCurrent
+            : null,
+        );
 
-      const connectionOk = isWifi && serverReachable;
+        const probe = observeProctorDisconnectProbe(proctorDisconnectFailures.current, {
+          wifiConnected: isWifi,
+          peerActive: isPeer,
+          currentSsid: cleanCurrent,
+          expectedSsid: cleanExpected,
+          peerReachable: serverReachable,
+        });
+        proctorDisconnectFailures.current = probe.failures;
+        setProctorDisconnectConfirmed(probe.confirmed);
 
-      if (!connectionOk) {
-        setWifiLocked(true);
-        setDisconnectReason(reason);
-        if (!disconnectStartTime.current) {
-          disconnectStartTime.current = Date.now();
+        const connectionOk = isWifi && serverReachable;
+
+        if (!connectionOk) {
+          setWifiLocked(true);
+          setDisconnectReason(reason);
+          if (!disconnectStartTime.current) {
+            disconnectStartTime.current = Date.now();
+          }
+
+          const elapsed = (Date.now() - disconnectStartTime.current) / 1000;
+          const remaining = Math.max(0, Math.ceil(effectiveGraceSeconds - elapsed));
+          setGraceSecondsRemaining(remaining);
+          setReconnectFailed(shouldOfferReconnectExit(elapsed * 1000));
+
+          const escalatesPin = reason === 'wifi_lost' || reason === 'wrong_network';
+          if (escalatesPin && elapsed > effectiveGraceSeconds) {
+            setRequiresPin(true);
+          }
+
+          if (wasConnected.current) {
+            wasConnected.current = false;
+            onDisconnectRef.current?.(reason);
+          }
+        } else {
+          if (!requiresPin) {
+            setWifiLocked(false);
+            setDisconnectReason(null);
+            setGraceSecondsRemaining(null);
+            setReconnectFailed(false);
+            wasConnected.current = true;
+            disconnectStartTime.current = null;
+          }
         }
-
-        const elapsed = (Date.now() - disconnectStartTime.current) / 1000;
-        const remaining = Math.max(0, Math.ceil(effectiveGraceSeconds - elapsed));
-        setGraceSecondsRemaining(remaining);
-        setReconnectFailed(shouldOfferReconnectExit(elapsed * 1000));
-
-        // Only wifi_lost and wrong_network escalate to PIN — proctor change does not.
-        const escalatesPin = reason === 'wifi_lost' || reason === 'wrong_network';
-        if (escalatesPin && elapsed > effectiveGraceSeconds) {
-          setRequiresPin(true);
-        }
-
-        if (wasConnected.current) {
-          wasConnected.current = false;
-          onDisconnectRef.current?.(reason);
-        }
-      } else {
-        if (!requiresPin) {
-          setWifiLocked(false);
-          setDisconnectReason(null);
-          setGraceSecondsRemaining(null);
-          setReconnectFailed(false);
-          wasConnected.current = true;
-          disconnectStartTime.current = null;
-        }
+      } finally {
+        tickInFlight = false;
       }
     };
 
@@ -219,6 +237,8 @@ export function useWifiExamGate({
     disconnectReason,
     graceSecondsRemaining,
     reconnectFailed,
+    proctorDisconnectConfirmed,
+    wifiNetworkName,
     unlockAfterReconnect,
     setWifiLocked,
     setRequiresPin,

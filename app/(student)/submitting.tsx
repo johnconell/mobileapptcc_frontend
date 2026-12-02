@@ -33,6 +33,7 @@ import { useLobbyStore } from '@/features/lobby/stores/lobbyStore';
 import { LobbyRepository } from '@/features/lobby/repositories/LobbyRepository';
 import { releaseForExamEnd } from '@/features/examinations/services/examSessionRestrictions';
 import { clearApplicantExamMaterial } from '@/features/applicants/services/applicantExamCleanup';
+import { SecurityRepository } from '@/features/examinations/repositories/SecurityRepository';
 import { useAppTheme } from '@/shared/hooks/useAppTheme';
 import { userFacingError } from '@/shared/utils/userFacingError';
 
@@ -186,6 +187,9 @@ export default function SubmittingScreen() {
           router.replace({ pathname: '/', params: { examExitNotice: 'This examination was moved to another device.' } } as any);
           return;
         }
+        if (pulse.ok) {
+          await SecurityRepository.flushPending().catch(() => undefined);
+        }
         if (active && pulse.submissionConfirmed && pulse.submittedAt) {
           await ExamSubmissionCoordinator.confirmFromPeerAcknowledgement(pulse.submittedAt);
           return;
@@ -210,6 +214,7 @@ export default function SubmittingScreen() {
     const appStateSubscription = AppState.addEventListener('change', (state) => {
       if (state === 'active') {
         void heartbeat();
+        void SecurityRepository.flushPending().catch(() => undefined);
         void ExamSubmissionCoordinator.deliver();
       }
     });
@@ -228,6 +233,10 @@ export default function SubmittingScreen() {
     let active = true;
 
     void (async () => {
+      await Promise.race([
+        SecurityRepository.flushPending().catch(() => undefined),
+        new Promise<void>((resolve) => setTimeout(resolve, 2500)),
+      ]);
       const endPath =
         submission.finalReason === 'policy_violation'
           ? 'force_submit'

@@ -1543,7 +1543,15 @@ function registerRoutes(mod: HttpServerModule) {
     // Authoritative check on Proctor Server:
     const registrationId = Number(validated.student?.registration_id ?? 0);
     const existing = session.students[registrationId];
-    if (existing?.approvalStatus === 'declined') {
+    const reopenDeclined =
+      existing?.approvalStatus === 'declined' &&
+      existing.status === 'declined' &&
+      !existing.submittedAt &&
+      !existing.submissionConfirmed &&
+      !existing.terminationReason &&
+      !existing.transferGrant?.used &&
+      Boolean(existing.deviceId && providedDeviceId && existing.deviceId === providedDeviceId);
+    if (existing?.approvalStatus === 'declined' && !reopenDeclined) {
       return fail(403, 'Your admission request was declined by the proctor. Please contact the proctor before trying again.');
     }
     if (session.status === 'in_progress' && existing?.approvalStatus !== 'approved') {
@@ -1574,7 +1582,8 @@ function registerRoutes(mod: HttpServerModule) {
       existing &&
       !existing.submittedAt &&
       existing.status !== 'terminated' &&
-      existing.status !== 'disconnected'
+      existing.status !== 'disconnected' &&
+      existing.status !== 'declined'
     ) {
       return ok({
         classification: 'already_in_lobby',
@@ -1705,7 +1714,21 @@ function registerRoutes(mod: HttpServerModule) {
       const packageRegistrationId = Number(validated?.student?.registration_id ?? 0);
       const packageExisting = session.students[packageRegistrationId];
       if (packageExisting?.approvalStatus === 'declined') {
-        return fail(403, 'Your admission request was declined by the proctor. Please contact the proctor before trying again.');
+        const canRetryDeclined =
+          packageExisting.status === 'declined' &&
+          !packageExisting.submittedAt &&
+          !packageExisting.submissionConfirmed &&
+          !packageExisting.terminationReason &&
+          !packageExisting.transferGrant?.used &&
+          Boolean(packageExisting.deviceId && providedDeviceId && packageExisting.deviceId === providedDeviceId);
+        if (!canRetryDeclined) {
+          return fail(
+            403,
+            packageExisting.status === 'declined' && !packageExisting.deviceId
+              ? 'This declined request cannot be retried because its original device could not be verified.'
+              : 'This declined request can only be retried from the original device.',
+          );
+        }
       }
       if (session.status === 'in_progress' && packageExisting?.approvalStatus !== 'approved') {
         return fail(409, LATE_ADMISSION_MESSAGE);
@@ -2028,7 +2051,15 @@ function registerRoutes(mod: HttpServerModule) {
     const registrationId = Number(validated.student.registration_id ?? 0);
     const existing = session.students[registrationId];
 
-    if (existing?.approvalStatus === 'declined') {
+    const reopenDeclined =
+      existing?.approvalStatus === 'declined' &&
+      existing.status === 'declined' &&
+      !existing.submittedAt &&
+      !existing.submissionConfirmed &&
+      !existing.terminationReason &&
+      !existing.transferGrant?.used &&
+      Boolean(existing.deviceId && providedDeviceId && existing.deviceId === providedDeviceId);
+    if (existing?.approvalStatus === 'declined' && !reopenDeclined) {
       return fail(403, 'Your admission request was declined by the proctor. Please contact the proctor before trying again.');
     }
     if (session.status === 'in_progress' && existing?.approvalStatus !== 'approved') {
@@ -2093,14 +2124,15 @@ function registerRoutes(mod: HttpServerModule) {
       );
     }
 
-    // Guard against two devices racing past the uniqueness check on first join.
-    if (!existing && joinLocks.has(registrationId)) {
+    // Guard both first joins and declined-request reopens against a concurrent
+    // request for the same registration.
+    if (joinLocks.has(registrationId)) {
       return fail(
         409,
         'This examination key is already in use. Only one examinee may join with this key.',
       );
     }
-    if (!existing) joinLocks.add(registrationId);
+    joinLocks.add(registrationId);
 
     const now = new Date().toISOString();
     const downloadPercent = Math.max(0, Math.min(100, Number(body.download_percent ?? (body.is_ready === true ? 100 : 0)) || 0));
@@ -2110,7 +2142,37 @@ function registerRoutes(mod: HttpServerModule) {
 
     let student = existing;
     try {
-      if (student) {
+      if (student && reopenDeclined) {
+        const oldToken = student.token;
+        if (oldToken) {
+          if (!session.removedStudents) session.removedStudents = {};
+          session.removedStudents[oldToken] ??= {
+            registrationId: student.registrationId,
+            reason: 'Admission request declined by proctor',
+            removedAt: student.declinedAt || now,
+          };
+          if (session.tokenMap) delete session.tokenMap[oldToken];
+        }
+
+        student.token = makeToken(registrationId);
+        student.deviceId = providedDeviceId || undefined;
+        student.status = 'waiting';
+        student.approvalStatus = 'pending';
+        student.approvalRequestedAt = now;
+        student.approvedAt = null;
+        student.declinedAt = null;
+        student.attendanceStatus = 'not_arrived';
+        student.startPhase = 'waiting';
+        student.lastActivityAt = now;
+        if (!session.tokenMap) session.tokenMap = {};
+        session.tokenMap[student.token] = registrationId;
+        student.isReady = isReady;
+        student.packageHash = studentPackHash || null;
+        student.downloadPercent = downloadPercent;
+        student.hashVerified = hashVerified;
+        student.moduleReady = moduleReady;
+        console.log(`[SESSION] Student ${student.applicantCode} requested admission again.`);
+      } else if (student) {
         // Rejoin: refresh activity, readiness, and return the existing token
         student.lastActivityAt = now;
         if (student.status === 'disconnected' && session.status === 'lobby_open') {
@@ -2518,6 +2580,14 @@ function registerRoutes(mod: HttpServerModule) {
       student.choiceMaps = body.choice_maps as Record<string, ChoiceDisplayMap>;
     }
 
+    const rawFinalReason = typeof body.final_reason === 'string' ? body.final_reason.trim() : '';
+    const requestedFinalReason: ExamTerminationReason =
+      rawFinalReason === 'policy_violation' ||
+      rawFinalReason === 'time_expired' ||
+      rawFinalReason === 'proctor_terminated'
+        ? rawFinalReason
+        : 'submitted';
+
     const answers = body.answers;
     const submittedAnswers: Record<string, string | null> = {};
     if (answers && typeof answers === 'object') {
@@ -2578,7 +2648,9 @@ function registerRoutes(mod: HttpServerModule) {
       student.lastActivityAt = student.submittedAt;
       student.status = 'finished';
       student.submissionConfirmed = true;
-      if (!student.terminationReason) student.terminationReason = 'submitted';
+      if (!student.terminationReason || (student.terminationReason === 'submitted' && requestedFinalReason !== 'submitted')) {
+        student.terminationReason = requestedFinalReason;
+      }
       invalidateSnapshot();
       await persist();
       notify();
@@ -2647,7 +2719,9 @@ function registerRoutes(mod: HttpServerModule) {
     student.score = graded.score;
     student.submissionConfirmed = true;
     if (student.status !== 'terminated') student.status = 'finished';
-    if (!student.terminationReason) student.terminationReason = 'submitted';
+    if (!student.terminationReason || (student.terminationReason === 'submitted' && requestedFinalReason !== 'submitted')) {
+      student.terminationReason = requestedFinalReason;
+    }
 
     invalidateSnapshot();
     await forcePersist();

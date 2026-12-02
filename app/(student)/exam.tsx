@@ -71,11 +71,14 @@ import {
 import { SUBMISSION_RETRY_CONFIG } from '@/features/examinations/services/examSubmissionCoordinator';
 import { OfflineStore } from '@/features/synchronization/services/offlineStore';
 import { ExamLifecycle } from '@/features/examinations/services/examLifecycle';
-import { isPinned, pin } from '@/features/examinations/services/ExamSecurityService';
 import { PeerExamClient } from '@/features/examinations/services/peerExamClient';
 import { parseStartPulse } from '@/features/examinations/services/examStartCoordinator';
 import { playExamTimeWarning } from '@/features/examinations/services/examTimeWarning';
-import { releaseForExamEnd } from '@/features/examinations/services/examSessionRestrictions';
+import {
+  releaseForExamEnd,
+  releaseKioskForNetworkRecovery,
+  restoreKioskAfterNetworkRecovery,
+} from '@/features/examinations/services/examSessionRestrictions';
 import { openWifiSettings } from '@/features/examinations/services/ExamSecurityService';
 import { recordStudentDisconnect } from '@/features/monitoring/services/studentDisconnectAudit';
 import type { StudentDisconnectReason } from '@/features/monitoring/services/studentDisconnectAudit';
@@ -87,6 +90,13 @@ import {
 } from '@/features/examinations/services/submitGate';
 import type { ChoiceKey, ExamAnswer, Question } from '@/shared/types';
 import { questionNumberToIndex } from '@/features/examinations/utils/questionNavigation';
+import { SecurityRepository } from '@/features/examinations/repositories/SecurityRepository';
+import {
+  applyHeartbeatViolationPulse,
+  applyReconnectViolationPulse,
+  initialReconnectNoticeState,
+  markReconnectNoticeDisconnected,
+} from '@/features/examinations/services/reconnectViolationNotice';
 
 function categoryKeyOf(question: Question): string {
   return (question.category || question.subjectId || 'General').trim() || 'General';
@@ -182,6 +192,9 @@ function ExamScreenInner() {
   const [isLeavingExam, setIsLeavingExam] = useState(false);
   const [checkpointError, setCheckpointError] = useState<string | null>(null);
   const [checkpointLoadRetry, setCheckpointLoadRetry] = useState(0);
+  const [recoveryReleaseAuthorized, setRecoveryReleaseAuthorized] = useState(false);
+  const [kioskRecoveryPending, setKioskRecoveryPending] = useState(false);
+  const [kioskReleaseError, setKioskReleaseError] = useState<string | null>(null);
 
   // Store state & selectors
   const questions = useExamStore((s) => s.questions);
@@ -199,6 +212,7 @@ function ExamScreenInner() {
   const checkpointRevision = useExamStore((s) => s.checkpointRevision);
   const selectAnswer = useExamStore((s) => s.selectAnswer);
   const markAutoSaved = useExamStore((s) => s.markAutoSaved);
+  const autoSavedAt = useExamStore((s) => s.autoSavedAt);
   const unansweredCount = useExamStore((s) => s.unansweredCount);
   const answeredCount = useExamStore((s) => s.answeredCount);
   const setPaused = useExamStore((s) => s.setPaused);
@@ -216,10 +230,14 @@ function ExamScreenInner() {
   const forceEndSubmissionStarted = useRef(false);
   const exitStartedRef = useRef(false);
   const isEndingExamRef = useRef(false);
+  const recoveryReleaseAttemptRef = useRef<string | null>(null);
   const violationPulseHandlerRef = useRef<
     ((pulse: StudentHeartbeat, showNotice: boolean) => Promise<void>) | null
   >(null);
-  const violationReconnectNoticeShownRef = useRef(false);
+  const violationReconnectNoticeStateRef = useRef(initialReconnectNoticeState());
+  const wasDisconnectedForViolationNoticeRef = useRef(false);
+  const violationResumeNoticeCheckedRef = useRef(false);
+  const unpinnedWarningOpenRef = useRef(false);
 
   const verifiedStudent = useStudentStore((s) => s.verifiedStudent);
   const securityEnabled = questions.length > 0;
@@ -432,10 +450,37 @@ function ExamScreenInner() {
   const handleChangeWifiNetwork = useCallback(async () => {
     // Flush the current answer/flag/timer checkpoint before releasing Android
     // Lock Task so network settings can be opened safely.
-    await persistLocalCheckpoint();
+    const saved = await persistLocalCheckpoint();
+    if (!saved) return;
+    setRecoveryReleaseAuthorized(true);
+    setKioskReleaseError(null);
     if (Platform.OS === 'android') {
       const opened = await openWifiSettings();
       if (opened) return;
+      setRecoveryReleaseAuthorized(false);
+      setKioskReleaseError(
+        'Android Wi-Fi settings could not be opened. Use the system unpin gesture and reconnect; your saved attempt is still on this phone.',
+      );
+      return;
+    }
+    if (Platform.OS === 'ios') {
+      try {
+        const released = await releaseKioskForNetworkRecovery();
+        if (!released) {
+          setKioskReleaseError(
+            'Guided Access cannot be stopped automatically on this device. Use the iOS accessibility shortcut to open Settings > Wi-Fi; your saved attempt is still on this phone.',
+          );
+          return;
+        }
+      } catch (error) {
+        setKioskReleaseError(
+          'Guided Access could not be released. Use the iOS accessibility shortcut to open Settings > Wi-Fi.',
+        );
+        console.warn('[EXAM RECOVERY] Guided Access release failed:', {
+          errorName: error instanceof Error ? error.name : 'UnknownError',
+        });
+        return;
+      }
     }
     // iOS does not expose a supported public Wi-Fi settings intent. Open the
     // app settings as the supported fallback and keep the attempt intact.
@@ -459,6 +504,8 @@ function ExamScreenInner() {
     disconnectReason,
     graceSecondsRemaining,
     reconnectFailed,
+    proctorDisconnectConfirmed,
+    wifiNetworkName,
   } = useWifiExamGate({
     enabled: securityEnabled,
     onDisconnect: onWifiDisconnect,
@@ -466,6 +513,38 @@ function ExamScreenInner() {
   });
 
   const exitToLandingRef = useRef<((reason: StudentDisconnectReason, message: string) => Promise<void>) | null>(null);
+
+  const restoreKioskForRecovery = useCallback(async () => {
+    try {
+      const restored = await restoreKioskAfterNetworkRecovery();
+      if (!restored) {
+        setRecoveryReleaseAuthorized(true);
+        setKioskRecoveryPending(true);
+        setKioskReleaseError(
+          Platform.OS === 'ios'
+            ? 'Guided Access needs to be enabled before the exam can resume. Use the iOS accessibility shortcut, then tap Reconnect.'
+            : 'Screen pinning could not be restored. Confirm the Android pinning prompt, then tap Reconnect.',
+        );
+        return false;
+      }
+      setRecoveryReleaseAuthorized(false);
+      setKioskRecoveryPending(false);
+      setKioskReleaseError(null);
+      return true;
+    } catch (error) {
+      console.warn('[EXAM RECOVERY] Kiosk restore failed:', {
+        errorName: error instanceof Error ? error.name : 'UnknownError',
+      });
+      setRecoveryReleaseAuthorized(true);
+      setKioskRecoveryPending(true);
+      setKioskReleaseError(
+        Platform.OS === 'ios'
+          ? 'Guided Access could not be restored automatically. Use the iOS accessibility shortcut, then tap Reconnect.'
+          : 'Screen pinning could not be restored. Use the Android system pinning prompt, then tap Reconnect.',
+      );
+      return false;
+    }
+  }, []);
 
   const { networkBanner, reconnecting } = usePeerAutoReconnect({
     enabled: securityEnabled && !isLeavingExam,
@@ -487,18 +566,19 @@ function ExamScreenInner() {
       await violationPulseHandlerRef.current?.(pulse, true);
       if (isEndingExamRef.current || exitStartedRef.current) return;
       if (
-        Platform.OS === 'android' &&
         (pulse.roomStatus === 'in_progress' || ExamLifecycle.peek().status === 'ACTIVE') &&
-        !isEndingExamRef.current
+        !isEndingExamRef.current &&
+        !(await restoreKioskForRecovery())
       ) {
-        const pinned = await isPinned().catch(() => false);
-        if (!pinned) await pin().catch(() => undefined);
+        return;
       }
       const unlocked = await unlockAfterReconnect();
       if (unlocked) {
         setReconnectError(null);
         setManualReconnectFailed(false);
         setReconnectSuccess(true);
+        setRecoveryReleaseAuthorized(false);
+        setKioskReleaseError(null);
       }
     },
     onDeviceTransferred: async () => {
@@ -517,6 +597,91 @@ function ExamScreenInner() {
       );
     },
   });
+  const connectionInterrupted = wifiLocked || reconnecting || kioskRecoveryPending;
+  const releaseKioskForRecovery = useCallback(async () => {
+    setRecoveryReleaseAuthorized(true);
+    setKioskReleaseError(null);
+    try {
+      const released = await releaseKioskForNetworkRecovery();
+      if (released) return;
+      setKioskReleaseError(
+        Platform.OS === 'ios'
+          ? 'Guided Access cannot be stopped automatically on this device. Use the iOS accessibility shortcut to open Wi-Fi settings; your exam progress will remain saved.'
+          : 'Screen pinning could not be released. Use the Android system unpin gesture, then reconnect; your exam progress will remain saved.',
+      );
+    } catch (error) {
+      console.warn('[EXAM RECOVERY] Kiosk release failed:', {
+        errorName: error instanceof Error ? error.name : 'UnknownError',
+      });
+      setKioskReleaseError(
+        Platform.OS === 'ios'
+          ? 'Guided Access could not be released automatically. Use the iOS accessibility shortcut to open Wi-Fi settings.'
+          : 'Screen pinning could not be released. Use the Android system unpin gesture, then reconnect.',
+      );
+    }
+  }, []);
+  useEffect(() => {
+    if (!connectionInterrupted) {
+      recoveryReleaseAttemptRef.current = null;
+      setRecoveryReleaseAuthorized(false);
+      setKioskReleaseError(null);
+      return;
+    }
+
+    if (
+      (Platform.OS !== 'android' && Platform.OS !== 'ios') ||
+      !wifiLocked ||
+      disconnectReason !== 'proctor_network_change' ||
+      !proctorDisconnectConfirmed ||
+      isLeavingExam ||
+      isSubmitting
+    ) {
+      return;
+    }
+
+    const attemptKey = sessionId ?? 'active-exam';
+    if (recoveryReleaseAttemptRef.current === attemptKey) return;
+    recoveryReleaseAttemptRef.current = attemptKey;
+    let cancelled = false;
+    void (async () => {
+      const saved = await persistLocalCheckpoint();
+      if (cancelled || !saved) return;
+      if (!cancelled) await releaseKioskForRecovery();
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    connectionInterrupted,
+    disconnectReason,
+    isLeavingExam,
+    isSubmitting,
+    persistLocalCheckpoint,
+    proctorDisconnectConfirmed,
+    releaseKioskForRecovery,
+    sessionId,
+    wifiLocked,
+  ]);
+
+  const retryRecoveryCheckpoint = useCallback(async () => {
+    const saved = await persistLocalCheckpoint();
+    if (!saved) return;
+    if (
+      wifiLocked &&
+      disconnectReason === 'proctor_network_change' &&
+      proctorDisconnectConfirmed
+    ) {
+      recoveryReleaseAttemptRef.current = null;
+      await releaseKioskForRecovery();
+    }
+  }, [
+    disconnectReason,
+    persistLocalCheckpoint,
+    proctorDisconnectConfirmed,
+    releaseKioskForRecovery,
+    wifiLocked,
+  ]);
 
   useEffect(() => {
     if (wifiLocked) setReconnectSuccess(false);
@@ -578,7 +743,7 @@ function ExamScreenInner() {
 
   // Periodic autosave to backend API
   useEffect(() => {
-    if (questions.length === 0 || wifiLocked) return;
+    if (questions.length === 0 || connectionInterrupted) return;
     const timer = setTimeout(() => {
       const state = useExamStore.getState();
       // Do not create a server revision for the initial blank paper. The first
@@ -620,7 +785,7 @@ function ExamScreenInner() {
       });
     }, 1200);
     return () => clearTimeout(timer);
-  }, [answers, flags, currentIndex, navMode, questions.length, wifiLocked, checkpointRevision]);
+  }, [answers, flags, currentIndex, navMode, questions.length, connectionInterrupted, checkpointRevision]);
 
   // Periodic autosave to local offline store
   useEffect(() => {
@@ -772,7 +937,7 @@ function ExamScreenInner() {
     let cancelled = false;
     const beat = async () => {
       const pulse = await LobbyRepository.sendHeartbeat();
-      await violationPulseHandlerRef.current?.(pulse, (pulse.violationCount ?? 0) > 0);
+      await violationPulseHandlerRef.current?.(pulse, false);
       if (isEndingExamRef.current || exitStartedRef.current) return;
       if (typeof pulse.emergencySuspended === 'boolean') {
         setEmergencySuspended(pulse.emergencySuspended);
@@ -935,11 +1100,20 @@ function ExamScreenInner() {
         );
       }
 
+      // Flush any queued security violations (such as the Nth violation that triggered
+      // auto-submit) before leaving this screen. If offline, they remain encrypted in
+      // the local queue and submitting.tsx retries delivery once connection returns.
+      await Promise.race([
+        SecurityRepository.flushPending().catch(() => undefined),
+        new Promise<void>((resolve) => setTimeout(resolve, 2500)),
+      ]);
+
       // Do NOT unpin or release kiosk mode here.
       // Calling stopLockTask on personal Android devices triggers OS-level Keyguard (device lock),
       // interrupting navigation to /submitting and aborting automatic LAN transmission.
       // Clear transfer restored notice flag on submission
       void appStorage.deleteItem('tcc.student.transferred_restored_notice_pending').catch(() => undefined);
+      void appStorage.deleteItem('tcc.student.violation_resume_notice_pending').catch(() => undefined);
       router.replace('/(student)/submitting');
     },
     [answers, sessionId, verifiedStudent, markSubmitting, router, persistLocalCheckpoint],
@@ -1006,7 +1180,7 @@ function ExamScreenInner() {
   const { isKioskActive, requestLock } = useExamLock({
     enabled:
       securityEnabled &&
-      !wifiLocked &&
+      !connectionInterrupted &&
       !roomEnded &&
       !isLeavingExam &&
       !isEndingExamRef.current &&
@@ -1016,7 +1190,7 @@ function ExamScreenInner() {
 
   const isIosUnguided = Platform.OS === 'ios' && guidedAccess !== 'enabled' && !isSubmitting;
   const paused =
-    wifiLocked ||
+    connectionInterrupted ||
     emergencySuspended ||
     isIosUnguided ||
     roomEnded ||
@@ -1032,7 +1206,7 @@ function ExamScreenInner() {
   const examSecurity = useExamSecurity({
     enabled:
       securityEnabled &&
-      !wifiLocked &&
+      !connectionInterrupted &&
       !roomEnded &&
       !isLeavingExam &&
       !isEndingExamRef.current &&
@@ -1042,6 +1216,7 @@ function ExamScreenInner() {
     studentId: verifiedStudent?.id ?? null,
     studentName: verifiedStudent?.fullName ?? null,
     isEndingExamRef,
+    unpinnedWarningVisibleRef: unpinnedWarningOpenRef,
     onMaxViolations: forceSubmitForViolationLimit,
     onRequestSubmit: openSubmitConfirmation,
   });
@@ -1051,28 +1226,98 @@ function ExamScreenInner() {
       pulse.violationCount as number,
       pulse.violationLimit,
     );
-    if (isEndingExamRef.current || exitStartedRef.current) return;
-    if (showNotice && !violationReconnectNoticeShownRef.current) {
-      violationReconnectNoticeShownRef.current = true;
-      Alert.alert(
-        'Violation count',
-        `You have ${result.violationCount} of ${result.maxViolations} violations.`,
-      );
+    const isEnding = isEndingExamRef.current || exitStartedRef.current;
+    if (!showNotice) {
+      const next = applyHeartbeatViolationPulse(violationReconnectNoticeStateRef.current);
+      violationReconnectNoticeStateRef.current = next.state;
+      return;
+    }
+
+    const next = applyReconnectViolationPulse(violationReconnectNoticeStateRef.current, {
+      violationCount: result.violationCount,
+      maxViolations: result.maxViolations,
+      isEndingExam: isEnding,
+    });
+    violationReconnectNoticeStateRef.current = next.state;
+    if (next.shouldShow && next.message) {
+      Alert.alert('Violation count', next.message);
     }
   };
+
+  const isDisconnectedForViolationNotice = wifiLocked || reconnecting;
+  useEffect(() => {
+    if (isDisconnectedForViolationNotice) {
+      wasDisconnectedForViolationNoticeRef.current = true;
+      violationReconnectNoticeStateRef.current = markReconnectNoticeDisconnected();
+      return;
+    }
+
+    if (!wasDisconnectedForViolationNoticeRef.current) return;
+    wasDisconnectedForViolationNoticeRef.current = false;
+
+    const next = applyReconnectViolationPulse(violationReconnectNoticeStateRef.current, {
+      violationCount: examSecurity.violationCount,
+      maxViolations: examSecurity.maxViolations,
+      isEndingExam: isEndingExamRef.current || exitStartedRef.current,
+    });
+    violationReconnectNoticeStateRef.current = next.state;
+    if (next.shouldShow && next.message) {
+      Alert.alert('Violation count', next.message);
+    }
+  }, [
+    examSecurity.maxViolations,
+    examSecurity.violationCount,
+    isDisconnectedForViolationNotice,
+  ]);
+
+  useEffect(() => {
+    if (
+      violationResumeNoticeCheckedRef.current ||
+      !securityEnabled ||
+      examSecurity.violationCount <= 0 ||
+      isEndingExamRef.current ||
+      exitStartedRef.current
+    ) {
+      return;
+    }
+    let active = true;
+    void (async () => {
+      const pending = await appStorage
+        .getItem('tcc.student.violation_resume_notice_pending')
+        .catch(() => null);
+      if (!active || pending !== '1') return;
+      violationResumeNoticeCheckedRef.current = true;
+      await appStorage.deleteItem('tcc.student.violation_resume_notice_pending').catch(() => undefined);
+      const next = applyReconnectViolationPulse(violationReconnectNoticeStateRef.current, {
+        violationCount: examSecurity.violationCount,
+        maxViolations: examSecurity.maxViolations,
+        isEndingExam: isEndingExamRef.current || exitStartedRef.current,
+      });
+      violationReconnectNoticeStateRef.current = next.state;
+      if (next.shouldShow && next.message) {
+        Alert.alert('Violation count', next.message);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [examSecurity.maxViolations, examSecurity.violationCount, securityEnabled]);
 
   const unpinnedMonitor = useUnpinnedViolationMonitor({
     enabled:
       Platform.OS === 'android' &&
       securityEnabled &&
       !wifiLocked &&
+      !recoveryReleaseAuthorized &&
       !roomEnded &&
       !isLeavingExam &&
       !isEndingExamRef.current &&
       !isSubmitting &&
       remainingSeconds > 0,
     pinConfirmed: isKioskActive,
+    recoveryReleaseAuthorized,
     isEndingExamRef,
+    warningOpenRef: unpinnedWarningOpenRef,
     violationCount: examSecurity.violationCount,
     maxViolations: examSecurity.maxViolations,
     recordViolation: examSecurity.recordViolation,
@@ -1147,6 +1392,10 @@ function ExamScreenInner() {
           return;
         }
 
+        if (!(await restoreKioskForRecovery())) {
+          setManualReconnectFailed(true);
+          return;
+        }
         const unlocked = await unlockAfterReconnect(true);
         if (!unlocked) {
           setReconnectError('Cannot reach the proctor. Check the exam Wi-Fi and try again.');
@@ -1154,6 +1403,9 @@ function ExamScreenInner() {
           return;
         }
         setReconnectError(null);
+        setRecoveryReleaseAuthorized(false);
+        setKioskRecoveryPending(false);
+        setKioskReleaseError(null);
         setReconnectSuccess(true);
       } catch (error) {
         const rawMessage = error instanceof Error ? error.message : '';
@@ -1169,7 +1421,7 @@ function ExamScreenInner() {
         releaseReconnectLock();
       }
     },
-    [exitToLanding, unlockAfterReconnect],
+    [exitToLanding, restoreKioskForRecovery, unlockAfterReconnect],
   );
 
   const handleProctorNetworkRetry = useCallback(async () => {
@@ -1216,6 +1468,10 @@ function ExamScreenInner() {
         );
       }
 
+      if (!(await restoreKioskForRecovery())) {
+        setManualReconnectFailed(true);
+        return;
+      }
       const unlocked = await unlockAfterReconnect();
       if (exitStartedRef.current) return;
       if (!unlocked) {
@@ -1225,6 +1481,9 @@ function ExamScreenInner() {
       setReconnectError(null);
       setManualReconnectFailed(false);
       setReconnectSuccess(true);
+      setRecoveryReleaseAuthorized(false);
+      setKioskRecoveryPending(false);
+      setKioskReleaseError(null);
     } catch (error) {
       if (exitStartedRef.current) return;
       const rawMessage = error instanceof Error ? error.message : '';
@@ -1240,7 +1499,7 @@ function ExamScreenInner() {
       if (!exitStartedRef.current) setReconnectLoading(false);
       releaseReconnectLock();
     }
-  }, [exitToLanding, router, unlockAfterReconnect]);
+  }, [exitToLanding, restoreKioskForRecovery, router, unlockAfterReconnect]);
   useEffect(() => {
     navigation.setOptions({
       gestureEnabled: false,
@@ -1284,11 +1543,11 @@ function ExamScreenInner() {
     // If the proctor is unreachable when time expires, keep the reconnect
     // screen available (including its offline Exit exam action). Once the
     // connection returns this effect submits the saved answers as usual.
-    if (questions.length > 0 && remainingSeconds <= 0 && !wifiLocked) {
+    if (questions.length > 0 && remainingSeconds <= 0 && !connectionInterrupted) {
       autoSubmittedRef.current = true;
       requestSubmit('timeout');
     }
-  }, [remainingSeconds, questions.length, roomEnded, wifiLocked, requestSubmit]);
+  }, [remainingSeconds, questions.length, roomEnded, connectionInterrupted, requestSubmit]);
 
   // Answer selection & instant local persistence
   const handleSelectChoice = useCallback(
@@ -1436,7 +1695,7 @@ function ExamScreenInner() {
       ) : null}
 
       {/* Android Mandatory App Pinning Shield */}
-      {Platform.OS === 'android' && !isKioskActive && !wifiLocked && !roomEnded && !isLeavingExam && !isSubmitting && remainingSeconds > 0 ? (
+      {Platform.OS === 'android' && !isKioskActive && !connectionInterrupted && !roomEnded && !isLeavingExam && !isSubmitting && remainingSeconds > 0 ? (
         <View
           style={[
             styles.pinRequiredBlockingShield,
@@ -1670,7 +1929,7 @@ function ExamScreenInner() {
 
       {/* WiFi Disconnect Overlay */}
       <ExamWifiDisconnectOverlay
-        visible={wifiLocked && !roomEnded && !isLeavingExam && !reconnectScannerOpen}
+        visible={connectionInterrupted && !roomEnded && !isLeavingExam && !reconnectScannerOpen}
         requiresPin={requiresPin}
         reconnectFailed={reconnectFailed || manualReconnectFailed}
         loading={reconnectLoading || reconnecting}
@@ -1679,10 +1938,16 @@ function ExamScreenInner() {
         wrongNetwork={disconnectReason === 'wrong_network'}
         proctorNetworkChanged={disconnectReason === 'proctor_network_change'}
         graceSecondsRemaining={graceSecondsRemaining ?? undefined}
+        wifiNetworkName={wifiNetworkName}
+        lastSavedAt={autoSavedAt}
+        checkpointError={checkpointError}
+        kioskReleaseError={kioskReleaseError}
         onSubmitCode={handleReconnect}
         onRetry={handleProctorNetworkRetry}
+        onRetrySave={retryRecoveryCheckpoint}
         onScanUpdatedQr={async () => {
-          await persistLocalCheckpoint();
+          const saved = await persistLocalCheckpoint();
+          if (!saved) return;
           setReconnectScannerOpen(true);
           router.push({ pathname: '/(student)/scan', params: { mode: 'reconnect' } } as any);
         }}
@@ -1691,7 +1956,14 @@ function ExamScreenInner() {
       />
 
       <ExamSecurityOverlay
-        visible={examSecurity.warningVisible}
+        visible={
+          examSecurity.warningVisible &&
+          examSecurity.violationCount < examSecurity.maxViolations &&
+          !isSubmitting &&
+          !isEndingExamRef.current
+        }
+        violationCount={examSecurity.violationCount}
+        maxViolations={examSecurity.maxViolations}
         message={examSecurity.warningMessage}
         onContinue={examSecurity.acknowledgeWarning}
         onSubmit={examSecurity.requestSubmitFromWarning}
@@ -1700,11 +1972,14 @@ function ExamScreenInner() {
       <UnpinnedViolationOverlay
         visible={
           unpinnedMonitor.warningOpen &&
-          !wifiLocked &&
+          unpinnedMonitor.warningCount < unpinnedMonitor.warningMax &&
+          !connectionInterrupted &&
           !roomEnded &&
           !isLeavingExam &&
           !isSubmitting
         }
+        current={unpinnedMonitor.warningCount}
+        max={unpinnedMonitor.warningMax}
         message={unpinnedMonitor.violationMessage}
         error={unpinnedMonitor.pinError}
         isRepinning={unpinnedMonitor.isRepinning}
@@ -1713,7 +1988,7 @@ function ExamScreenInner() {
 
       {/* Submit confirmation must be last so it covers the footer and exam overlays. */}
       <SubmitConfirmDialog
-        visible={submitConfirmOpen && !wifiLocked && !roomEnded}
+        visible={submitConfirmOpen && !connectionInterrupted && !roomEnded}
         answeredCount={answered}
         unansweredCount={unanswered}
         flaggedCount={flaggedCount}

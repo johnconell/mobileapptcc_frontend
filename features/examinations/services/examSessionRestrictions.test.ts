@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { releaseExamSessionRestrictions, releaseForExamEnd } from './examSessionRestrictions';
+import {
+  releaseExamSessionRestrictions,
+  releaseForExamEnd,
+  releaseKioskForNetworkRecovery,
+  restoreKioskAfterNetworkRecovery,
+} from './examSessionRestrictions';
 
 test('exam restrictions are released once for an explicit lobby exit', async () => {
   let calls = 0;
@@ -62,4 +67,56 @@ test('submit, timeout, proctor end, force-submit, kick, and reconnect end use th
     'exam_exit',
     'exam_exit',
   ]);
+});
+
+test('network recovery releases and verifies Android Lock Task without ending the exam', async () => {
+  let locked = true;
+  let releases = 0;
+  const released = await releaseKioskForNetworkRecovery(
+    'android',
+    async () => {
+      releases += 1;
+      locked = false;
+    },
+    async () => locked,
+  );
+  assert.equal(released, true);
+  assert.equal(releases, 1);
+});
+
+test('unsupported iOS recovery does not claim that Guided Access was released', async () => {
+  const released = await releaseKioskForNetworkRecovery(
+    'ios',
+    async () => undefined,
+    async () => false,
+    () => 'enabled',
+    async () => false,
+  );
+  assert.equal(released, false);
+});
+
+test('network recovery restores and verifies Android Lock Task', async () => {
+  let locked = false;
+  let starts = 0;
+  const restored = await restoreKioskAfterNetworkRecovery(
+    'android',
+    async () => {
+      starts += 1;
+      locked = true;
+    },
+    async () => locked,
+  );
+  assert.equal(restored, true);
+  assert.equal(starts, 1);
+});
+
+test('unsupported iOS recovery does not claim Guided Access was restored', async () => {
+  const restored = await restoreKioskAfterNetworkRecovery(
+    'ios',
+    async () => undefined,
+    async () => false,
+    () => 'disabled',
+    async () => false,
+  );
+  assert.equal(restored, false);
 });

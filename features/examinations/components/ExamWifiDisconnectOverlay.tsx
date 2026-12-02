@@ -33,8 +33,13 @@ interface ExamWifiDisconnectOverlayProps {
   reconnectFailed?: boolean;
   /** Seconds remaining in the 2-minute grace period before auto-submit. */
   graceSecondsRemaining?: number;
+  wifiNetworkName?: string | null;
+  lastSavedAt?: string | null;
+  checkpointError?: string | null;
+  kioskReleaseError?: string | null;
   onSubmitCode: (code: string) => void | Promise<void>;
   onRetry?: () => void | Promise<void>;
+  onRetrySave?: () => void | Promise<void>;
   /** Opens the reconnect scanner without clearing the active attempt. */
   onScanUpdatedQr?: () => void | Promise<void>;
   /** Save-first action that opens system Wi-Fi controls without clearing the attempt. */
@@ -52,14 +57,23 @@ export function ExamWifiDisconnectOverlay({
   proctorNetworkChanged = false,
   reconnectFailed = false,
   graceSecondsRemaining,
+  wifiNetworkName,
+  lastSavedAt,
+  checkpointError = null,
+  kioskReleaseError = null,
   onSubmitCode,
   onRetry,
+  onRetrySave,
   onScanUpdatedQr,
   onChangeWifiNetwork,
   onExitEnded,
 }: ExamWifiDisconnectOverlayProps) {
   const [code, setCode] = useState('');
   const { theme } = useThemeTokens();
+  const savedTime =
+    lastSavedAt && Number.isFinite(Date.parse(lastSavedAt))
+      ? new Date(lastSavedAt).toLocaleTimeString()
+      : null;
   const renderAction = (
     title: string,
     onPress?: () => void | Promise<void>,
@@ -196,8 +210,9 @@ export function ExamWifiDisconnectOverlay({
               <Text style={[styles.title, { color: theme.text }]}>Proctor reconnecting...</Text>
               <Text style={[styles.message, { color: theme.textSecondary }]}>
                 The proctor phone is temporarily unreachable. Stay on the exam Wi‑Fi while we
-                reconnect automatically. Your answers are saved on this phone, and this pause is
-                not counted as a violation.
+                reconnect automatically. This is the same saved attempt; your answers, flags,
+                timer, and current question are preserved. This proctor network change is not
+                counted as a violation.
               </Text>
               {error ? (
                 <Text style={[styles.error, { color: theme.timer.red.text }]}>
@@ -262,6 +277,31 @@ export function ExamWifiDisconnectOverlay({
               <Text style={[styles.disclaimer, { color: theme.textMuted }]}>Your answers remain saved locally on this phone.</Text>
             </>
           )}
+          <View style={[styles.recoveryStatus, { borderColor: theme.border, backgroundColor: theme.surfaceAlt }]}>
+            <Text style={[styles.statusText, { color: theme.textSecondary }]}>
+              {`Wi-Fi network: ${wifiNetworkName || 'Name unavailable'}`}
+            </Text>
+            <Text style={[styles.statusText, { color: theme.textSecondary }]}>
+              {savedTime
+                ? `Last progress saved locally at ${savedTime}.`
+                : 'Saving your current progress to this phone before recovery.'}
+            </Text>
+            {checkpointError ? (
+              <>
+                <Text accessibilityRole="alert" style={[styles.statusError, { color: theme.timer.red.text }]}>
+                  {checkpointError}
+                </Text>
+                {onRetrySave
+                  ? renderAction('Retry Save', onRetrySave, false, false, false, undefined, true)
+                  : null}
+              </>
+            ) : null}
+            {kioskReleaseError ? (
+              <Text accessibilityRole="alert" style={[styles.statusError, { color: theme.timer.orange.text }]}>
+                {kioskReleaseError}
+              </Text>
+            ) : null}
+          </View>
           </View>
         </ScrollView>
       </KeyboardAvoidingView>
@@ -349,6 +389,24 @@ const styles = StyleSheet.create({
     borderRadius: 12,
     paddingHorizontal: 14,
     fontSize: 15,
+  },
+  recoveryStatus: {
+    width: '100%',
+    borderWidth: 1,
+    borderRadius: 12,
+    padding: 12,
+    gap: 7,
+  },
+  statusText: {
+    fontSize: 12,
+    lineHeight: 17,
+    textAlign: 'center',
+  },
+  statusError: {
+    fontSize: 12,
+    lineHeight: 17,
+    fontWeight: '600',
+    textAlign: 'center',
   },
   actionButton: {
     width: '100%',

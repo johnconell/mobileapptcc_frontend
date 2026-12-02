@@ -418,4 +418,73 @@ test('scenario: STATUS_LABELS correctly maps finished to Submitted', async () =>
   assert.equal(STATUS_LABELS.finished, 'Submitted');
 });
 
+test('max violations reached sends final_reason = policy_violation and flushes queued Nth violation after offline', async (context) => {
+  const { PeerExamClient } = await import('./peerExamClient');
+  const { SecurityRepository } = await import('../repositories/SecurityRepository');
+  const { appStorage } = await import('@/shared/services/storage');
+  const { STORAGE_KEYS } = await import('@/shared/constants');
 
+  await appStorage.deleteItem('tcc.security.incidents.enc');
+  await appStorage.deleteItem('tcc.security.violation-counts.v1');
+  await appStorage.setItem(STORAGE_KEYS.participationToken, 'token-policy-test');
+
+  let online = false;
+  const calls: Array<{ path: string; body: Record<string, unknown> }> = [];
+  context.mock.method(PeerExamClient, 'isActive', async () => true);
+  context.mock.method(
+    PeerExamClient,
+    'request',
+    async <T>(path: string, options?: { body?: unknown }): Promise<T> => {
+      const body = (options?.body ?? {}) as Record<string, unknown>;
+      calls.push({ path, body });
+      if (!online) {
+        throw new Error('Network connection lost');
+      }
+      if (path === '/violation') {
+        return { acknowledged: true, violation_count: 3 } as T;
+      }
+      if (path === '/submit') {
+        return { submitted: true, alreadySubmitted: false, items_total: 3 } as T;
+      }
+      return {} as T;
+    },
+  );
+
+  // Record Nth violation while offline; delivery is deferred in encrypted queue
+  const recorded = await SecurityRepository.recordViolation({
+    sessionId: 'sess-policy-1',
+    studentId: 'stud-policy-1',
+    studentName: 'Policy Student',
+    type: 'UNPINNED',
+    message: 'The examinee unpinned the app during the examination.',
+  });
+  await SecurityRepository.flushPending();
+  assert.equal(recorded.violation.type, 'UNPINNED');
+
+  // Save finalized submission triggered by reaching violation limit
+  await ExamSubmissionStore.save({
+    ...dummySubmission,
+    sessionId: 'sess-policy-1',
+    studentId: 'stud-policy-1',
+    finalReason: 'policy_violation',
+    status: 'pending',
+  });
+
+  // First deliver attempt while offline enters retrying
+  const offlineResult = await ExamSubmissionCoordinator.deliver();
+  assert.equal(offlineResult?.status, 'retrying');
+  ExamSubmissionCoordinator.cancelScheduledRetry();
+
+  // Connection returns: deliver() flushes the queued Nth violation and submits with policy_violation
+  online = true;
+  calls.length = 0;
+  const onlineResult = await ExamSubmissionCoordinator.deliver();
+  assert.equal(onlineResult?.status, 'confirmed');
+
+  const violationCallIndex = calls.findIndex((c) => c.path === '/violation');
+  const submitCallIndex = calls.findIndex((c) => c.path === '/submit');
+  assert.ok(violationCallIndex >= 0, 'Queued Nth violation must be flushed on reconnect');
+  assert.ok(submitCallIndex > violationCallIndex, 'Violation must flush before /submit');
+  assert.equal(calls[violationCallIndex]?.body.type, 'UNPINNED');
+  assert.equal(calls[submitCallIndex]?.body.final_reason, 'policy_violation');
+});

@@ -119,7 +119,11 @@ function ExamHeaderComponent({
               ]}
             >
               <ShieldAlert size={14} color={violationPalette.text} strokeWidth={2.2} />
-              <Text style={[styles.violationChipText, { color: violationPalette.text }]}>
+              <Text
+                numberOfLines={1}
+                maxFontSizeMultiplier={1.2}
+                style={[styles.violationChipText, { color: violationPalette.text }]}
+              >
                 {currentViolationCount}/{currentViolationLimit}
               </Text>
             </View>

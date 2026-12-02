@@ -49,6 +49,7 @@ type Props = {
   onRetry: () => void;
   onOpen: (entry: ScheduleEntry) => void;
   needsPackUpdate?: boolean;
+  packUpdateMessage?: string;
   packUpdateBusy?: boolean;
   onDownloadPack?: () => void;
 };
@@ -72,6 +73,7 @@ export function MyExaminationSchedule({
   onRetry,
   onOpen,
   needsPackUpdate = false,
+  packUpdateMessage,
   packUpdateBusy = false,
   onDownloadPack,
 }: Props) {
@@ -108,6 +110,7 @@ export function MyExaminationSchedule({
         onRetry={onRetry}
         onOpen={onOpen}
         needsPackUpdate={needsPackUpdate}
+        packUpdateMessage={packUpdateMessage}
         packUpdateBusy={packUpdateBusy}
         onDownloadPack={onDownloadPack}
         onSelectFullSchedule={() => setTab('full')}
@@ -727,6 +730,7 @@ function TodayScheduleRedesign({
   onRetry,
   onOpen,
   needsPackUpdate,
+  packUpdateMessage,
   packUpdateBusy,
   onDownloadPack,
   onSelectFullSchedule,
@@ -741,6 +745,7 @@ function TodayScheduleRedesign({
   onRetry: () => void;
   onOpen: (entry: ScheduleEntry) => void;
   needsPackUpdate: boolean;
+  packUpdateMessage?: string;
   packUpdateBusy: boolean;
   onDownloadPack?: () => void;
   onSelectFullSchedule: () => void;
@@ -808,7 +813,9 @@ function TodayScheduleRedesign({
           <AlertTriangle size={22} color={theme.dangerText} />
           <View style={todayStyles.updateCopy}>
             <Text style={[todayStyles.updateTitle, { color: theme.dangerText }]}>Exam pack needs an update</Text>
-            <Text style={[todayStyles.updateBody, { color: theme.secondaryText }]}>Download before opening rooms.</Text>
+            <Text style={[todayStyles.updateBody, { color: theme.secondaryText }]}>
+              {packUpdateMessage || 'Download before opening rooms.'}
+            </Text>
           </View>
           {onDownloadPack ? (
             <Pressable

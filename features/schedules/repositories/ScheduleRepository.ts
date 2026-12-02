@@ -467,6 +467,20 @@ export const ScheduleRepository = {
       const assignedRoomIds = rooms
         .filter((room) => Number(room.proctor_id) === actorId)
         .map((room) => Number(room.id));
+      if (__DEV__) {
+        console.info('[ROOMS][OFFLINE_PACK_ASSIGNMENTS]', {
+          sessionId,
+          scheduleId: sid,
+          actorId,
+          authorization: pack.authorization,
+          rooms: rooms.map((room) => ({
+            id: room.id,
+            examination_schedule_id: room.examination_schedule_id,
+            proctor_id: room.proctor_id,
+            student_count: room.student_count,
+          })),
+        });
+      }
       const nowMs = Date.now();
       const activeRoomKeys = Object.entries(opened)
         .filter(([key, value]) =>
@@ -512,12 +526,6 @@ export const ScheduleRepository = {
           return otherLive?.ownerId == null || Number(otherLive.ownerId) === actorId;
         });
 
-        const unassignedEligible =
-          assignedProctorId == null &&
-          !ownedByOther &&
-          assignedRoomIds.length === 0 &&
-          !hasOtherActiveRoom;
-
         const canOpen =
           authorizationKnown &&
           roomMetadataKnown &&
@@ -534,9 +542,7 @@ export const ScheduleRepository = {
             },
             nowMs,
           ) === 'available' &&
-          (assignedToCurrent || locallyClaimed || unassignedEligible);
-
-        const claimRequired = studentCount > 0 && unassignedEligible && !locallyClaimed;
+          (assignedToCurrent || locallyClaimed);
 
         const assignedProctor = pack.proctors?.find((p) => Number(p.id) === assignedProctorId);
         const assignedProctorName = assignedProctor?.name ?? (assignedToCurrent ? 'You' : assignedProctorId != null ? `Proctor #${assignedProctorId}` : null);
@@ -557,7 +563,23 @@ export const ScheduleRepository = {
               ? 'You already manage another active examination room.'
               : assignedProctorId == null && assignedRoomIds.length > 0
                 ? 'You already have an assigned room for this examination schedule.'
-                : null;
+                : assignedProctorId == null && !locallyClaimed
+                  ? 'This room is unassigned. Only rooms assigned to you may be opened.'
+                  : null;
+
+        if (__DEV__) {
+          console.info('[ROOMS][OFFLINE_ROOM_AUTHORIZATION]', {
+            roomId: row.id,
+            actorId,
+            assignedProctorId,
+            assignedToCurrent,
+            assignedToOther,
+            assignedRoomIds,
+            canOpen,
+            claimRequired: false,
+            authorizationReason,
+          });
+        }
 
         return [toMobileRoom(
           {
@@ -576,7 +598,7 @@ export const ScheduleRepository = {
             owner_name: ownerName,
             can_open: canOpen,
             can_control: ownedByCurrent,
-            claim_required: claimRequired,
+            claim_required: false,
             authorization_reason: authorizationReason,
             // Match Laravel ExamSessionService::roomsForSchedule —
             // idle/active rooms can open; ended rooms cannot reopen.
