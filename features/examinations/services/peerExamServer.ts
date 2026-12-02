@@ -48,14 +48,18 @@ import type {
   LobbyStudentStatus,
   Question,
 } from '@/shared/types';
+import {
+  resolveHeartbeatMonitoringStatus,
+  STUDENT_HEARTBEAT_TIMEOUT_MS,
+} from '@/features/monitoring/services/studentHeartbeatStatus';
 
 export const PEER_PORT = 9777;
 export const PEER_PATH_PREFIX = '/p2p';
 export const MAX_ROOM_CAPACITY = 30;
 const COUNTED_VIOLATION_TYPES = new Set(['UNPINNED', 'EXIT_EXAMINATION']);
-/** A missed heartbeat is reflected in the proctor roster quickly, without
- * changing the persisted attempt or deleting the student's seat. */
-export const PEER_HEARTBEAT_TIMEOUT_MS = 20_000;
+/** A missed heartbeat is reflected in the proctor roster without changing
+ * the persisted attempt or deleting the student's seat. */
+export const PEER_HEARTBEAT_TIMEOUT_MS = STUDENT_HEARTBEAT_TIMEOUT_MS;
 export const LATE_ADMISSION_MESSAGE = 'Examination Already Started — Late admission is not allowed.';
 
 /** Canonical form used by QR, typed-code, LAN discovery, and room validation. */
@@ -443,6 +447,16 @@ function passkeyAdmissionFailure(
   return null;
 }
 
+function declinedRetryBlockedMessage(student: PeerStudentState): string {
+  if (!student.deviceId) {
+    return 'This declined request cannot be retried because its original device could not be verified. Please contact the proctor.';
+  }
+  if (student.status !== 'declined' || student.submittedAt || student.submissionConfirmed || student.terminationReason || student.transferGrant?.used) {
+    return 'This examination attempt is no longer eligible for retry. Please contact the proctor.';
+  }
+  return 'This declined request can only be retried from the original device.';
+}
+
 function parseBody(raw: string): Record<string, unknown> {
   if (!raw) return {};
   try {
@@ -621,12 +635,8 @@ function toLobbyStudent(state: PeerStudentState): LobbyStudent {
 
   if (state.approvalStatus === 'declined' || status === 'declined') {
     status = 'declined';
-  } else if (status !== 'finished' && status !== 'terminated') {
-    const lastSeen = new Date(state.lastActivityAt).getTime();
-    const idleSeconds = (Date.now() - lastSeen) / 1000;
-    if (Date.now() - lastSeen > PEER_HEARTBEAT_TIMEOUT_MS) {
-      status = 'disconnected';
-    }
+  } else {
+    status = resolveHeartbeatMonitoringStatus(status, state.lastActivityAt);
   }
 
   const approvalStatus = state.approvalStatus ??
@@ -1552,7 +1562,7 @@ function registerRoutes(mod: HttpServerModule) {
       !existing.transferGrant?.used &&
       Boolean(existing.deviceId && providedDeviceId && existing.deviceId === providedDeviceId);
     if (existing?.approvalStatus === 'declined' && !reopenDeclined) {
-      return fail(403, 'Your admission request was declined by the proctor. Please contact the proctor before trying again.');
+      return fail(403, declinedRetryBlockedMessage(existing));
     }
     if (session.status === 'in_progress' && existing?.approvalStatus !== 'approved') {
       return fail(409, LATE_ADMISSION_MESSAGE);
@@ -1713,6 +1723,13 @@ function registerRoutes(mod: HttpServerModule) {
       if (packageAdmissionFailure) return packageAdmissionFailure;
       const packageRegistrationId = Number(validated?.student?.registration_id ?? 0);
       const packageExisting = session.students[packageRegistrationId];
+      if (
+        packageExisting?.submittedAt ||
+        packageExisting?.submissionConfirmed ||
+        packageExisting?.status === 'finished'
+      ) {
+        return fail(403, 'Examination Already Completed: Multiple attempts are not permitted.');
+      }
       if (packageExisting?.approvalStatus === 'declined') {
         const canRetryDeclined =
           packageExisting.status === 'declined' &&
@@ -1722,12 +1739,7 @@ function registerRoutes(mod: HttpServerModule) {
           !packageExisting.transferGrant?.used &&
           Boolean(packageExisting.deviceId && providedDeviceId && packageExisting.deviceId === providedDeviceId);
         if (!canRetryDeclined) {
-          return fail(
-            403,
-            packageExisting.status === 'declined' && !packageExisting.deviceId
-              ? 'This declined request cannot be retried because its original device could not be verified.'
-              : 'This declined request can only be retried from the original device.',
-          );
+          return fail(403, declinedRetryBlockedMessage(packageExisting));
         }
       }
       if (session.status === 'in_progress' && packageExisting?.approvalStatus !== 'approved') {
@@ -2060,7 +2072,7 @@ function registerRoutes(mod: HttpServerModule) {
       !existing.transferGrant?.used &&
       Boolean(existing.deviceId && providedDeviceId && existing.deviceId === providedDeviceId);
     if (existing?.approvalStatus === 'declined' && !reopenDeclined) {
-      return fail(403, 'Your admission request was declined by the proctor. Please contact the proctor before trying again.');
+      return fail(403, declinedRetryBlockedMessage(existing));
     }
     if (session.status === 'in_progress' && existing?.approvalStatus !== 'approved') {
       return fail(409, LATE_ADMISSION_MESSAGE);

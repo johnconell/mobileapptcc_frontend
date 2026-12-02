@@ -54,6 +54,41 @@ test('queued incidents retry after disconnection with the same idempotency key',
   assert.equal(incidents.length, 1);
 });
 
+test('an unpin incident is saved locally before delivery and retained until acknowledged', async (context) => {
+  let connected = false;
+  const deliveredIds: unknown[] = [];
+  context.mock.method(PeerExamClient, 'isActive', async () => true);
+  context.mock.method(
+    PeerExamClient,
+    'request',
+    async <T>(_path: string, options?: { body?: unknown }): Promise<T> => {
+      const localIncidents = await SecurityRepository.getViolations('crashed-exam-session');
+      assert.equal(localIncidents.some((incident) => incident.type === 'UNPINNED'), true);
+      deliveredIds.push((options?.body as Record<string, unknown>)?.local_event_id);
+      if (!connected) throw new Error('proctor temporarily unreachable');
+      return { acknowledged: true, violation_count: 1 } as T;
+    },
+  );
+
+  const recorded = await SecurityRepository.recordViolation({
+    sessionId: 'crashed-exam-session',
+    studentId: 'crashed-exam-student',
+    studentName: 'Crash Recovery Student',
+    type: 'UNPINNED',
+    message: 'The examinee unpinned the app during the examination.',
+  });
+  assert.equal(recorded.violationCount, 1);
+  await SecurityRepository.flushPending();
+  assert.equal(deliveredIds.length, 1);
+  assert.equal(await SecurityRepository.getViolationCount('crashed-exam-session', 'crashed-exam-student'), 1);
+
+  connected = true;
+  await SecurityRepository.flushPending();
+
+  assert.equal(deliveredIds.length, 2);
+  assert.equal(deliveredIds[0], deliveredIds[1]);
+});
+
 test('different violation types use one shared session and student counter', async () => {
   await appStorage.deleteItem(STORAGE_KEYS.participationToken);
 

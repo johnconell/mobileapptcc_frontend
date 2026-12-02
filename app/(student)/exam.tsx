@@ -33,6 +33,7 @@ import {
 } from '@/features/tutorial/components/ApplicantExamTutorialProvider';
 import { STORAGE_KEYS } from '@/shared/constants';
 import { ThemeProvider, useThemeTokens } from '@/shared/contexts/ThemeContext';
+import { ErrorBoundary } from '@/shared/components/ErrorBoundary';
 import {
   BottomBar,
   ExamViewToggle,
@@ -89,7 +90,7 @@ import {
   type SubmitReason,
 } from '@/features/examinations/services/submitGate';
 import type { ChoiceKey, ExamAnswer, Question } from '@/shared/types';
-import { questionNumberToIndex } from '@/features/examinations/utils/questionNavigation';
+import { resolveClampedJumpIndex, safeScrollToIndex } from '@/features/examinations/utils/questionNavigation';
 import { SecurityRepository } from '@/features/examinations/repositories/SecurityRepository';
 import {
   applyHeartbeatViolationPulse,
@@ -1575,7 +1576,7 @@ function ExamScreenInner() {
 
   const handleJumpToQuestion = useCallback(
     (questionNumber: number) => {
-      const index = questionNumberToIndex(questionNumber, questions.length);
+      const index = resolveClampedJumpIndex(questionNumber, questions.length);
       if (index === null) return;
       if (__DEV__) {
         console.info('[ExamScreen] jump callback received', {
@@ -1587,7 +1588,7 @@ function ExamScreenInner() {
         });
       }
       setCurrentIndex(index);
-      flatListRef.current?.scrollToIndex(index, false);
+      safeScrollToIndex(flatListRef.current, index, questions.length, false);
     },
     [navMode, questions.length, setCurrentIndex],
   );
@@ -1606,20 +1607,17 @@ function ExamScreenInner() {
   );
 
   const keyExtractor = useCallback((item: Question) => item.id, []);
-  const handleScrollToIndexFailed = useCallback((info: { index: number; averageItemLength: number }) => {
-    flatListRef.current?.scrollToOffset(info.averageItemLength * info.index, true);
-  }, []);
 
   useEffect(() => {
     if (navMode !== 'scroll') return;
     const timer = setTimeout(() => {
       const index = useExamStore.getState().currentIndex;
       if (index > 0) {
-        flatListRef.current?.scrollToIndex(index, false);
+        safeScrollToIndex(flatListRef.current, index, questions.length, false);
       }
     }, 0);
     return () => clearTimeout(timer);
-  }, [navMode]);
+  }, [navMode, questions.length]);
 
   const renderQuestionItem = useCallback(
     ({ item, index }: { item: Question; index: number }) => {
@@ -1652,21 +1650,40 @@ function ExamScreenInner() {
     setNavigatorOpen(true);
   }, []);
 
+  const handleRenderError = useCallback(() => {
+    void persistLocalCheckpoint();
+  }, [persistLocalCheckpoint]);
+
   if (!questions.length) {
     return (
-      <View style={[styles.screen, { backgroundColor: theme.bg, alignItems: 'center', justifyContent: 'center', padding: 24 }]}>
-        <ActivityIndicator size="large" color={theme.accent} />
-        <Text style={{ color: theme.text, fontSize: 17, fontWeight: '700', marginTop: 16, textAlign: 'center' }}>
-          Preparing examination…
-        </Text>
-        <Text style={{ color: theme.textSecondary, fontSize: 13, lineHeight: 19, marginTop: 8, textAlign: 'center' }}>
-          Your session is still active. The examination interface is loading from the verified offline pack.
-        </Text>
-      </View>
+      <ErrorBoundary
+        fallbackTitle="Something went wrong."
+        fallbackMessage="Tap to return to your exam"
+        fallbackActionLabel="Tap to return to your exam"
+        onError={handleRenderError}
+        onReset={handleRenderError}
+      >
+        <View style={[styles.screen, { backgroundColor: theme.bg, alignItems: 'center', justifyContent: 'center', padding: 24 }]}>
+          <ActivityIndicator size="large" color={theme.accent} />
+          <Text style={{ color: theme.text, fontSize: 17, fontWeight: '700', marginTop: 16, textAlign: 'center' }}>
+            Preparing examination…
+          </Text>
+          <Text style={{ color: theme.textSecondary, fontSize: 13, lineHeight: 19, marginTop: 8, textAlign: 'center' }}>
+            Your session is still active. The examination interface is loading from the verified offline pack.
+          </Text>
+        </View>
+      </ErrorBoundary>
     );
   }
 
   return (
+    <ErrorBoundary
+      fallbackTitle="Something went wrong."
+      fallbackMessage="Tap to return to your exam"
+      fallbackActionLabel="Tap to return to your exam"
+      onError={handleRenderError}
+      onReset={handleRenderError}
+    >
     <View style={[styles.screen, { backgroundColor: theme.bg }]}>
       <StatusBar hidden={true} />
 
@@ -1998,6 +2015,7 @@ function ExamScreenInner() {
         onSubmit={confirmSubmit}
       />
     </View>
+    </ErrorBoundary>
   );
 }
 

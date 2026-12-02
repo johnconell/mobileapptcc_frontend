@@ -7,6 +7,7 @@ import type { ExamNavMode } from '@/features/examinations/stores/examStore';
 import { Row } from '@/shared/components/ui/primitives';
 import { useThemeTokens } from '@/shared/contexts/ThemeContext';
 import { resolveMeasuredJumpTarget } from '@/features/examinations/utils/measuredQuestionJump';
+import { clampQuestionIndex, createScrollToIndexFailedHandler } from '@/features/examinations/utils/questionNavigation';
 
 type MeasuredQuestionPosition = { y: number; height: number };
 type JumpDebug = {
@@ -98,6 +99,7 @@ export const ExamQuestionWorkspace = forwardRef<ExamQuestionWorkspaceHandle, Exa
     const questionOrderKey = questions.map((question) => question.id).join('|');
 
     const showDebug = useCallback((info: Omit<JumpDebug, 'after'>) => {
+      if (!__DEV__) return;
       if (debugTimerRef.current) clearTimeout(debugTimerRef.current);
       if (debugSnapshotTimerRef.current) clearTimeout(debugSnapshotTimerRef.current);
       debugSnapshotReadyRef.current = false;
@@ -123,37 +125,51 @@ export const ExamQuestionWorkspace = forwardRef<ExamQuestionWorkspaceHandle, Exa
     }, []);
 
     const performMeasuredJump = useCallback((index: number) => {
-      const target = resolveMeasuredJumpTarget(questions, index, positionsRef.current);
+      const clamped = clampQuestionIndex(index, questions.length);
+      if (clamped === null) return false;
+      const target = resolveMeasuredJumpTarget(questions, clamped, positionsRef.current);
       if (!target || target.status !== 'ready' || !scrollRef.current) return false;
       const number = target.questionNumber;
       const targetOffset = target.targetY;
-      programmaticTargetRef.current = index;
+      programmaticTargetRef.current = clamped;
       pendingTargetRef.current = null;
       retryRef.current = 0;
       showDebug({ questionNumber: number, mode: 'scroll', refReady: true, measured: true, targetY: targetOffset, before: scrollOffsetRef.current });
-      scrollRef.current.scrollTo({ y: targetOffset, animated: false });
-      finishHighlight(index);
+      try {
+        scrollRef.current.scrollTo({ y: targetOffset, animated: false });
+      } catch {
+        programmaticTargetRef.current = null;
+        return false;
+      }
+      finishHighlight(clamped);
 
       const verify = (attempt: number) => {
         retryTimerRef.current = setTimeout(() => {
           retryTimerRef.current = null;
-          if (programmaticTargetRef.current !== index) return;
+          if (programmaticTargetRef.current !== clamped) return;
           const maxOffset = Math.max(0, contentHeightRef.current - viewportHeightRef.current);
           const expectedOffset = Math.min(targetOffset, maxOffset);
           const actual = scrollOffsetRef.current;
           setJumpDebug((state) => state?.questionNumber === number ? { ...state, after: actual } : state);
           if (Math.abs(actual - expectedOffset) <= 8) {
             programmaticTargetRef.current = null;
-            onVisibleIndexChange?.(index);
+            onVisibleIndexChange?.(clamped);
             return;
           }
           if (attempt >= 3) {
-            console.warn(`[ExamQuestionWorkspace] JUMP-DEBUG - scroll mismatch for question ${number}: expected ${expectedOffset}, got ${actual}`);
+            if (__DEV__) {
+              console.warn(`[ExamQuestionWorkspace] JUMP-DEBUG - scroll mismatch for question ${number}: expected ${expectedOffset}, got ${actual}`);
+            }
             programmaticTargetRef.current = null;
             return;
           }
           retryRef.current = attempt + 1;
-          scrollRef.current?.scrollTo({ y: targetOffset, animated: false });
+          try {
+            scrollRef.current?.scrollTo({ y: targetOffset, animated: false });
+          } catch {
+            programmaticTargetRef.current = null;
+            return;
+          }
           verify(attempt + 1);
         }, 120);
       };
@@ -204,28 +220,43 @@ export const ExamQuestionWorkspace = forwardRef<ExamQuestionWorkspaceHandle, Exa
 
     useImperativeHandle(forwardedRef, () => ({
       scrollToIndex: (index, animated = false) => {
-        if (!questions.length) return;
-        const target = Math.min(Math.max(0, index), questions.length - 1);
+        const target = clampQuestionIndex(index, questions.length);
+        if (target === null) return;
         if (singleMode) {
           showDebug({ questionNumber: (questions[target]?.number ?? target + 1), mode: 'one', refReady: Boolean(listRef.current), measured: false, targetY: null, before: scrollOffsetRef.current });
           finishHighlight(target);
           return;
         }
-        const question = questions[target];
-        const measuredTarget = resolveMeasuredJumpTarget(questions, target, positionsRef.current);
-        if (!question || !measuredTarget) return;
-        showDebug({ questionNumber: measuredTarget.questionNumber, mode: 'scroll', refReady: Boolean(scrollRef.current), measured: measuredTarget.status === 'ready', targetY: measuredTarget.status === 'ready' ? measuredTarget.targetY : null, before: scrollOffsetRef.current });
-        if (measuredTarget.status === 'pending') {
-          pendingTargetRef.current = target;
-          return;
+        try {
+          const question = questions[target];
+          const measuredTarget = resolveMeasuredJumpTarget(questions, target, positionsRef.current);
+          if (!question || !measuredTarget) return;
+          showDebug({ questionNumber: measuredTarget.questionNumber, mode: 'scroll', refReady: Boolean(scrollRef.current), measured: measuredTarget.status === 'ready', targetY: measuredTarget.status === 'ready' ? measuredTarget.targetY : null, before: scrollOffsetRef.current });
+          if (measuredTarget.status === 'pending') {
+            pendingTargetRef.current = target;
+            return;
+          }
+          performMeasuredJump(target);
+        } catch {
+          // A jump failure must not escape to the exam screen.
         }
-        performMeasuredJump(target);
       },
       scrollToOffset: (offset, animated = true) => {
-        if (singleMode) return;
-        scrollRef.current?.scrollTo({ y: offset, animated });
+        if (singleMode || !Number.isFinite(offset)) return;
+        try {
+          scrollRef.current?.scrollTo({ y: Math.max(0, offset), animated });
+        } catch {
+          // A scroll failure must not escape to the exam screen.
+        }
       },
     }), [finishHighlight, performMeasuredJump, questions, showDebug, singleMode]);
+
+    const handleFlatListScrollToIndexFailed = useCallback(
+      (info: { index: number; averageItemLength: number }) => {
+        createScrollToIndexFailedHandler(listRef.current, questions.length)(info);
+      },
+      [questions.length],
+    );
 
     const onViewableItemsChanged = useCallback(({ viewableItems }: { viewableItems: ViewToken[] }) => {
       if (singleMode) return;
@@ -260,6 +291,7 @@ export const ExamQuestionWorkspace = forwardRef<ExamQuestionWorkspaceHandle, Exa
             contentContainerStyle={styles.content}
             showsVerticalScrollIndicator={false}
             scrollEnabled={false}
+            onScrollToIndexFailed={handleFlatListScrollToIndexFailed}
           />
         ) : (
           <ScrollView

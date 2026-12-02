@@ -1167,11 +1167,22 @@ describe('Device Transfer & Reconnection PIN Flow', () => {
   });
 
   it('31. A declined LAN admission can validate and rejoin with a new token while the old token stays invalid', async () => {
-    const session = harness.getSession();
+    let session = harness.getSession();
     assert.ok(session);
     session.status = 'lobby_open';
     await PeerExamServer.setStudentApproval(1001, 'declined');
     const oldToken = session.students[1001].token;
+
+    // Persist the declined row and remount it to simulate the app/server being
+    // closed and reopened while the examination lobby remains open.
+    await OfflineStore.savePeerSession(session);
+    harness.setSession(null);
+    const restoredSession = await OfflineStore.getPeerSession<any>();
+    assert.ok(restoredSession);
+    session = restoredSession;
+    harness.setSession(session);
+    assert.equal(session.status, 'lobby_open');
+    assert.equal(session.students[1001].deviceId, 'phone-1');
 
     const passkeyRes = await harness.dispatch('POST', '/passkey', {
       passkey: validPasskey,
@@ -1246,6 +1257,86 @@ describe('Device Transfer & Reconnection PIN Flow', () => {
     const persisted = await OfflineStore.getPeerSession<any>();
     assert.equal(persisted?.students?.[1001]?.token, newToken);
     assert.equal(persisted?.students?.[1001]?.approvalStatus, 'pending');
+  });
+
+  it('31a. A declined row without a saved device ID fails closed with a clear message', async () => {
+    const session = harness.getSession();
+    assert.ok(session);
+    session.status = 'lobby_open';
+    session.students[1001].deviceId = null;
+    await PeerExamServer.setStudentApproval(1001, 'declined');
+
+    const passkeyRes = await harness.dispatch('POST', '/passkey', {
+      passkey: validPasskey,
+      device_id: 'phone-1',
+    });
+    assert.equal(passkeyRes.status, 403);
+    assert.match(passkeyRes.body.message, /original device could not be verified/i);
+
+    const packageRes = await harness.dispatch('POST', '/package', {
+      passkey: validPasskey,
+      device_id: 'phone-1',
+    });
+    assert.equal(packageRes.status, 403);
+    const joinRes = await harness.dispatch('POST', '/join', {
+      passkey: validPasskey,
+      device_id: 'phone-1',
+    });
+    assert.equal(joinRes.status, 403);
+    assert.equal(session.students[1001].approvalStatus, 'declined');
+  });
+
+  it('31b. A declined student can make a fresh request after the proctor closes and reopens the same schedule', async () => {
+    const declinedSession = harness.getSession();
+    assert.ok(declinedSession);
+    declinedSession.status = 'lobby_open';
+    await PeerExamServer.setStudentApproval(1001, 'declined');
+    assert.equal(declinedSession.students[1001].approvalStatus, 'declined');
+
+    // This is the same close operation used by the proctor UI. It clears the
+    // old roster and persisted peer session, rather than ending the schedule.
+    await PeerExamServer.closeLobby();
+    assert.equal(harness.getSession(), null);
+    assert.equal(await OfflineStore.getPeerSession<any>(), null);
+
+    // Model the fresh lobby created by PeerExamServer.start for the same
+    // schedule and room. A new lobby intentionally has no old admission row.
+    const reopenedSession = {
+      ...declinedSession,
+      examCode: 'ROOM5678',
+      status: 'lobby_open' as const,
+      openedAt: new Date().toISOString(),
+      startedAt: null,
+      endedAt: null,
+      startSeq: 0,
+      students: {},
+      tokenMap: {},
+      removedStudents: {},
+      violations: [],
+      violationSeq: 0,
+    };
+    harness.setSession(reopenedSession);
+    assert.equal(reopenedSession.scheduleId, declinedSession.scheduleId);
+    assert.equal(reopenedSession.roomId, declinedSession.roomId);
+
+    const passkeyRes = await harness.dispatch('POST', '/passkey', {
+      passkey: validPasskey,
+      device_id: 'phone-1',
+    });
+    assert.equal(passkeyRes.status, 200);
+    assert.equal(passkeyRes.body.data.classification, 'valid');
+
+    const joinRes = await harness.dispatch('POST', '/join', {
+      passkey: validPasskey,
+      device_id: 'phone-1',
+    });
+    assert.equal(joinRes.status, 200);
+    const newStudent = reopenedSession.students[1001];
+    assert.equal(newStudent.approvalStatus, 'pending');
+    assert.equal(newStudent.deviceId, 'phone-1');
+
+    const accepted = await PeerExamServer.setStudentApproval(1001, 'approved');
+    assert.equal(accepted?.students.find((student) => student.id === '1001')?.approvalStatus, 'approved');
   });
 
   it('32. A proctor can approve a retried admission and the student can enter', async () => {
@@ -1362,6 +1453,29 @@ describe('Device Transfer & Reconnection PIN Flow', () => {
     assert.equal(submittedJoin.status, 403);
     assert.equal(terminated.status, 'finished');
 
+    // A different student using the same physical phone is keyed by their own
+    // registration and must not inherit the previous student's completion.
+    const pack = await OfflineStore.getPack();
+    const secondRegistration = pack?.registrations.find((registration) => Number(registration.id) === 1002);
+    assert.ok(secondRegistration?.exam_passkey);
+    const borrowedPhonePasskey = await harness.dispatch('POST', '/passkey', {
+      passkey: secondRegistration.exam_passkey,
+      device_id: 'phone-1',
+    });
+    assert.equal(borrowedPhonePasskey.status, 200);
+    assert.equal(borrowedPhonePasskey.body.data.classification, 'valid');
+    const borrowedPhonePackage = await harness.dispatch('POST', '/package', {
+      passkey: secondRegistration.exam_passkey,
+      device_id: 'phone-1',
+    });
+    assert.equal(borrowedPhonePackage.status, 200);
+    const borrowedPhoneJoin = await harness.dispatch('POST', '/join', {
+      passkey: secondRegistration.exam_passkey,
+      device_id: 'phone-1',
+    });
+    assert.equal(borrowedPhoneJoin.status, 200);
+    assert.equal(session.students[1002].approvalStatus, 'pending');
+
     terminated.submittedAt = null;
     terminated.status = 'declined';
     terminated.approvalStatus = 'declined';
@@ -1380,6 +1494,14 @@ describe('Device Transfer & Reconnection PIN Flow', () => {
     });
     assert.equal(lateJoin.status, 409);
     assert.equal(terminated.approvalStatus, 'declined');
+
+    session.status = 'ended';
+    const closedLobbyJoin = await harness.dispatch('POST', '/join', {
+      passkey: validPasskey,
+      device_id: 'phone-1',
+    });
+    assert.equal(closedLobbyJoin.status, 409);
+    assert.match(closedLobbyJoin.body.message, /already ended/i);
   });
 
   it('35. Concurrent joins after decline produce only one pending request', async () => {

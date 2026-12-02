@@ -11,26 +11,22 @@ interface Props {
   children: ReactNode;
   fallbackTitle?: string;
   fallbackMessage?: string;
+  fallbackActionLabel?: string;
+  onError?: (error: Error, errorInfo: ErrorInfo) => void;
   onReset?: () => void;
 }
 
 interface State {
   hasError: boolean;
-  error: Error | null;
 }
 
-/**
- * Catches render-time failures and offers safe retry options and transparent
- * diagnostics without breaking application stability.
- */
 export class ErrorBoundary extends Component<Props, State> {
   public state: State = {
     hasError: false,
-    error: null,
   };
 
   public static getDerivedStateFromError(error: Error): Partial<State> {
-    return { hasError: true, error };
+    return { hasError: true };
   }
 
   public componentDidCatch(error: Error, errorInfo: ErrorInfo) {
@@ -40,15 +36,16 @@ export class ErrorBoundary extends Component<Props, State> {
       stack: error?.stack,
       componentStack: errorInfo?.componentStack,
     });
+    this.props.onError?.(error, errorInfo);
   }
 
   private handleReset = () => {
-    this.setState({ hasError: false, error: null });
+    this.setState({ hasError: false });
     this.props.onReset?.();
   };
 
   private handleGoHome = async () => {
-    this.setState({ hasError: false, error: null });
+    this.setState({ hasError: false });
     try {
       const { router } = await import('expo-router');
       router.replace('/');
@@ -69,22 +66,13 @@ export class ErrorBoundary extends Component<Props, State> {
               'The app encountered an unexpected error. Try again or return to the previous screen.'}
           </Text>
 
-          {this.state.error ? (
-            <View style={styles.errorDetailsBox}>
-              <Text style={styles.errorDetailsTitle}>Error details:</Text>
-              <Text style={styles.errorDetailsText} numberOfLines={6} selectable>
-                {this.state.error.message || String(this.state.error)}
-              </Text>
-            </View>
-          ) : null}
-
           <View style={styles.buttonRow}>
             <TouchableOpacity style={styles.secondaryButton} onPress={this.handleGoHome}>
               <Text style={styles.secondaryButtonText}>Return to Home</Text>
             </TouchableOpacity>
 
             <TouchableOpacity style={styles.button} onPress={this.handleReset}>
-              <Text style={styles.buttonText}>Try again</Text>
+              <Text style={styles.buttonText}>{this.props.fallbackActionLabel ?? 'Try again'}</Text>
             </TouchableOpacity>
           </View>
         </View>
@@ -145,29 +133,6 @@ const styles = StyleSheet.create({
     color: colors.ink,
     fontWeight: '600',
     fontSize: 14,
-  },
-  errorDetailsBox: {
-    width: '100%',
-    backgroundColor: '#FEE2E2',
-    borderWidth: 1,
-    borderColor: '#FCA5A5',
-    borderRadius: 8,
-    padding: 12,
-    marginBottom: 20,
-  },
-  errorDetailsTitle: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: '#991B1B',
-    marginBottom: 4,
-    textTransform: 'uppercase',
-    letterSpacing: 0.5,
-  },
-  errorDetailsText: {
-    fontSize: 12,
-    color: '#B91C1C',
-    lineHeight: 18,
-    fontFamily: 'Courier',
   },
 });
 

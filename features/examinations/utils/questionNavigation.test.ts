@@ -1,11 +1,16 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  clampQuestionIndex,
+  createScrollToIndexFailedHandler,
   findNextUnansweredQuestionIndex,
   measuredQuestionContentY,
   measuredQuestionScrollOffset,
   questionNumberToIndex,
+  resolveClampedJumpIndex,
+  safeScrollToIndex,
 } from './questionNavigation';
+import { resolveMeasuredJumpTarget } from './measuredQuestionJump';
 
 function makeShuffledQuestionOrder(count: number) {
   const perCategory = count / 5;
@@ -82,4 +87,103 @@ test('next unanswered question number resolves to its exact displayed position',
     assert.equal(questions[targetIndex].number, targetIndex + 1);
     console.info(`[jump-trace] count=${total} mode=next-unanswered passed=${targetIndex + 1} index=${targetIndex} displayed=${questions[targetIndex].number}`);
   }
+});
+
+test('scroll mode jumps to 1, 25, 60, and 100 land on the exact measured question', () => {
+  const questions = makeShuffledQuestionOrder(100);
+  const layouts = new Map<number, { y: number; height: number }>();
+  let runningY = 0;
+  for (const q of questions) {
+    layouts.set(q.number, { y: runningY, height: q.height });
+    runningY += q.height;
+  }
+
+  for (const num of [1, 25, 60, 100]) {
+    const index = resolveClampedJumpIndex(num, questions.length);
+    assert.equal(index, num - 1);
+    const target = resolveMeasuredJumpTarget(questions, index!, layouts);
+    assert.deepEqual(target, {
+      status: 'ready',
+      index: num - 1,
+      questionNumber: num,
+      targetY: Math.max(0, layouts.get(num)!.y - 8),
+    });
+  }
+});
+
+test('out-of-range jump indices clamp to 0..total-1 and safeScrollToIndex never throws', () => {
+  assert.equal(clampQuestionIndex(-5, 100), 0);
+  assert.equal(clampQuestionIndex(0, 100), 0);
+  assert.equal(clampQuestionIndex(150, 100), 99);
+  assert.equal(clampQuestionIndex(0, 0), null);
+  assert.equal(clampQuestionIndex(Number.NaN, 100), null);
+
+  assert.equal(resolveClampedJumpIndex(0, 100), 0);
+  assert.equal(resolveClampedJumpIndex(-10, 100), 0);
+  assert.equal(resolveClampedJumpIndex(105, 100), 99);
+  assert.equal(resolveClampedJumpIndex(1, 0), null);
+
+  const calls: Array<{ index: number; animated?: boolean }> = [];
+  assert.equal(
+    safeScrollToIndex({ scrollToIndex: (index, animated) => calls.push({ index, animated }) }, 999, 100, false),
+    true,
+  );
+  assert.deepEqual(calls, [{ index: 99, animated: false }]);
+
+  assert.equal(
+    safeScrollToIndex(
+      {
+        scrollToIndex: () => {
+          throw new Error('Invariant Violation: scrollToIndex out of range');
+        },
+      },
+      25,
+      100,
+      false,
+    ),
+    false,
+  );
+});
+
+test('onScrollToIndexFailed scrolls to estimated offset then retries scrollToIndex once without throwing', () => {
+  const events: string[] = [];
+  const scheduledCallbacks: Array<() => void> = [];
+  const handler = createScrollToIndexFailedHandler(
+    {
+      scrollToOffset: ({ offset }) => events.push(`offset:${offset}`),
+      scrollToIndex: ({ index }) => events.push(`index:${index}`),
+    },
+    100,
+    50,
+    (cb) => {
+      scheduledCallbacks.push(cb);
+      return 1;
+    },
+  );
+
+  handler({ index: 120, averageItemLength: 140 });
+  assert.deepEqual(events, [`offset:${140 * 99}`]);
+  const retry = scheduledCallbacks.shift();
+  assert.ok(retry);
+  retry();
+  assert.deepEqual(events, [`offset:${140 * 99}`, 'index:99']);
+
+  const throwingHandler = createScrollToIndexFailedHandler(
+    {
+      scrollToOffset: ({ offset }) => events.push(`throw-offset:${offset}`),
+      scrollToIndex: () => {
+        throw new Error('retry failed');
+      },
+    },
+    10,
+    50,
+    (cb) => {
+      scheduledCallbacks.push(cb);
+      return 1;
+    },
+  );
+  throwingHandler({ index: 5, averageItemLength: 100 });
+  const throwingRetry = scheduledCallbacks.shift();
+  assert.ok(throwingRetry);
+  assert.doesNotThrow(throwingRetry);
 });

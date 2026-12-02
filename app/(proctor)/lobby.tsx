@@ -24,6 +24,7 @@ import { useLobby } from '@/features/lobby/hooks/useLobby';
 import { LobbyRepository } from '@/features/lobby/repositories/LobbyRepository';
 import { QUERY_KEYS } from '@/shared/constants';
 import { PeerExamServer } from '@/features/examinations/services/peerExamServer';
+import { resolveHeartbeatMonitoringStatus } from '@/features/monitoring/services/studentHeartbeatStatus';
 import { EmergencyReportSync } from '@/features/examinations/services/emergencyReportSync';
 import { ExamSecurityService } from '@/features/examinations/services/ExamSecurityService';
 import { OfflineStore } from '@/features/synchronization/services/offlineStore';
@@ -949,13 +950,28 @@ function ProctorLobbyContent() {
   // React requires hooks to run the same number of times on every render.
   // These were originally placed AFTER `if (!ready) return` — that caused
   // "Rendered more hooks than during previous render" crash → blank screen.
+  const [monitoringNow, setMonitoringNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setMonitoringNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+
   const studentsList = useMemo(
     () => {
       const list = Array.isArray(lobby?.students) ? lobby!.students : [];
-      return sortStudentsAlphabetical(list);
+      return sortStudentsAlphabetical(
+        list.map((student) => ({
+          ...student,
+          status: resolveHeartbeatMonitoringStatus(
+            student.status,
+            student.lastActivityAt,
+            monitoringNow,
+          ),
+        })),
+      );
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [lobby?.students],
+    [lobby?.students, monitoringNow],
   );
   const waitingStudents = useMemo(
     () =>
@@ -1306,6 +1322,10 @@ function ProctorLobbyContent() {
   const roomLabel = cleanRoomLabel;
 
   const activeSchedule = lobby.schedule || selectedSchedule;
+  const liveSelectedStudent = selected
+    ? studentsList.find((student) => student.id === selected.id) ?? selected
+    : null;
+  const liveSelectedStatus = liveSelectedStudent?.status;
   const examDate = formatScheduleDate(
     activeSchedule?.examinationDate ||
     activeSchedule?.examinationDateIso ||
@@ -2427,7 +2447,7 @@ function ProctorLobbyContent() {
                   </Text>
                 </View>
               ) : (
-                <StatusChip status={selected.status} />
+                <StatusChip status={liveSelectedStatus ?? selected.status} />
               )}
               <DetailRow label="Examination Set" value={selected.examSet || 'Set 1'} />
               <DetailRow label="Applicant ID" value={selected.studentId || selected.applicantCode || '—'} />
@@ -2448,23 +2468,22 @@ function ProctorLobbyContent() {
               <DetailRow
                 label="Current Status"
                 value={
-                  selected.status === 'taking_exam'
+                  liveSelectedStatus === 'taking_exam'
                     ? 'Taking'
-                    : selected.status === 'disconnected'
+                    : liveSelectedStatus === 'disconnected'
                       ? 'Disconnected'
-                      : selected.status === 'finished'
+                      : liveSelectedStatus === 'finished'
                         ? 'Submitted'
-                        : selected.status.replace('_', ' ')
+                        : (liveSelectedStatus ?? selected.status).replace('_', ' ')
                 }
               />
               <DetailRow label="Time Connected" value={formatTime(selected.joinedAt)} />
               <DetailRow label="Time Started" value={formatTime(selected.startedAt)} />
               <DetailRow label="Last Activity" value={formatTime(selected.lastActivityAt)} />
               {(() => {
-                const liveStudent = studentsList.find((candidate) => candidate.id === selected.id) ?? selected;
                 const limit = lobby.violationLimit ?? DEFAULT_MAX_VIOLATIONS;
-                const count = liveStudent.violationCount ?? 0;
-                const termination = liveStudent.terminationReason;
+                const count = liveSelectedStudent?.violationCount ?? 0;
+                const termination = liveSelectedStudent?.terminationReason;
                 return (
                   <>
                     <DetailRow label="Violations" value={`${count}/${limit}`} />
@@ -2475,7 +2494,7 @@ function ProctorLobbyContent() {
                 );
               })()}
 
-              {selected.status === 'disconnected' ? (
+              {liveSelectedStatus === 'disconnected' ? (
                 <View style={[styles.reconnectBox, { backgroundColor: isDark ? '#2A1818' : themeColors.accentMuted }]}>
                   <Text style={[styles.reconnectLabel, { color: themeColors.textMuted }]}>Reconnect PIN (tell the student)</Text>
                   <Text style={[styles.reconnectCode, { color: themeColors.accent }]}>
@@ -2500,7 +2519,7 @@ function ProctorLobbyContent() {
                       ? 'Absent'
                       : 'Not Arrived'}
                 />
-                {selected.status === 'disconnected' ? (
+                {liveSelectedStatus === 'disconnected' ? (
                   <Button
                     title="Issue new reconnect PIN"
                     fullWidth
@@ -2523,7 +2542,7 @@ function ProctorLobbyContent() {
                     }}
                   />
                 ) : null}
-                {selected.status === 'warning' ? (
+                {liveSelectedStatus === 'warning' ? (
                   <Button
                     title="Continue Exam"
                     fullWidth
@@ -2570,7 +2589,7 @@ function ProctorLobbyContent() {
                   </>
                 ) : null}
                 {selected.approvalStatus === 'approved' &&
-                selected.status !== 'finished' &&
+                liveSelectedStatus !== 'finished' &&
                 !selected.submittedAt ? (
                   <Button
                     title="Transfer to new phone"
@@ -2579,7 +2598,7 @@ function ProctorLobbyContent() {
                     onPress={() => handleInitiateTransfer(selected)}
                   />
                 ) : null}
-                  {(selected.status === 'waiting' || selected.status === 'connected' || selected.status === 'disconnected') ? (
+                  {(liveSelectedStatus === 'waiting' || liveSelectedStatus === 'connected' || liveSelectedStatus === 'disconnected') ? (
                     <Button
                       title="Remove from Lobby"
                       variant="danger"
@@ -2616,9 +2635,9 @@ function ProctorLobbyContent() {
                       }}
                     />
                   ) : null}
-                {selected.status === 'warning' ||
-                selected.status === 'taking_exam' ||
-                selected.status === 'disconnected' ? (
+                {liveSelectedStatus === 'warning' ||
+                liveSelectedStatus === 'taking_exam' ||
+                liveSelectedStatus === 'disconnected' ? (
                   <Button
                     title="Terminate Examination"
                     variant="danger"
