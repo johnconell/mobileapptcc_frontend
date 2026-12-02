@@ -281,16 +281,22 @@ function QuestionNavigatorSheetComponent({
   }, [visible, sheetTranslateY, windowHeight]);
 
   const closeWithAnimation = useCallback((afterClose?: () => void) => {
+    const closeStartedAt = Date.now();
+    if (__DEV__) console.info('[JUMP-DEBUG] sheet close started', { visible, durationMs: 180, hasJumpCallback: Boolean(afterClose), at: closeStartedAt });
     Animated.timing(sheetTranslateY, {
       toValue: windowHeight,
       duration: 180,
       useNativeDriver: true,
     }).start(({ finished }) => {
+      if (__DEV__) console.info('[JUMP-DEBUG] sheet close completed', { finished, elapsedMs: Date.now() - closeStartedAt, hasJumpCallback: Boolean(afterClose), at: Date.now() });
       if (!finished) return;
       onClose();
-      if (afterClose) InteractionManager.runAfterInteractions(afterClose);
+      if (afterClose) InteractionManager.runAfterInteractions(() => {
+        if (__DEV__) console.info('[JUMP-DEBUG] post-close interaction callback', { elapsedMs: Date.now() - closeStartedAt, at: Date.now() });
+        afterClose();
+      });
     });
-  }, [onClose, sheetTranslateY, windowHeight]);
+  }, [onClose, sheetTranslateY, visible, windowHeight]);
 
   useEffect(() => {
     if (!visible) return;

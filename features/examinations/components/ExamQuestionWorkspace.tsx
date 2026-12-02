@@ -125,9 +125,24 @@ export const ExamQuestionWorkspace = forwardRef<ExamQuestionWorkspaceHandle, Exa
     }, []);
 
     const performMeasuredJump = useCallback((index: number) => {
+      const startedAt = Date.now();
       const clamped = clampQuestionIndex(index, questions.length);
-      if (clamped === null) return false;
+      if (clamped === null) {
+        if (__DEV__) console.info('[JUMP-DEBUG] rejected target', { index, total: questions.length, at: startedAt });
+        return false;
+      }
       const target = resolveMeasuredJumpTarget(questions, clamped, positionsRef.current);
+      if (__DEV__) console.info('[JUMP-DEBUG] resolve target', {
+        index: clamped,
+        total: questions.length,
+        status: target?.status ?? 'missing',
+        layoutReadyCount: positionsRef.current.size,
+        targetLayout: target ? { ...positionsRef.current.get(target.questionNumber), targetY: target.status === 'ready' ? target.targetY : null } : null,
+        contentHeight: contentHeightRef.current,
+        viewportHeight: viewportHeightRef.current,
+        scrollRefReady: Boolean(scrollRef.current),
+        elapsedMs: Date.now() - startedAt,
+      });
       if (!target || target.status !== 'ready' || !scrollRef.current) return false;
       const number = target.questionNumber;
       const targetOffset = target.targetY;
@@ -138,9 +153,11 @@ export const ExamQuestionWorkspace = forwardRef<ExamQuestionWorkspaceHandle, Exa
       try {
         scrollRef.current.scrollTo({ y: targetOffset, animated: false });
       } catch {
+        if (__DEV__) console.error('[JUMP-DEBUG] scrollTo threw', { index: clamped, total: questions.length, targetOffset, elapsedMs: Date.now() - startedAt });
         programmaticTargetRef.current = null;
         return false;
       }
+      if (__DEV__) console.info('[JUMP-DEBUG] scrollTo issued', { index: clamped, total: questions.length, targetOffset, elapsedMs: Date.now() - startedAt });
       finishHighlight(clamped);
 
       const verify = (attempt: number) => {
@@ -150,6 +167,7 @@ export const ExamQuestionWorkspace = forwardRef<ExamQuestionWorkspaceHandle, Exa
           const maxOffset = Math.max(0, contentHeightRef.current - viewportHeightRef.current);
           const expectedOffset = Math.min(targetOffset, maxOffset);
           const actual = scrollOffsetRef.current;
+          if (__DEV__) console.info('[JUMP-DEBUG] verify', { index: clamped, total: questions.length, attempt, expectedOffset, actualOffset: actual, contentHeight: contentHeightRef.current, viewportHeight: viewportHeightRef.current, elapsedMs: Date.now() - startedAt });
           setJumpDebug((state) => state?.questionNumber === number ? { ...state, after: actual } : state);
           if (Math.abs(actual - expectedOffset) <= 8) {
             programmaticTargetRef.current = null;
@@ -182,9 +200,10 @@ export const ExamQuestionWorkspace = forwardRef<ExamQuestionWorkspaceHandle, Exa
       const height = event.nativeEvent.layout.height;
       const number = question.number ?? index + 1;
       positionsRef.current.set(number, { y, height });
+      if (__DEV__) console.info('[JUMP-DEBUG] question layout', { index, questionNumber: number, total: questions.length, y, height, layoutReadyCount: positionsRef.current.size, contentHeight: contentHeightRef.current, viewportHeight: viewportHeightRef.current, at: Date.now() });
       setLayoutsReadyCount(positionsRef.current.size);
       if (pendingTargetRef.current === index) performMeasuredJump(index);
-    }, [performMeasuredJump]);
+    }, [performMeasuredJump, questions.length]);
 
     const handleScroll = useCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => {
       const offset = event.nativeEvent.contentOffset.y;
@@ -221,6 +240,7 @@ export const ExamQuestionWorkspace = forwardRef<ExamQuestionWorkspaceHandle, Exa
     useImperativeHandle(forwardedRef, () => ({
       scrollToIndex: (index, animated = false) => {
         const target = clampQuestionIndex(index, questions.length);
+        if (__DEV__) console.info('[JUMP-DEBUG] workspace request', { index, clampedIndex: target, total: questions.length, mode: singleMode ? 'one_at_a_time' : 'scroll', layoutReadyCount: positionsRef.current.size, contentHeight: contentHeightRef.current, viewportHeight: viewportHeightRef.current, scrollRefReady: Boolean(scrollRef.current), at: Date.now() });
         if (target === null) return;
         if (singleMode) {
           showDebug({ questionNumber: (questions[target]?.number ?? target + 1), mode: 'one', refReady: Boolean(listRef.current), measured: false, targetY: null, before: scrollOffsetRef.current });
