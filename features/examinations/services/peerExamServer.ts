@@ -520,6 +520,31 @@ function notify() {
   });
 }
 
+const HEARTBEAT_NOTIFY_THROTTLE_MS = 1200;
+let lastHeartbeatNotifyAt = 0;
+let heartbeatNotifyTimer: ReturnType<typeof setTimeout> | null = null;
+
+function notifyHeartbeatThrottled() {
+  const now = Date.now();
+  const elapsed = now - lastHeartbeatNotifyAt;
+  if (elapsed >= HEARTBEAT_NOTIFY_THROTTLE_MS) {
+    if (heartbeatNotifyTimer) {
+      clearTimeout(heartbeatNotifyTimer);
+      heartbeatNotifyTimer = null;
+    }
+    lastHeartbeatNotifyAt = now;
+    notify();
+    return;
+  }
+  if (!heartbeatNotifyTimer) {
+    heartbeatNotifyTimer = setTimeout(() => {
+      heartbeatNotifyTimer = null;
+      lastHeartbeatNotifyAt = Date.now();
+      notify();
+    }, HEARTBEAT_NOTIFY_THROTTLE_MS - elapsed);
+  }
+}
+
 function updatePeerListenerStatus(event: { status: string; message?: string }): void {
   const next: PeerListenerState =
     event.status === 'STARTED' || event.status === 'RESUMED'
@@ -2762,13 +2787,15 @@ function registerRoutes(mod: HttpServerModule) {
     const rawMessage = body.message;
     const rawAttemptRef = body.attempt_ref;
     const rawDeviceId = body.device_id;
+    const rawOccurredAt = body.occurred_at;
     const validTypes = COUNTED_VIOLATION_TYPES;
     if (
       !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(clientEventId) ||
       !validTypes.has(type) ||
       (rawMessage != null && (typeof rawMessage !== 'string' || rawMessage.length > 500)) ||
       (rawAttemptRef != null && (typeof rawAttemptRef !== 'string' || !/^[0-9a-f]{64}$/i.test(rawAttemptRef))) ||
-      (rawDeviceId != null && (typeof rawDeviceId !== 'string' || rawDeviceId.length > 120))
+      (rawDeviceId != null && (typeof rawDeviceId !== 'string' || rawDeviceId.length > 120)) ||
+      (rawOccurredAt != null && (typeof rawOccurredAt !== 'string' || !Number.isFinite(Date.parse(rawOccurredAt))))
     ) {
       return fail(422, 'Invalid security incident data.');
     }
@@ -2776,6 +2803,7 @@ function registerRoutes(mod: HttpServerModule) {
     const providedDeviceId = typeof rawDeviceId === 'string' ? rawDeviceId.trim() : '';
     const attemptRef = typeof rawAttemptRef === 'string' ? rawAttemptRef.toLowerCase() : null;
     const message = typeof rawMessage === 'string' ? rawMessage.slice(0, 500) || null : null;
+    const occurredAt = typeof rawOccurredAt === 'string' ? new Date(rawOccurredAt).toISOString() : new Date().toISOString();
     const existing = session.violations.find((violation) => violation.clientEventId === clientEventId);
     if (existing) {
       if (
@@ -2812,7 +2840,7 @@ function registerRoutes(mod: HttpServerModule) {
       attemptRef,
       deviceId: providedDeviceId || student.deviceId || null,
       violationCount,
-      occurredAt: new Date().toISOString(),
+      occurredAt,
     };
     student.violationCount = violationCount;
     student.lastActivityAt = violation.occurredAt;
@@ -2881,14 +2909,32 @@ function registerRoutes(mod: HttpServerModule) {
     }
     const heartbeatNow = new Date().toISOString();
     // A valid heartbeat from the original device is enough to resume the
-    // persisted attempt after a LAN flap. A reconnect PIN is still required
-    // for a new/unknown device or an explicitly gated reconnect flow.
+    // persisted attempt after a LAN flap. Never restore or overwrite terminal/
+    // protected statuses (terminated, declined, removed, transferred, finished).
+    const isProtectedStatus =
+      student.status === 'terminated' ||
+      student.status === 'declined' ||
+      student.status === 'finished' ||
+      student.approvalStatus === 'declined' ||
+      Boolean(student.submittedAt) ||
+      Boolean(student.submissionConfirmed) ||
+      Boolean(student.transferGrant?.used);
+    const deviceMatches =
+      !providedDeviceId || !student.deviceId || providedDeviceId === student.deviceId;
+    const canRestoreInLobby =
+      !isProtectedStatus &&
+      session.status === 'lobby_open' &&
+      student.status === 'disconnected' &&
+      deviceMatches;
     const canAutoResume =
+      !isProtectedStatus &&
       session.status === 'in_progress' &&
       student.status === 'disconnected' &&
       (student.approvalStatus ?? 'approved') === 'approved' &&
-      (!providedDeviceId || !student.deviceId || providedDeviceId === student.deviceId);
-    if (canAutoResume) {
+      deviceMatches;
+    if (canRestoreInLobby) {
+      student.status = 'waiting';
+    } else if (canAutoResume) {
       student.status = 'taking_exam';
     }
     student.lastActivityAt = heartbeatNow;
@@ -2902,7 +2948,8 @@ function registerRoutes(mod: HttpServerModule) {
       : Boolean(student.moduleReady);
     const nextReady = nextModule && nextHash && nextPercent >= 100;
 
-    let changed = canAutoResume ||
+    let changed = canRestoreInLobby ||
+      canAutoResume ||
       student.downloadPercent !== nextPercent ||
       student.hashVerified !== nextHash ||
       student.moduleReady !== nextModule ||
@@ -2924,10 +2971,12 @@ function registerRoutes(mod: HttpServerModule) {
       }
     }
 
+    invalidateSnapshot();
     if (changed) {
-      invalidateSnapshot();
       await persist();
       notify();
+    } else {
+      notifyHeartbeatThrottled();
     }
 
     const serverNow = new Date().toISOString();
