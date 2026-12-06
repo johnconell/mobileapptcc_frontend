@@ -1,16 +1,24 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { MutableRefObject } from 'react';
-import { AppState, Platform } from 'react-native';
+import { AppState, Platform, ToastAndroid } from 'react-native';
 import * as Network from 'expo-network';
-import { ExamSecurityService, isPinned } from '@/features/examinations/services/ExamSecurityService';
+import {
+  consumeExpectedUnpin,
+  ExamSecurityService,
+  isPinned,
+} from '@/features/examinations/services/ExamSecurityService';
 import { ExamLifecycle } from '@/features/examinations/services/examLifecycle';
 import { SecurityRepository } from '@/features/examinations/repositories/SecurityRepository';
 import { useKioskMode } from '@/features/examinations/hooks/useKioskMode';
 import { useViolationMonitor } from '@/features/monitoring/hooks/useViolationMonitor';
-import { canRecordExitAttempt } from '@/features/examinations/services/unpinnedViolation';
+import {
+  BACKGROUND_EXIT_GRACE_MS,
+  canRecordExitAttempt,
+  shouldIgnoreBlockedBackPress,
+  VIOLATION_DEDUPE_WINDOW_MS,
+} from '@/features/examinations/services/unpinnedViolation';
 import {
   clampViolationLimit,
-  formatViolationCounter,
   shouldAutoSubmitForViolation,
 } from '@/shared/utils/violationLimit';
 import type { ExamSecurityCapabilities } from '@/shared/types';
@@ -23,12 +31,13 @@ interface UseExamSecurityOptions {
   onMaxViolations?: () => void;
   isEndingExamRef?: MutableRefObject<boolean>;
   unpinnedWarningVisibleRef?: MutableRefObject<boolean>;
+  lastViolationRecordedAtRef?: MutableRefObject<number>;
   /** Optional: open submit confirmation from the security overlay */
   onRequestSubmit?: () => void;
 }
 
 const LEAVE_MESSAGE = 'Remain in the examination. Leaving the app may be detected and reported.';
-const EXIT_EVENT_DEDUPE_MS = 1000;
+const BACK_HINT_THROTTLE_MS = 2000;
 
 /**
  * Orchestrates best-effort exam restrictions and records detected security events.
@@ -40,6 +49,7 @@ export function useExamSecurity(options: UseExamSecurityOptions) {
     onRequestSubmit,
     isEndingExamRef,
     unpinnedWarningVisibleRef,
+    lastViolationRecordedAtRef: externalLastViolationAtRef,
   } = options;
 
   const [paused, setPaused] = useState(false);
@@ -52,7 +62,10 @@ export function useExamSecurity(options: UseExamSecurityOptions) {
   const pausedRef = useRef(false);
   const warningVisibleRef = useRef(false);
   const exitInFlightRef = useRef(false);
-  const lastExitRecordedAtRef = useRef(0);
+  const localLastExitRecordedAtRef = useRef(0);
+  const lastViolationAtRef = externalLastViolationAtRef ?? localLastExitRecordedAtRef;
+  const lastBackHintAtRef = useRef(0);
+  const backgroundGraceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const incidentMonitor = useViolationMonitor({
     enabled,
     sessionId: options.sessionId,
@@ -87,6 +100,7 @@ export function useExamSecurity(options: UseExamSecurityOptions) {
   }, [paused]);
 
   const handleExitAttempt = useCallback(() => {
+    const now = Date.now();
     if (
       !canRecordExitAttempt({
         enabled,
@@ -97,23 +111,19 @@ export function useExamSecurity(options: UseExamSecurityOptions) {
         maxViolationsHandled: maxViolationsHandledRef.current,
         warningActive:
           warningVisibleRef.current || pausedRef.current || Boolean(unpinnedWarningVisibleRef?.current),
-        now: Date.now(),
+        now,
         suppressUntil: suppressUntilRef.current,
-        lastExitRecordedAt: lastExitRecordedAtRef.current,
-        dedupeMs: EXIT_EVENT_DEDUPE_MS,
+        lastExitRecordedAt: lastViolationAtRef.current,
+        dedupeMs: VIOLATION_DEDUPE_WINDOW_MS,
       })
     ) {
       return;
     }
 
     exitInFlightRef.current = true;
+    lastViolationAtRef.current = now;
     void (async () => {
       try {
-        // Let the pin-state transition own this action if the app is already
-        // unpinned; otherwise leaving the app and unpinning would double count.
-        if (Platform.OS === 'android' && !(await isPinned().catch(() => false))) return;
-
-        lastExitRecordedAtRef.current = Date.now();
         const result = await recordViolation(
           'EXIT_EXAMINATION',
           'The examinee left the examination app.',
@@ -142,7 +152,29 @@ export function useExamSecurity(options: UseExamSecurityOptions) {
         exitInFlightRef.current = false;
       }
     })();
-  }, [enabled, isEndingExamRef, onMaxViolations, recordViolation]);
+  }, [enabled, isEndingExamRef, lastViolationAtRef, onMaxViolations, recordViolation, unpinnedWarningVisibleRef]);
+
+  const handleBackAttempt = useCallback(() => {
+    if (!enabled || isEndingExamRef?.current || ExamLifecycle.peek().status !== 'ACTIVE') return;
+    void (async () => {
+      const pinned = Platform.OS === 'android'
+        ? await isPinned().catch(() => false)
+        : true;
+      if (shouldIgnoreBlockedBackPress(AppState.currentState, pinned)) {
+        if (Platform.OS === 'android') {
+          const now = Date.now();
+          if (now - lastBackHintAtRef.current >= BACK_HINT_THROTTLE_MS) {
+            lastBackHintAtRef.current = now;
+            ToastAndroid.show('Back is disabled during the exam', ToastAndroid.SHORT);
+          }
+        }
+        return;
+      }
+      // Only record if the app is no longer active/pinned and no expected unpin is in flight.
+      if (Platform.OS === 'android' && consumeExpectedUnpin()) return;
+      handleExitAttempt();
+    })();
+  }, [enabled, handleExitAttempt, isEndingExamRef]);
 
   const handleReturnToExam = useCallback(() => {
     if (pausedRef.current) {
@@ -154,7 +186,7 @@ export function useExamSecurity(options: UseExamSecurityOptions) {
   useKioskMode({
     enabled,
     onBackAttempt: () => {
-      handleExitAttempt();
+      handleBackAttempt();
     },
   });
 
@@ -202,28 +234,56 @@ export function useExamSecurity(options: UseExamSecurityOptions) {
       armedRef.current = true;
     });
 
+    const clearBackgroundGrace = () => {
+      if (backgroundGraceTimerRef.current) {
+        clearTimeout(backgroundGraceTimerRef.current);
+        backgroundGraceTimerRef.current = null;
+      }
+    };
+
     const appStateSub = AppState.addEventListener('change', (state) => {
       if (state === 'active') {
+        clearBackgroundGrace();
         handleReturnToExam();
         return;
       }
 
-      // 'inactive' / 'background' changes are caused by our own UI (Jump to
-      // Question sheet, Settings popup, submit-confirm modal), keyboard,
-      // permission/system dialogs, or OS-level app switching. None of these
-      // are a deliberate student exit, so they must NOT record a violation.
-      // The only deliberate exit path is the Android hardware back button
-      // (handled by useKioskMode onBackAttempt → handleExitAttempt) and the
-      // UNPINNED transition (handled by useUnpinnedViolationMonitor).
-      return;
+      // Transient 'inactive' states (system gesture hint, notification shade,
+      // keyboard, dialogs) must never count as a violation.
+      if (state !== 'background') {
+        return;
+      }
+
+      if (!backgroundGraceTimerRef.current) {
+        backgroundGraceTimerRef.current = setTimeout(() => {
+          backgroundGraceTimerRef.current = null;
+          void (async () => {
+            if (
+              cancelled ||
+              !enabled ||
+              isEndingExamRef?.current ||
+              ExamLifecycle.peek().status !== 'ACTIVE' ||
+              AppState.currentState !== 'background'
+            ) {
+              return;
+            }
+            if (Platform.OS === 'android') {
+              const pinned = await isPinned().catch(() => false);
+              if (pinned || consumeExpectedUnpin()) return;
+            }
+            handleExitAttempt();
+          })();
+        }, BACKGROUND_EXIT_GRACE_MS);
+      }
     });
 
     return () => {
       cancelled = true;
       armedRef.current = false;
+      clearBackgroundGrace();
       appStateSub.remove();
     };
-  }, [enabled, handleExitAttempt, handleReturnToExam]);
+  }, [enabled, handleExitAttempt, handleReturnToExam, isEndingExamRef]);
 
   const acknowledgeWarning = useCallback(() => {
     warningVisibleRef.current = false;
@@ -231,8 +291,8 @@ export function useExamSecurity(options: UseExamSecurityOptions) {
     setWarningVisible(false);
     setPaused(false);
     suppressUntilRef.current = Date.now() + 1000;
-    lastExitRecordedAtRef.current = Date.now();
-  }, []);
+    lastViolationAtRef.current = Date.now();
+  }, [lastViolationAtRef]);
 
   const requestSubmitFromWarning = useCallback(() => {
     warningVisibleRef.current = false;
@@ -252,6 +312,7 @@ export function useExamSecurity(options: UseExamSecurityOptions) {
     latestViolation: incidentMonitor.latestViolation,
     acknowledgeWarning,
     requestSubmitFromWarning,
+    triggerInAppExitViolation: handleExitAttempt,
     recordViolation,
     syncViolationCount,
     setViolationCount: incidentMonitor.setViolationCount,

@@ -1,17 +1,27 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { MutableRefObject } from 'react';
-import { Platform } from 'react-native';
+import { AppState, Platform } from 'react-native';
 import { ExamLifecycle } from '@/features/examinations/services/examLifecycle';
-import { isPinned, pin } from '@/features/examinations/services/ExamSecurityService';
 import {
+  addPinStateListener,
+  consumeExpectedUnpin,
+  consumeWifiRecoveryReturn,
+  isPinned,
+  pin,
+  WIFI_RECOVERY_RETURN_LIMIT_MS,
+} from '@/features/examinations/services/ExamSecurityService';
+import {
+  canRecordSharedViolation,
   dispatchViolationLimitAction,
   initialPinMonitorState,
   observePinState,
+  shouldSuppressUnpin,
 } from '@/features/examinations/services/unpinnedViolation';
 import type { SecurityViolationType } from '@/shared/types';
 
-const PIN_POLL_MS = 1000;
 const PIN_CONFIRM_TIMEOUT_MS = 5000;
+const APP_REPIN_GRACE_MS = 1500;
+const PIN_STATE_FALLBACK_POLL_MS = 1000;
 
 type ViolationRecord = {
   violationCount: number;
@@ -21,11 +31,11 @@ type ViolationRecord = {
 interface UseUnpinnedViolationMonitorOptions {
   enabled: boolean;
   pinConfirmed: boolean;
-  recoveryReleaseAuthorized?: boolean;
   isEndingExamRef: MutableRefObject<boolean>;
   violationCount: number;
   maxViolations: number;
   warningOpenRef: MutableRefObject<boolean>;
+  lastViolationRecordedAtRef?: MutableRefObject<number>;
   recordViolation: (
     type: SecurityViolationType,
     message?: string,
@@ -43,7 +53,80 @@ export function useUnpinnedViolationMonitor(options: UseUnpinnedViolationMonitor
   const pinStateRef = useRef(initialPinMonitorState());
   const currentPinnedRef = useRef(false);
   const optionsRef = useRef(options);
+  const appRepinGraceUntilRef = useRef(0);
+  const recordingRef = useRef(false);
+  const localLastViolationAtRef = useRef(0);
+  const wifiRecoveryUnpinAuthorizedRef = useRef(false);
+  const wifiRecoveryReturnCheckRef = useRef<Promise<{ found: boolean; exceededLimit: boolean }> | null>(null);
   optionsRef.current = options;
+
+  const recordUnpinViolation = useCallback(async (message?: string) => {
+    const currentOptions = optionsRef.current;
+    const sharedLastViolationRef = currentOptions.lastViolationRecordedAtRef ?? localLastViolationAtRef;
+    const now = Date.now();
+    if (
+      !currentOptions.enabled ||
+      currentOptions.isEndingExamRef.current ||
+      ExamLifecycle.peek().status !== 'ACTIVE' ||
+      recordingRef.current ||
+      currentOptions.warningOpenRef.current ||
+      !canRecordSharedViolation(now, sharedLastViolationRef.current)
+    ) return null;
+
+    recordingRef.current = true;
+    currentOptions.warningOpenRef.current = true;
+    sharedLastViolationRef.current = now;
+    try {
+      const result = await currentOptions.recordViolation(
+        'UNPINNED',
+        message ?? 'The examinee unpinned the app during the examination.',
+      );
+      const latestOptions = optionsRef.current;
+      if (!result || latestOptions.isEndingExamRef.current) {
+        latestOptions.warningOpenRef.current = false;
+        return result;
+      }
+      const count = result.violationCount;
+      const limit = result.maxViolations;
+      dispatchViolationLimitAction(count, limit, {
+        showWarning: () => {
+          setWarningCount(count);
+          setWarningMax(limit);
+          setViolationMessage('Your phone was unpinned. This was recorded and will be sent to your proctor when connected.');
+          setPinError(null);
+          setWarningOpen(true);
+        },
+        forceSubmit: () => {
+          latestOptions.warningOpenRef.current = false;
+          setWarningOpen(false);
+          latestOptions.isEndingExamRef.current = true;
+          latestOptions.onForceSubmit();
+        },
+      });
+      return result;
+    } finally {
+      recordingRef.current = false;
+    }
+  }, []);
+
+  const checkWifiRecoveryReturn = useCallback(async () => {
+    if (wifiRecoveryReturnCheckRef.current) return wifiRecoveryReturnCheckRef.current;
+    const operation = consumeWifiRecoveryReturn().then(async (result) => {
+      if (result.found) wifiRecoveryUnpinAuthorizedRef.current = true;
+      if (result.exceededLimit) {
+        await recordUnpinViolation(
+          `The student did not return from Wi-Fi settings within ${WIFI_RECOVERY_RETURN_LIMIT_MS / 1000} seconds.`,
+        );
+      }
+      return result;
+    });
+    wifiRecoveryReturnCheckRef.current = operation;
+    try {
+      return await operation;
+    } finally {
+      if (wifiRecoveryReturnCheckRef.current === operation) wifiRecoveryReturnCheckRef.current = null;
+    }
+  }, [recordUnpinViolation]);
 
   useEffect(() => {
     if (Platform.OS !== 'android') {
@@ -52,7 +135,7 @@ export function useUnpinnedViolationMonitor(options: UseUnpinnedViolationMonitor
       return;
     }
 
-    if (!options.enabled || !options.pinConfirmed) {
+    if (!options.enabled) {
       options.warningOpenRef.current = false;
       pinStateRef.current = initialPinMonitorState();
       currentPinnedRef.current = false;
@@ -60,77 +143,89 @@ export function useUnpinnedViolationMonitor(options: UseUnpinnedViolationMonitor
     }
 
     let disposed = false;
-    let inFlight = false;
+    const appState = AppState.addEventListener('change', (state) => {
+      if (state === 'active') void checkWifiRecoveryReturn();
+    });
+    void checkWifiRecoveryReturn();
+
+    if (!options.pinConfirmed) {
+      pinStateRef.current = initialPinMonitorState();
+      currentPinnedRef.current = false;
+      return () => {
+        disposed = true;
+        appState.remove();
+      };
+    }
+
     pinStateRef.current = initialPinMonitorState(true);
     currentPinnedRef.current = true;
-
-    const poll = async () => {
-      if (disposed || inFlight || optionsRef.current.isEndingExamRef.current) return;
-      if (ExamLifecycle.peek().status !== 'ACTIVE') {
-        pinStateRef.current = initialPinMonitorState();
+    const handlePinState = (event: { pinned: boolean; initial?: boolean }) => {
+      void (async () => {
+      if (disposed) return;
+      let expectedReason = !event.pinned ? consumeExpectedUnpin() : null;
+      if (!event.pinned && !expectedReason && event.initial) {
+        const wifiRecovery = await checkWifiRecoveryReturn();
+        if (wifiRecovery.found || wifiRecoveryUnpinAuthorizedRef.current) {
+          expectedReason = 'wifi_recovery';
+          wifiRecoveryUnpinAuthorizedRef.current = false;
+        }
+      }
+      if (disposed) return;
+      if (event.pinned) wifiRecoveryUnpinAuthorizedRef.current = false;
+      currentPinnedRef.current = event.pinned;
+      if (event.initial) {
+        const currentOptions = optionsRef.current;
+        pinStateRef.current = initialPinMonitorState(currentOptions.pinConfirmed);
+        if (event.pinned) return;
+      }
+      const currentOptions = optionsRef.current;
+      if (
+        shouldSuppressUnpin(Boolean(expectedReason), Date.now(), appRepinGraceUntilRef.current) ||
+        recordingRef.current
+      ) {
+        pinStateRef.current = event.pinned
+          ? initialPinMonitorState(true)
+          : { armed: pinStateRef.current.armed, wasPinned: false };
         return;
       }
-
-      inFlight = true;
-      try {
-        const pinned = await isPinned().catch(() => false);
-        if (disposed) return;
-        currentPinnedRef.current = pinned;
-
-        const currentOptions = optionsRef.current;
-        if (currentOptions.recoveryReleaseAuthorized) {
-          pinStateRef.current = initialPinMonitorState();
-          return;
-        }
-        const transition = observePinState(pinStateRef.current, {
-          active: ExamLifecycle.peek().status === 'ACTIVE',
-          isEndingExam: currentOptions.isEndingExamRef.current,
-          isPinned: pinned,
-          warningOpen: currentOptions.warningOpenRef.current,
-        });
-        pinStateRef.current = transition.state;
-        if (!transition.unpinned || currentOptions.isEndingExamRef.current) return;
-
-        currentOptions.warningOpenRef.current = true;
-        const result = await currentOptions.recordViolation(
-          'UNPINNED',
-          'The examinee unpinned the app during the examination.',
-        );
-        if (disposed || currentOptions.isEndingExamRef.current) return;
-
-        const count = result?.violationCount ?? currentOptions.violationCount + 1;
-        const limit = result?.maxViolations ?? currentOptions.maxViolations;
-        dispatchViolationLimitAction(count, limit, {
-          showWarning: () => {
-            setWarningCount(count);
-            setWarningMax(limit);
-            setViolationMessage('Your phone was unpinned. This was recorded and sent to your proctor.');
-            setPinError(null);
-            setWarningOpen(true);
-          },
-          forceSubmit: () => {
-            currentOptions.warningOpenRef.current = false;
-            setWarningOpen(false);
-            currentOptions.isEndingExamRef.current = true;
-            currentOptions.onForceSubmit();
-          },
-        });
-      } finally {
-        inFlight = false;
+      if (ExamLifecycle.peek().status !== 'ACTIVE') {
+        pinStateRef.current = initialPinMonitorState(event.pinned);
+        return;
       }
+      const transition = observePinState(pinStateRef.current, {
+        active: true,
+        isEndingExam: currentOptions.isEndingExamRef.current,
+        isPinned: event.pinned,
+        warningOpen: currentOptions.warningOpenRef.current,
+      });
+      pinStateRef.current = transition.state;
+      if (!transition.unpinned || currentOptions.isEndingExamRef.current) return;
+      void recordUnpinViolation();
+      })();
     };
-
-    void poll();
-    const timer = setInterval(() => void poll(), PIN_POLL_MS);
+    const listener = addPinStateListener(handlePinState);
+    // Older native builds or devices without the monitoring bridge still expose
+    // isPinned(). Keep a low-frequency fallback so an unpin cannot go unnoticed.
+    const fallbackTimer = listener
+      ? null
+      : setInterval(() => {
+          if (disposed || recordingRef.current || optionsRef.current.isEndingExamRef.current) return;
+          void isPinned().then((pinned) => {
+            if (!disposed) handlePinState({ pinned });
+          });
+        }, PIN_STATE_FALLBACK_POLL_MS);
     return () => {
       disposed = true;
-      clearInterval(timer);
+      if (fallbackTimer) clearInterval(fallbackTimer);
+      listener?.remove();
+      appState.remove();
     };
   }, [
     options.enabled,
     options.pinConfirmed,
-    options.recoveryReleaseAuthorized,
     options.warningOpenRef,
+    recordUnpinViolation,
+    checkWifiRecoveryReturn,
   ]);
 
   const returnToExam = useCallback(async () => {
@@ -144,6 +239,7 @@ export function useUnpinnedViolationMonitor(options: UseUnpinnedViolationMonitor
       while (Date.now() < deadline) {
         if (currentPinnedRef.current) {
           pinStateRef.current = initialPinMonitorState(true);
+          appRepinGraceUntilRef.current = Date.now() + APP_REPIN_GRACE_MS;
           optionsRef.current.warningOpenRef.current = false;
           setWarningOpen(false);
           return;
@@ -165,6 +261,7 @@ export function useUnpinnedViolationMonitor(options: UseUnpinnedViolationMonitor
     violationMessage,
     pinError,
     isRepinning,
+    recordViolation: recordUnpinViolation,
     returnToExam,
   };
 }

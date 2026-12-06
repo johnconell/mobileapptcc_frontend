@@ -16,6 +16,15 @@ export function initialPinMonitorState(pinConfirmed = false): PinMonitorState {
   return { armed: pinConfirmed, wasPinned: pinConfirmed };
 }
 
+/** Suppression comes only from an app-owned unpin reason or a brief app re-pin grace. */
+export function shouldSuppressUnpin(
+  hasExpectedAppUnpinReason: boolean,
+  now: number,
+  appRepinGraceUntil: number,
+): boolean {
+  return hasExpectedAppUnpinReason || now < appRepinGraceUntil;
+}
+
 /**
  * Arms only after a confirmed pin and reports one event for each pinned to
  * unpinned edge. A warning or an ending exam pauses transition processing.
@@ -63,6 +72,9 @@ export function dispatchViolationLimitAction(
   return 'warning';
 }
 
+export const VIOLATION_DEDUPE_WINDOW_MS = 5000;
+export const BACKGROUND_EXIT_GRACE_MS = 1750;
+
 export type ExitAttemptGuardInput = {
   enabled: boolean;
   isEndingExam: boolean;
@@ -76,6 +88,30 @@ export type ExitAttemptGuardInput = {
   lastExitRecordedAt: number;
   dedupeMs: number;
 };
+
+/**
+ * Shared 5-second dedupe across UNPINNED and EXIT_EXAMINATION so one real exit
+ * never produces two violations.
+ */
+export function canRecordSharedViolation(
+  now: number,
+  lastViolationRecordedAt: number,
+  dedupeMs = VIOLATION_DEDUPE_WINDOW_MS,
+): boolean {
+  if (lastViolationRecordedAt <= 0) return true;
+  return now - lastViolationRecordedAt >= dedupeMs;
+}
+
+/**
+ * Blocked back presses / gesture-nav edge swipes while the app is still active
+ * and pinned must block navigation without recording a violation.
+ */
+export function shouldIgnoreBlockedBackPress(
+  appState: string,
+  pinned: boolean,
+): boolean {
+  return appState === 'active' && pinned;
+}
 
 /**
  * Allows at most one EXIT_EXAMINATION recording per exit gesture and skips
@@ -95,6 +131,8 @@ export function canRecordExitAttempt(input: ExitAttemptGuardInput): boolean {
   }
 
   if (input.now < input.suppressUntil) return false;
-  if (input.now - input.lastExitRecordedAt < input.dedupeMs) return false;
+  if (!canRecordSharedViolation(input.now, input.lastExitRecordedAt, input.dedupeMs)) {
+    return false;
+  }
   return true;
 }

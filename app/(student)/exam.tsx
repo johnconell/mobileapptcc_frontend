@@ -40,7 +40,7 @@ import {
   ExamHeader,
   QuestionCard,
   QuestionNavigatorSheet,
-  SubmitConfirmDialog,
+  SubmitExamSheet,
   Row,
   type CategoryItem,
 } from '@/shared/components/ui';
@@ -80,7 +80,10 @@ import {
   releaseKioskForNetworkRecovery,
   restoreKioskAfterNetworkRecovery,
 } from '@/features/examinations/services/examSessionRestrictions';
-import { openWifiSettings } from '@/features/examinations/services/ExamSecurityService';
+import {
+  openWifiSettings,
+  WIFI_RECOVERY_STARTED_AT_KEY,
+} from '@/features/examinations/services/ExamSecurityService';
 import { recordStudentDisconnect } from '@/features/monitoring/services/studentDisconnectAudit';
 import type { StudentDisconnectReason } from '@/features/monitoring/services/studentDisconnectAudit';
 import { classifyPeerReconnectError } from '@/features/examinations/services/peerReconnectErrors';
@@ -98,6 +101,7 @@ import {
   initialReconnectNoticeState,
   markReconnectNoticeDisconnected,
 } from '@/features/examinations/services/reconnectViolationNotice';
+import { DEFAULT_MAX_VIOLATIONS } from '@/shared/utils/violationLimit';
 
 function categoryKeyOf(question: Question): string {
   return (question.category || question.subjectId || 'General').trim() || 'General';
@@ -229,6 +233,7 @@ function ExamScreenInner() {
   const lowTimeWarnedRef = useRef(false);
   const autoSubmittedRef = useRef(false);
   const forceEndSubmissionStarted = useRef(false);
+  const maxViolationSubmitStartedRef = useRef(false);
   const exitStartedRef = useRef(false);
   const isEndingExamRef = useRef(false);
   const recoveryReleaseAttemptRef = useRef<string | null>(null);
@@ -239,6 +244,7 @@ function ExamScreenInner() {
   const wasDisconnectedForViolationNoticeRef = useRef(false);
   const violationResumeNoticeCheckedRef = useRef(false);
   const unpinnedWarningOpenRef = useRef(false);
+  const lastViolationRecordedAtRef = useRef(0);
 
   const verifiedStudent = useStudentStore((s) => s.verifiedStudent);
   const securityEnabled = questions.length > 0;
@@ -456,8 +462,16 @@ function ExamScreenInner() {
     setRecoveryReleaseAuthorized(true);
     setKioskReleaseError(null);
     if (Platform.OS === 'android') {
+      try {
+        await appStorage.setItem(WIFI_RECOVERY_STARTED_AT_KEY, String(Date.now()));
+      } catch {
+        setRecoveryReleaseAuthorized(false);
+        setKioskReleaseError('Wi-Fi recovery could not be safely recorded. Stay in the examination and ask your proctor for help.');
+        return;
+      }
       const opened = await openWifiSettings();
       if (opened) return;
+      await appStorage.deleteItem(WIFI_RECOVERY_STARTED_AT_KEY).catch(() => undefined);
       setRecoveryReleaseAuthorized(false);
       setKioskReleaseError(
         'Android Wi-Fi settings could not be opened. Use the system unpin gesture and reconnect; your saved attempt is still on this phone.',
@@ -564,6 +578,7 @@ function ExamScreenInner() {
         );
         return;
       }
+      void SecurityRepository.flushPending().catch(() => undefined);
       await violationPulseHandlerRef.current?.(pulse, true);
       if (isEndingExamRef.current || exitStartedRef.current) return;
       if (
@@ -1083,6 +1098,7 @@ function ExamScreenInner() {
         };
 
         await ExamSubmissionStore.save(finalizedRecord);
+        useExamStore.getState().markSubmitted(finalReason);
       } catch (error) {
         console.warn('[SUBMIT] Finalized submission could not be saved:', {
           errorName: error instanceof Error ? error.name : 'StorageError',
@@ -1104,10 +1120,12 @@ function ExamScreenInner() {
       // Flush any queued security violations (such as the Nth violation that triggered
       // auto-submit) before leaving this screen. If offline, they remain encrypted in
       // the local queue and submitting.tsx retries delivery once connection returns.
-      await Promise.race([
-        SecurityRepository.flushPending().catch(() => undefined),
-        new Promise<void>((resolve) => setTimeout(resolve, 2500)),
-      ]);
+      if (reason !== 'violation_limit') {
+        await Promise.race([
+          SecurityRepository.flushPending().catch(() => undefined),
+          new Promise<void>((resolve) => setTimeout(resolve, 2500)),
+        ]);
+      }
 
       // Do NOT unpin or release kiosk mode here.
       // Calling stopLockTask on personal Android devices triggers OS-level Keyguard (device lock),
@@ -1157,7 +1175,16 @@ function ExamScreenInner() {
   }, [requestSubmit]);
 
   const forceSubmitForViolationLimit = useCallback(() => {
-    requestSubmit('violation_limit');
+    if (maxViolationSubmitStartedRef.current) return;
+    maxViolationSubmitStartedRef.current = true;
+    void (async () => {
+      const limit = await SecurityRepository.getMaxViolations().catch(() => DEFAULT_MAX_VIOLATIONS);
+      await Promise.allSettled([
+        appStorage.setItem('tcc.student.max_violation_notice_limit', String(limit)),
+        appStorage.setItem('tcc.student.max_violation_notice_pending', '1'),
+      ]);
+      requestSubmit('violation_limit');
+    })();
   }, [requestSubmit]);
 
   useEffect(() => {
@@ -1172,16 +1199,10 @@ function ExamScreenInner() {
     },
     [requestSubmit],
   );
-  const reviewUnansweredAndFlagged = useCallback(() => {
-    setSubmitConfirmOpen(false);
-    setNavigatorOpen(true);
-  }, []);
-
   // Android Kiosk Pinning
   const { isKioskActive, requestLock } = useExamLock({
     enabled:
       securityEnabled &&
-      !connectionInterrupted &&
       !roomEnded &&
       !isLeavingExam &&
       !isEndingExamRef.current &&
@@ -1207,7 +1228,6 @@ function ExamScreenInner() {
   const examSecurity = useExamSecurity({
     enabled:
       securityEnabled &&
-      !connectionInterrupted &&
       !roomEnded &&
       !isLeavingExam &&
       !isEndingExamRef.current &&
@@ -1218,6 +1238,7 @@ function ExamScreenInner() {
     studentName: verifiedStudent?.fullName ?? null,
     isEndingExamRef,
     unpinnedWarningVisibleRef: unpinnedWarningOpenRef,
+    lastViolationRecordedAtRef,
     onMaxViolations: forceSubmitForViolationLimit,
     onRequestSubmit: openSubmitConfirmation,
   });
@@ -1308,17 +1329,15 @@ function ExamScreenInner() {
     enabled:
       Platform.OS === 'android' &&
       securityEnabled &&
-      !wifiLocked &&
-      !recoveryReleaseAuthorized &&
       !roomEnded &&
       !isLeavingExam &&
       !isEndingExamRef.current &&
       !isSubmitting &&
       remainingSeconds > 0,
     pinConfirmed: isKioskActive,
-    recoveryReleaseAuthorized,
     isEndingExamRef,
     warningOpenRef: unpinnedWarningOpenRef,
+    lastViolationRecordedAtRef,
     violationCount: examSecurity.violationCount,
     maxViolations: examSecurity.maxViolations,
     recordViolation: examSecurity.recordViolation,
@@ -1990,7 +2009,6 @@ function ExamScreenInner() {
         visible={
           unpinnedMonitor.warningOpen &&
           unpinnedMonitor.warningCount < unpinnedMonitor.warningMax &&
-          !connectionInterrupted &&
           !roomEnded &&
           !isLeavingExam &&
           !isSubmitting
@@ -2004,15 +2022,14 @@ function ExamScreenInner() {
       />
 
       {/* Submit confirmation must be last so it covers the footer and exam overlays. */}
-      <SubmitConfirmDialog
+      <SubmitExamSheet
         visible={submitConfirmOpen && !connectionInterrupted && !roomEnded}
-        answeredCount={answered}
-        unansweredCount={unanswered}
-        flaggedCount={flaggedCount}
         totalQuestions={total}
-        onClose={closeSubmitConfirmation}
-        onReview={reviewUnansweredAndFlagged}
-        onSubmit={confirmSubmit}
+        answeredCount={answered}
+        markedNotSureCount={flaggedCount}
+        onKeepAnswering={closeSubmitConfirmation}
+        onConfirmSubmit={confirmSubmit}
+        isSubmitting={isSubmitting}
       />
     </View>
     </ErrorBoundary>
