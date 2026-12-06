@@ -545,6 +545,14 @@ function notifyHeartbeatThrottled() {
   }
 }
 
+function clearHeartbeatNotifyTimer() {
+  if (heartbeatNotifyTimer) {
+    clearTimeout(heartbeatNotifyTimer);
+    heartbeatNotifyTimer = null;
+  }
+  lastHeartbeatNotifyAt = 0;
+}
+
 function updatePeerListenerStatus(event: { status: string; message?: string }): void {
   const next: PeerListenerState =
     event.status === 'STARTED' || event.status === 'RESUMED'
@@ -4171,6 +4179,7 @@ export const PeerExamServer = {
     // Do not let an in-flight checkpoint finish after an intentional reset
     // and recreate the protected session that was just closed.
     await forcePersist().catch(() => undefined);
+    clearHeartbeatNotifyTimer();
     const mod = loadHttpServer();
     try {
       mod?.stop();
@@ -4186,6 +4195,7 @@ export const PeerExamServer = {
 
   async reset(): Promise<void> {
     stopExamWatchdog();
+    clearHeartbeatNotifyTimer();
     await this.stop();
     session = null;
     activePeerSessions.clear();

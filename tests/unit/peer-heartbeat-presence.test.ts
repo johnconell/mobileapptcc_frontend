@@ -136,6 +136,8 @@ describe('PeerExamServer /heartbeat presence & status recovery (Problem 1)', () 
     });
     assert.equal(lobbyRes.status, 200);
     assert.equal(lobbyRes.body.data.myStatus, 'waiting');
+    const persistedLobby = await OfflineStore.getPeerSession<any>();
+    assert.equal(persistedLobby?.students?.[1001]?.status, 'waiting');
 
     harness.setSession(makeSession('in_progress', {
       1001: makeStudent({ status: 'disconnected' }),
@@ -150,6 +152,45 @@ describe('PeerExamServer /heartbeat presence & status recovery (Problem 1)', () 
     });
     assert.equal(examRes.status, 200);
     assert.equal(examRes.body.data.myStatus, 'taking_exam');
+    const persistedExam = await OfflineStore.getPeerSession<any>();
+    assert.equal(persistedExam?.students?.[1001]?.status, 'taking_exam');
+  });
+
+  it('clears pending throttled heartbeat notify timer when server stops', async () => {
+    harness.setSession(makeSession('lobby_open', {
+      1001: makeStudent({ status: 'waiting' }),
+    }));
+
+    let notifyCount = 0;
+    const unsub = PeerExamServer.subscribe(() => {
+      notifyCount += 1;
+    });
+    try {
+      // First steady-state heartbeat may trigger immediate notify; second schedules trailing timer.
+      await harness.dispatch('POST', '/heartbeat', {
+        participation_token: 'token-1001',
+        device_id: 'phone-1',
+        download_percent: 100,
+        hash_verified: true,
+        module_ready: true,
+      });
+      await harness.dispatch('POST', '/heartbeat', {
+        participation_token: 'token-1001',
+        device_id: 'phone-1',
+        download_percent: 100,
+        hash_verified: true,
+        module_ready: true,
+      });
+      const countAtStop = notifyCount;
+      await PeerExamServer.stop();
+      // stop() itself calls notify() once synchronously; no extra notify should fire after shutdown.
+      const countRightAfterStop = notifyCount;
+      assert.ok(countRightAfterStop >= countAtStop);
+      await new Promise((r) => setTimeout(r, 1300));
+      assert.equal(notifyCount, countRightAfterStop);
+    } finally {
+      unsub();
+    }
   });
 
   it('never restores terminated, declined, removed, transferred, or finished students and rejects wrong device', async () => {
