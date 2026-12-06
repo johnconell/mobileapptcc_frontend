@@ -888,8 +888,8 @@ function restoreStudentPresenceOnRequest(
   student: PeerStudentState,
   providedDeviceId?: string,
 ): boolean {
-  student.lastActivityAt = new Date().toISOString();
   if (isProtectedStudentStatus(student)) return false;
+  student.lastActivityAt = new Date().toISOString();
   const deviceMatches =
     !providedDeviceId || !student.deviceId || providedDeviceId === student.deviceId;
   if (!deviceMatches) return false;

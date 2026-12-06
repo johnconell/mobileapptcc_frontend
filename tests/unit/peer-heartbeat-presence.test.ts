@@ -334,4 +334,24 @@ describe('PeerExamServer /heartbeat presence & status recovery (Problem 1)', () 
     assert.equal(termSubmit.status, 200);
     assert.equal(harness.getSession()?.students[1001].status, 'terminated');
   });
+
+  it('does not refresh lastActivityAt for terminated, declined, or finished students', async () => {
+    const oldTs = '2026-01-01T00:00:00.000Z';
+    const sess = makeSession('in_progress', {
+      1001: makeStudent({ status: 'terminated', token: 'tok-term', lastActivityAt: oldTs }),
+      1002: makeStudent({ registrationId: 1002, applicantCode: 'APP-2', status: 'declined', approvalStatus: 'declined', token: 'tok-decl', lastActivityAt: oldTs }),
+      1003: makeStudent({ registrationId: 1003, applicantCode: 'APP-3', status: 'finished', submittedAt: oldTs, submissionConfirmed: true, token: 'tok-fin', lastActivityAt: oldTs }),
+    });
+    harness.setSession(sess);
+
+    await harness.dispatch('POST', '/heartbeat', { participation_token: 'tok-term', device_id: 'phone-1' });
+    await harness.dispatch('POST', '/heartbeat', { participation_token: 'tok-decl', device_id: 'phone-1' });
+    await harness.dispatch('POST', '/heartbeat', { participation_token: 'tok-fin', device_id: 'phone-1' });
+    await harness.dispatch('GET', '/lobby', undefined, { participation_token: 'tok-fin' });
+    await harness.dispatch('POST', '/ack-start', { participation_token: 'tok-fin', phase: 'entered' });
+
+    assert.equal(harness.getSession()?.students[1001].lastActivityAt, oldTs);
+    assert.equal(harness.getSession()?.students[1002].lastActivityAt, oldTs);
+    assert.equal(harness.getSession()?.students[1003].lastActivityAt, oldTs);
+  });
 });
