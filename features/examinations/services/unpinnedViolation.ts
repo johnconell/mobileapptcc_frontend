@@ -136,3 +136,41 @@ export function canRecordExitAttempt(input: ExitAttemptGuardInput): boolean {
   }
   return true;
 }
+
+export function getProctorReconnectTheme(isDark: boolean) {
+  return isDark
+    ? {
+        bg: '#14161f',
+        card: '#1d2030',
+        ink: '#f1f2f7',
+        mute: '#a4a9bd',
+        line: '#2c3045',
+        indigo: '#818cf8',
+        amber: '#fbbf24',
+        amberBg: '#3a2c0b',
+        green: '#4ade80',
+        greenBg: '#12301d',
+        primaryBtnBg: '#818cf8',
+        primaryBtnText: '#14161f',
+        secondaryBtnBg: 'transparent',
+        secondaryBtnBorder: '#818cf8',
+        secondaryBtnText: '#818cf8',
+      }
+    : {
+        bg: '#f4f1ea',
+        card: '#fffdf8',
+        ink: '#1f2433',
+        mute: '#5d6477',
+        line: '#e3ded2',
+        indigo: '#4338ca',
+        amber: '#b45309',
+        amberBg: '#fef3c7',
+        green: '#15803d',
+        greenBg: '#dcfce7',
+        primaryBtnBg: '#4338ca',
+        primaryBtnText: '#ffffff',
+        secondaryBtnBg: 'transparent',
+        secondaryBtnBorder: '#4338ca',
+        secondaryBtnText: '#4338ca',
+      };
+}

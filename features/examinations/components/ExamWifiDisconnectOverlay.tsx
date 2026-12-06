@@ -11,9 +11,11 @@ import {
   View,
   StyleSheet,
 } from 'react-native';
-import { QrCode, RefreshCw, Wifi, WifiOff } from 'lucide-react-native';
+import { Check, QrCode, RefreshCw, Wifi, WifiOff } from 'lucide-react-native';
 import { useThemeTokens } from '@/shared/contexts/ThemeContext';
 import { userFacingError } from '@/shared/utils/userFacingError';
+
+import { getProctorReconnectTheme } from '@/features/examinations/services/unpinnedViolation';
 
 interface ExamWifiDisconnectOverlayProps {
   visible: boolean;
@@ -29,6 +31,12 @@ interface ExamWifiDisconnectOverlayProps {
   wrongNetwork?: boolean;
   /** Proctor changed Wi‑Fi / LAN IP — not an examinee fault. */
   proctorNetworkChanged?: boolean;
+  /** State 2: proctor reconnected and exam is ready to resume. */
+  proctorConnected?: boolean;
+  /** True when the 150s grace expired and the app unpinned itself. */
+  autoUnpinned?: boolean;
+  /** 3-second countdown before auto-resuming when still pinned. */
+  reconnectCountdownSeconds?: number;
   /** A reconnect attempt failed or the connection has been down for 60 seconds. */
   reconnectFailed?: boolean;
   /** Seconds remaining in the 2-minute grace period before auto-submit. */
@@ -44,6 +52,7 @@ interface ExamWifiDisconnectOverlayProps {
   onScanUpdatedQr?: () => void | Promise<void>;
   /** Save-first action that opens system Wi-Fi controls without clearing the attempt. */
   onChangeWifiNetwork?: () => void | Promise<void>;
+  onContinueExam?: () => void | Promise<void>;
   onExitEnded?: () => void | Promise<void>;
 }
 
@@ -55,6 +64,9 @@ export function ExamWifiDisconnectOverlay({
   examinationEnded = false,
   wrongNetwork = false,
   proctorNetworkChanged = false,
+  proctorConnected = false,
+  autoUnpinned = false,
+  reconnectCountdownSeconds = 3,
   reconnectFailed = false,
   graceSecondsRemaining,
   wifiNetworkName,
@@ -66,14 +78,16 @@ export function ExamWifiDisconnectOverlay({
   onRetrySave,
   onScanUpdatedQr,
   onChangeWifiNetwork,
+  onContinueExam,
   onExitEnded,
 }: ExamWifiDisconnectOverlayProps) {
   const [code, setCode] = useState('');
-  const { theme } = useThemeTokens();
+  const { theme, isDark } = useThemeTokens();
+  const reconnectPalette = getProctorReconnectTheme(isDark);
   const savedTime =
     lastSavedAt && Number.isFinite(Date.parse(lastSavedAt))
       ? new Date(lastSavedAt).toLocaleTimeString()
-      : null;
+      : 'Just now';
   const renderAction = (
     title: string,
     onPress?: () => void | Promise<void>,
@@ -204,26 +218,154 @@ export function ExamWifiDisconnectOverlay({
               {onChangeWifiNetwork ? renderAction('Change Wi-Fi Network', onChangeWifiNetwork, false, false, false, <Wifi size={18} color={theme.text} />, true) : null}
               <Text style={[styles.disclaimer, { color: theme.textMuted }]}>Your answers remain saved locally on this phone.</Text>
             </>
-          ) : proctorNetworkChanged && !requiresPin ? (
-            // Proctor's LAN IP changed — not the student's fault.
-            <>
-              <Text style={[styles.title, { color: theme.text }]}>Proctor reconnecting...</Text>
-              <Text style={[styles.message, { color: theme.textSecondary }]}>
-                The proctor phone is temporarily unreachable. Stay on the exam Wi‑Fi while we
-                reconnect automatically. This is the same saved attempt; your answers, flags,
-                timer, and current question are preserved. This proctor network change is not
-                counted as a violation.
-              </Text>
-              {error ? (
-                <Text style={[styles.error, { color: theme.timer.red.text }]}>
-                  {userFacingError(error, 'Unable to reconnect. Please try again.')}
-                </Text>
-              ) : null}
-              {renderAction('Reconnect', onRetry, false, false, false, <RefreshCw size={18} color={theme.onAccent} />)}
-              {renderAction('Change Connection', onScanUpdatedQr, false, false, false, <QrCode size={18} color={theme.text} />, true)}
-              {onChangeWifiNetwork ? renderAction('Change Wi-Fi Network', onChangeWifiNetwork, false, false, false, <Wifi size={18} color={theme.text} />, true) : null}
-              <Text style={[styles.disclaimer, { color: theme.textMuted }]}>Your answers remain saved locally on this phone.</Text>
-            </>
+          ) : (proctorConnected || (proctorNetworkChanged && !requiresPin)) ? (
+            proctorConnected ? (
+              <>
+                <View style={styles.redesignHero}>
+                  <View style={[styles.redesignRing, { backgroundColor: reconnectPalette.greenBg }]}>
+                    <Check size={32} color={reconnectPalette.green} strokeWidth={2.5} />
+                  </View>
+                  <Text style={[styles.redesignTitle, { color: reconnectPalette.ink }]}>Proctor connected</Text>
+                  <Text style={[styles.redesignSub, { color: reconnectPalette.mute }]}>
+                    {autoUnpinned
+                      ? 'Tap Resume exam to re-pin and return to your exam.'
+                      : `Returning to your exam in ${reconnectCountdownSeconds} seconds. No need to log in or pin again.`}
+                  </Text>
+                </View>
+
+                <View style={[styles.redesignCard, { backgroundColor: reconnectPalette.card, borderColor: reconnectPalette.line }]}>
+                  <View style={[styles.redesignRow, { borderBottomColor: reconnectPalette.line }]}>
+                    <View style={[styles.redesignDot, { backgroundColor: reconnectPalette.green }]} />
+                    <Text style={[styles.redesignRowLabel, { color: reconnectPalette.ink }]}>Same saved attempt</Text>
+                    <Text style={[styles.redesignRowValue, { color: reconnectPalette.ink }]}>Restored</Text>
+                  </View>
+                  <View style={[styles.redesignRow, { borderBottomColor: reconnectPalette.line }]}>
+                    <View style={[styles.redesignDot, { backgroundColor: reconnectPalette.green }]} />
+                    <Text style={[styles.redesignRowLabel, { color: reconnectPalette.ink }]}>Question</Text>
+                    <Text style={[styles.redesignRowValue, { color: reconnectPalette.ink }]}>Where you left off</Text>
+                  </View>
+                  <View style={[styles.redesignRow, { borderBottomWidth: 0 }]}>
+                    <View style={[styles.redesignDot, { backgroundColor: reconnectPalette.green }]} />
+                    <Text style={[styles.redesignRowLabel, { color: reconnectPalette.ink }]}>Violations</Text>
+                    <Text style={[styles.redesignRowValue, { color: reconnectPalette.ink }]}>Unchanged</Text>
+                  </View>
+                </View>
+
+                <View style={[styles.redesignNote, { backgroundColor: reconnectPalette.greenBg }]}>
+                  <Text style={[styles.redesignNoteText, { color: reconnectPalette.green }]}>
+                    {autoUnpinned
+                      ? '✓  Tap Resume exam to re-pin and continue.'
+                      : '✓  Exam mode resumes automatically.'}
+                  </Text>
+                </View>
+
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => void onContinueExam?.()}
+                  style={({ pressed }) => [
+                    styles.redesignBtn,
+                    {
+                      backgroundColor: reconnectPalette.primaryBtnBg,
+                      borderColor: reconnectPalette.primaryBtnBg,
+                      opacity: pressed ? 0.86 : 1,
+                    },
+                  ]}
+                >
+                  <Text style={[styles.redesignBtnText, { color: reconnectPalette.primaryBtnText }]}>
+                    {autoUnpinned ? 'Resume exam' : 'Continue exam now'}
+                  </Text>
+                </Pressable>
+              </>
+            ) : (
+              <>
+                <View style={styles.redesignHero}>
+                  <View style={[styles.redesignRing, { backgroundColor: reconnectPalette.amberBg, borderColor: reconnectPalette.amber, borderWidth: 2 }]}>
+                    <Wifi size={30} color={reconnectPalette.amber} />
+                  </View>
+                  <Text style={[styles.redesignTitle, { color: reconnectPalette.ink }]}>Waiting for the proctor</Text>
+                  <Text style={[styles.redesignSub, { color: reconnectPalette.mute }]}>
+                    Reconnecting automatically. Stay on the exam Wi-Fi and keep this screen open.
+                  </Text>
+                </View>
+
+                <View style={[styles.redesignCard, { backgroundColor: reconnectPalette.card, borderColor: reconnectPalette.line }]}>
+                  <View style={[styles.redesignRow, { borderBottomColor: reconnectPalette.line }]}>
+                    <View style={[styles.redesignDot, { backgroundColor: reconnectPalette.green }]} />
+                    <Text style={[styles.redesignRowLabel, { color: reconnectPalette.ink }]}>Your answers</Text>
+                    <Text style={[styles.redesignRowValue, { color: reconnectPalette.ink }]}>Saved on this phone</Text>
+                  </View>
+                  <View style={[styles.redesignRow, { borderBottomColor: reconnectPalette.line }]}>
+                    <View style={[styles.redesignDot, { backgroundColor: reconnectPalette.green }]} />
+                    <Text style={[styles.redesignRowLabel, { color: reconnectPalette.ink }]}>Last saved</Text>
+                    <Text style={[styles.redesignRowValue, { color: reconnectPalette.ink }]}>{savedTime}</Text>
+                  </View>
+                  <View style={[styles.redesignRow, { borderBottomColor: reconnectPalette.line }]}>
+                    <View style={[styles.redesignDot, { backgroundColor: reconnectPalette.amber }]} />
+                    <Text style={[styles.redesignRowLabel, { color: reconnectPalette.ink }]}>Proctor</Text>
+                    <Text style={[styles.redesignRowValue, { color: reconnectPalette.ink }]}>Reconnecting…</Text>
+                  </View>
+                  <View style={[styles.redesignRow, { borderBottomWidth: 0 }]}>
+                    <View style={[styles.redesignDot, { backgroundColor: reconnectPalette.green }]} />
+                    <Text style={[styles.redesignRowLabel, { color: reconnectPalette.ink }]}>Wi-Fi</Text>
+                    <Text style={[styles.redesignRowValue, { color: reconnectPalette.ink }]}>{wifiNetworkName || 'Exam Wi-Fi'}</Text>
+                  </View>
+                </View>
+
+                <View style={[styles.redesignNote, { backgroundColor: reconnectPalette.amberBg }]}>
+                  <Text style={[styles.redesignNoteText, { color: reconnectPalette.amber }]}>
+                    {autoUnpinned
+                      ? 'ⓘ  This is not a violation. The app was unpinned automatically so you are not stuck. Your timer, answers and flags are kept.'
+                      : 'ⓘ  This is not a violation. Stay on the exam Wi-Fi; your timer, answers and flags are kept.'}
+                  </Text>
+                </View>
+
+                {error ? (
+                  <Text style={[styles.error, { color: theme.timer.red.text }]}>
+                    {userFacingError(error, 'Unable to reconnect. Please try again.')}
+                  </Text>
+                ) : null}
+
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={loading}
+                  onPress={() => void onRetry?.()}
+                  style={({ pressed }) => [
+                    styles.redesignBtn,
+                    {
+                      backgroundColor: reconnectPalette.primaryBtnBg,
+                      borderColor: reconnectPalette.primaryBtnBg,
+                      opacity: loading ? 0.6 : pressed ? 0.86 : 1,
+                    },
+                  ]}
+                >
+                  {loading ? (
+                    <ActivityIndicator size="small" color={reconnectPalette.primaryBtnText} />
+                  ) : (
+                    <Text style={[styles.redesignBtnText, { color: reconnectPalette.primaryBtnText }]}>
+                      Try reconnecting now
+                    </Text>
+                  )}
+                </Pressable>
+
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => void onChangeWifiNetwork?.()}
+                  style={({ pressed }) => [
+                    styles.redesignBtn,
+                    {
+                      backgroundColor: reconnectPalette.secondaryBtnBg,
+                      borderColor: reconnectPalette.secondaryBtnBorder,
+                      borderWidth: 1.5,
+                      opacity: pressed ? 0.86 : 1,
+                    },
+                  ]}
+                >
+                  <Text style={[styles.redesignBtnText, { color: reconnectPalette.secondaryBtnText }]}>
+                    Change Wi-Fi connection
+                  </Text>
+                </Pressable>
+              </>
+            )
           ) : (
             // wifi_lost — or wrong_network/proctor_change after grace expiry (PIN required).
             <>
@@ -425,6 +567,80 @@ const styles = StyleSheet.create({
   },
   actionText: {
     fontSize: 15,
+    fontWeight: '600',
+  },
+  redesignHero: {
+    alignItems: 'center',
+    paddingTop: 4,
+    gap: 6,
+  },
+  redesignRing: {
+    width: 68,
+    height: 68,
+    borderRadius: 34,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 6,
+  },
+  redesignTitle: {
+    fontSize: 20,
+    fontWeight: '700',
+    textAlign: 'center',
+  },
+  redesignSub: {
+    fontSize: 14,
+    lineHeight: 20,
+    textAlign: 'center',
+  },
+  redesignCard: {
+    width: '100%',
+    borderRadius: 16,
+    borderWidth: 1,
+    paddingHorizontal: 14,
+    paddingVertical: 4,
+  },
+  redesignRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    paddingVertical: 11,
+    borderBottomWidth: 1,
+  },
+  redesignDot: {
+    width: 10,
+    height: 10,
+    borderRadius: 5,
+  },
+  redesignRowLabel: {
+    fontSize: 14,
+  },
+  redesignRowValue: {
+    marginLeft: 'auto',
+    fontSize: 14,
+    fontWeight: '600',
+    textAlign: 'right',
+  },
+  redesignNote: {
+    width: '100%',
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+  },
+  redesignNoteText: {
+    fontSize: 13,
+    lineHeight: 18,
+  },
+  redesignBtn: {
+    width: '100%',
+    minHeight: 50,
+    borderRadius: 14,
+    borderWidth: 1.5,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 16,
+  },
+  redesignBtnText: {
+    fontSize: 16,
     fontWeight: '600',
   },
 });

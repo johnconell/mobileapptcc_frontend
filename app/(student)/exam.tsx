@@ -81,6 +81,11 @@ import {
   restoreKioskAfterNetworkRecovery,
 } from '@/features/examinations/services/examSessionRestrictions';
 import {
+  clearExpectedUnpin,
+  pin,
+  PROCTOR_LOST_UNPIN_GRACE_MS,
+} from '@/features/examinations/services/ExamSecurityService';
+import {
   openWifiSettings,
   WIFI_RECOVERY_STARTED_AT_KEY,
 } from '@/features/examinations/services/ExamSecurityService';
@@ -194,6 +199,9 @@ function ExamScreenInner() {
   const [emergencySuspended, setEmergencySuspended] = useState(false);
   const [emergencyReason, setEmergencyReason] = useState<string | null>(null);
   const [manualReconnectFailed, setManualReconnectFailed] = useState(false);
+  const [proctorConnectedState, setProctorConnectedState] = useState(false);
+  const [autoUnpinnedByGrace, setAutoUnpinnedByGrace] = useState(false);
+  const [reconnectCountdown, setReconnectCountdown] = useState(3);
   const [isLeavingExam, setIsLeavingExam] = useState(false);
   const [checkpointError, setCheckpointError] = useState<string | null>(null);
   const [checkpointLoadRetry, setCheckpointLoadRetry] = useState(0);
@@ -581,13 +589,6 @@ function ExamScreenInner() {
       void SecurityRepository.flushPending().catch(() => undefined);
       await violationPulseHandlerRef.current?.(pulse, true);
       if (isEndingExamRef.current || exitStartedRef.current) return;
-      if (
-        (pulse.roomStatus === 'in_progress' || ExamLifecycle.peek().status === 'ACTIVE') &&
-        !isEndingExamRef.current &&
-        !(await restoreKioskForRecovery())
-      ) {
-        return;
-      }
       const unlocked = await unlockAfterReconnect();
       if (unlocked) {
         setReconnectError(null);
@@ -595,6 +596,8 @@ function ExamScreenInner() {
         setReconnectSuccess(true);
         setRecoveryReleaseAuthorized(false);
         setKioskReleaseError(null);
+        setProctorConnectedState(true);
+        setReconnectCountdown(3);
       }
     },
     onDeviceTransferred: async () => {
@@ -659,14 +662,20 @@ function ExamScreenInner() {
     if (recoveryReleaseAttemptRef.current === attemptKey) return;
     recoveryReleaseAttemptRef.current = attemptKey;
     let cancelled = false;
-    void (async () => {
-      const saved = await persistLocalCheckpoint();
-      if (cancelled || !saved) return;
-      if (!cancelled) await releaseKioskForRecovery();
-    })();
+    const graceTimer = setTimeout(() => {
+      void (async () => {
+        const saved = await persistLocalCheckpoint();
+        if (cancelled || !saved) return;
+        await releaseKioskForRecovery();
+        if (!cancelled) {
+          setAutoUnpinnedByGrace(true);
+        }
+      })();
+    }, PROCTOR_LOST_UNPIN_GRACE_MS);
 
     return () => {
       cancelled = true;
+      clearTimeout(graceTimer);
     };
   }, [
     connectionInterrupted,
@@ -679,6 +688,27 @@ function ExamScreenInner() {
     sessionId,
     wifiLocked,
   ]);
+
+  const handleContinueAfterProctorReconnect = useCallback(async () => {
+    if (autoUnpinnedByGrace) {
+      await pin().catch(() => undefined);
+      clearExpectedUnpin();
+    }
+    setProctorConnectedState(false);
+    setAutoUnpinnedByGrace(false);
+  }, [autoUnpinnedByGrace]);
+
+  useEffect(() => {
+    if (!proctorConnectedState || autoUnpinnedByGrace) return;
+    if (reconnectCountdown <= 0) {
+      void handleContinueAfterProctorReconnect();
+      return;
+    }
+    const timer = setTimeout(() => {
+      setReconnectCountdown((c) => c - 1);
+    }, 1000);
+    return () => clearTimeout(timer);
+  }, [proctorConnectedState, autoUnpinnedByGrace, reconnectCountdown, handleContinueAfterProctorReconnect]);
 
   const retryRecoveryCheckpoint = useCallback(async () => {
     const saved = await persistLocalCheckpoint();
@@ -1965,7 +1995,7 @@ function ExamScreenInner() {
 
       {/* WiFi Disconnect Overlay */}
       <ExamWifiDisconnectOverlay
-        visible={connectionInterrupted && !roomEnded && !isLeavingExam && !reconnectScannerOpen}
+        visible={(connectionInterrupted || proctorConnectedState) && !roomEnded && !isLeavingExam && !reconnectScannerOpen}
         requiresPin={requiresPin}
         reconnectFailed={reconnectFailed || manualReconnectFailed}
         loading={reconnectLoading || reconnecting}
@@ -1973,6 +2003,9 @@ function ExamScreenInner() {
         examinationEnded={false}
         wrongNetwork={disconnectReason === 'wrong_network'}
         proctorNetworkChanged={disconnectReason === 'proctor_network_change'}
+        proctorConnected={proctorConnectedState}
+        autoUnpinned={autoUnpinnedByGrace}
+        reconnectCountdownSeconds={reconnectCountdown}
         graceSecondsRemaining={graceSecondsRemaining ?? undefined}
         wifiNetworkName={wifiNetworkName}
         lastSavedAt={autoSavedAt}
@@ -1988,6 +2021,7 @@ function ExamScreenInner() {
           router.push({ pathname: '/(student)/scan', params: { mode: 'reconnect' } } as any);
         }}
         onChangeWifiNetwork={handleChangeWifiNetwork}
+        onContinueExam={handleContinueAfterProctorReconnect}
         onExitEnded={leaveEndedExam}
       />
 

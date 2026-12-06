@@ -2,8 +2,15 @@ import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake';
 import Constants from 'expo-constants';
 import * as ScreenCapture from 'expo-screen-capture';
 import * as ScreenOrientation from 'expo-screen-orientation';
-import { BackHandler, Dimensions, NativeModules, Platform } from 'react-native';
+import { BackHandler, Dimensions, NativeEventEmitter, NativeModules, Platform } from 'react-native';
 import type { ExamSecurityCapabilities } from '@/shared/types';
+import { appStorage } from '@/shared/services/storage';
+import {
+  WIFI_RECOVERY_RETURN_LIMIT_MS,
+  WIFI_RECOVERY_STARTED_AT_KEY,
+  wifiRecoveryExceededReturnLimit,
+} from './wifiRecoveryPolicy';
+export { WIFI_RECOVERY_RETURN_LIMIT_MS, WIFI_RECOVERY_STARTED_AT_KEY } from './wifiRecoveryPolicy';
 
 const EXAM_MODE_KEY = 'tcc-exam-kiosk';
 const KEEP_AWAKE_TAG = 'tcc-exam-kiosk-awake';
@@ -11,6 +18,15 @@ const KEEP_AWAKE_TAG = 'tcc-exam-kiosk-awake';
 export type ExamSecurityListener = {
   remove: () => void;
 };
+
+export type ExpectedUnpinReason =
+  | 'student_submitted'
+  | 'timer_ended'
+  | 'auto_submit'
+  | 'proctor_ended'
+  | 'proctor_kicked'
+  | 'wifi_recovery'
+  | 'max_notice_closed';
 
 type NativeKioskBridge = {
   pin?: () => Promise<void>;
@@ -34,7 +50,81 @@ type NativeKioskBridge = {
   moveTaskToBackground?: () => Promise<boolean>;
   openWifiSettings?: () => Promise<boolean>;
   getPreferredLanIp?: () => Promise<string | null>;
+  startLockTaskMonitoring?: () => Promise<void>;
+  stopLockTaskMonitoring?: () => Promise<void>;
 };
+
+export const PROCTOR_LOST_UNPIN_GRACE_MS = 150_000;
+const EXPECTED_UNPIN_TTL_MS = 2000;
+let expectedUnpinReason: { reason: ExpectedUnpinReason; expiresAt: number } | null = null;
+let wifiRecoveryReturnCheck: Promise<{ found: boolean; exceededLimit: boolean }> | null = null;
+
+export function expectProgrammaticUnpin(reason: ExpectedUnpinReason): void {
+  expectedUnpinReason = { reason, expiresAt: Date.now() + EXPECTED_UNPIN_TTL_MS };
+}
+
+export function isExpectedUnpinActive(): boolean {
+  return Boolean(expectedUnpinReason && expectedUnpinReason.expiresAt >= Date.now());
+}
+
+export function clearExpectedUnpin(): void {
+  expectedUnpinReason = null;
+}
+
+export function consumeExpectedUnpin(): ExpectedUnpinReason | null {
+  const pending = expectedUnpinReason;
+  expectedUnpinReason = null;
+  return pending && pending.expiresAt >= Date.now() ? pending.reason : null;
+}
+
+export async function consumeWifiRecoveryReturn(): Promise<{ found: boolean; exceededLimit: boolean }> {
+  if (wifiRecoveryReturnCheck) return wifiRecoveryReturnCheck;
+  wifiRecoveryReturnCheck = (async () => {
+    const startedAtRaw = await appStorage.getItem(WIFI_RECOVERY_STARTED_AT_KEY).catch(() => null);
+    if (!startedAtRaw) return { found: false, exceededLimit: false };
+    await appStorage.deleteItem(WIFI_RECOVERY_STARTED_AT_KEY).catch(() => undefined);
+    const startedAt = Number(startedAtRaw);
+    return {
+      found: true,
+      exceededLimit: wifiRecoveryExceededReturnLimit(startedAt, Date.now()),
+    };
+  })().finally(() => {
+    wifiRecoveryReturnCheck = null;
+  });
+  return wifiRecoveryReturnCheck;
+}
+
+export function addPinStateListener(
+  listener: (event: { pinned: boolean; initial?: boolean }) => void,
+): { remove: () => void } | null {
+  if (Platform.OS !== 'android') return null;
+  const bridge = getNativeBridge();
+  if (!bridge?.startLockTaskMonitoring) return null;
+  const emitter = new NativeEventEmitter(NativeModules.ExamKioskModule);
+  const expectedSubscription = emitter.addListener('onExpectedUnpin', (event: { reason?: string }) => {
+    const reason = event?.reason;
+    if (isExpectedUnpinReason(reason)) expectProgrammaticUnpin(reason);
+  });
+  const subscription = emitter.addListener('onLockTaskModeChanged', listener);
+  void bridge.startLockTaskMonitoring().catch(() => undefined);
+  return {
+    remove: () => {
+      subscription.remove();
+      expectedSubscription.remove();
+      void bridge.stopLockTaskMonitoring?.().catch(() => undefined);
+    },
+  };
+}
+
+function isExpectedUnpinReason(reason: unknown): reason is ExpectedUnpinReason {
+  return reason === 'student_submitted' ||
+    reason === 'timer_ended' ||
+    reason === 'auto_submit' ||
+    reason === 'proctor_ended' ||
+    reason === 'proctor_kicked' ||
+    reason === 'wifi_recovery' ||
+    reason === 'max_notice_closed';
+}
 
 const LOCK_TASK_TIMEOUT_MS = 5000;
 
@@ -96,16 +186,17 @@ export async function startExamLock(): Promise<void> {
  * Stops Android Screen Pinning. Call when the exam ends, is submitted,
  * or a proctor force-ends the session.
  */
-export async function unpin(): Promise<void> {
+export async function unpin(reason: ExpectedUnpinReason = 'student_submitted'): Promise<void> {
   if (Platform.OS !== 'android') return;
+  expectProgrammaticUnpin(reason);
   const bridge = getNativeBridge();
   await runLockTaskWithTimeout(
     (bridge?.unpin ?? bridge?.stopLockTask)?.bind(bridge),
   );
 }
 
-export async function stopExamLock(): Promise<void> {
-  return unpin();
+export async function stopExamLock(reason: ExpectedUnpinReason = 'student_submitted'): Promise<void> {
+  return unpin(reason);
 }
 
 /**
@@ -116,6 +207,7 @@ export async function stopExamLock(): Promise<void> {
 export async function openWifiSettings(): Promise<boolean> {
   if (Platform.OS !== 'android') return false;
   try {
+    expectProgrammaticUnpin('wifi_recovery');
     return (await getNativeBridge()?.openWifiSettings?.()) === true;
   } catch {
     return false;

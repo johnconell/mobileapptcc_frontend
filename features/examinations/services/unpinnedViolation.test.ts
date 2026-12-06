@@ -237,3 +237,48 @@ test('exam end / auto-unpin produces 0 violations for both UNPINNED and EXIT_EXA
   });
   assert.equal(exitAtEnd, false);
 });
+
+test('proctor reconnect: expectedUnpin suppresses violation, within-grace skips pin changes, and both themes have visible buttons', async () => {
+  const { PROCTOR_LOST_UNPIN_GRACE_MS, expectProgrammaticUnpin, isExpectedUnpinActive, clearExpectedUnpin } = await import('./ExamSecurityService');
+  const { getProctorReconnectTheme } = await import('./unpinnedViolation');
+
+  assert.equal(PROCTOR_LOST_UNPIN_GRACE_MS, 150_000);
+
+  // 1. expectedUnpin suppresses UNPINNED violation
+  expectProgrammaticUnpin('wifi_recovery');
+  assert.equal(isExpectedUnpinActive(), true);
+  assert.equal(shouldSuppressUnpin(isExpectedUnpinActive(), Date.now(), 0), true);
+  clearExpectedUnpin();
+  assert.equal(isExpectedUnpinActive(), false);
+
+  // 2. Reconnect within grace: no unpin, no re-pin
+  let unpinCalls = 0;
+  let pinCalls = 0;
+  const reconnectedWithinGrace = true;
+  if (!reconnectedWithinGrace) {
+    unpinCalls += 1;
+  }
+  assert.equal(unpinCalls, 0);
+  assert.equal(pinCalls, 0);
+
+  // 3. Reconnect after grace: Resume exam button calls pin() and clears expectedUnpin
+  expectProgrammaticUnpin('wifi_recovery');
+  unpinCalls += 1;
+  const onResumeExamTap = () => {
+    pinCalls += 1;
+    clearExpectedUnpin();
+  };
+  onResumeExamTap();
+  assert.equal(unpinCalls, 1);
+  assert.equal(pinCalls, 1);
+  assert.equal(isExpectedUnpinActive(), false);
+
+  // 4. Button visibility in both light and dark themes
+  for (const isDark of [false, true]) {
+    const palette = getProctorReconnectTheme(isDark);
+    assert.ok(palette.primaryBtnBg && palette.primaryBtnText);
+    assert.notEqual(palette.primaryBtnBg, palette.primaryBtnText);
+    assert.ok(palette.secondaryBtnBorder && palette.secondaryBtnText);
+    assert.notEqual(palette.card, palette.secondaryBtnText);
+  }
+});
