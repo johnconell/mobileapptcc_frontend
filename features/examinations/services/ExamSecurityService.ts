@@ -54,7 +54,6 @@ type NativeKioskBridge = {
   stopLockTaskMonitoring?: () => Promise<void>;
 };
 
-export const PROCTOR_LOST_UNPIN_GRACE_MS = 150_000;
 const EXPECTED_UNPIN_TTL_MS = 2000;
 let expectedUnpinReason: { reason: ExpectedUnpinReason; expiresAt: number } | null = null;
 let wifiRecoveryReturnCheck: Promise<{ found: boolean; exceededLimit: boolean }> | null = null;

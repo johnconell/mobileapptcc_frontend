@@ -33,6 +33,10 @@ interface ExamWifiDisconnectOverlayProps {
   proctorNetworkChanged?: boolean;
   /** State 2: proctor reconnected and exam is ready to resume. */
   proctorConnected?: boolean;
+  /** True when the app is confirmed pinned and the 3s countdown is running. */
+  pinVerified?: boolean;
+  /** Error shown when user declines the OS pin prompt. */
+  pinError?: string | null;
   /** True when the 150s grace expired and the app unpinned itself. */
   autoUnpinned?: boolean;
   /** 3-second countdown before auto-resuming when still pinned. */
@@ -65,6 +69,8 @@ export function ExamWifiDisconnectOverlay({
   wrongNetwork = false,
   proctorNetworkChanged = false,
   proctorConnected = false,
+  pinVerified = false,
+  pinError = null,
   autoUnpinned = false,
   reconnectCountdownSeconds = 3,
   reconnectFailed = false,
@@ -225,11 +231,13 @@ export function ExamWifiDisconnectOverlay({
                   <View style={[styles.redesignRing, { backgroundColor: reconnectPalette.greenBg }]}>
                     <Check size={32} color={reconnectPalette.green} strokeWidth={2.5} />
                   </View>
-                  <Text style={[styles.redesignTitle, { color: reconnectPalette.ink }]}>Proctor connected</Text>
+                  <Text style={[styles.redesignTitle, { color: reconnectPalette.ink }]}>
+                    {pinVerified ? 'Proctor connected' : 'Pin the app to continue'}
+                  </Text>
                   <Text style={[styles.redesignSub, { color: reconnectPalette.mute }]}>
-                    {autoUnpinned
-                      ? 'Tap Resume exam to re-pin and return to your exam.'
-                      : `Returning to your exam in ${reconnectCountdownSeconds} seconds. No need to log in or pin again.`}
+                    {pinVerified
+                      ? `Returning to your exam in ${reconnectCountdownSeconds} seconds.`
+                      : 'The proctor is back. Pin the app to resume your exam.'}
                   </Text>
                 </View>
 
@@ -251,13 +259,19 @@ export function ExamWifiDisconnectOverlay({
                   </View>
                 </View>
 
-                <View style={[styles.redesignNote, { backgroundColor: reconnectPalette.greenBg }]}>
-                  <Text style={[styles.redesignNoteText, { color: reconnectPalette.green }]}>
-                    {autoUnpinned
-                      ? '✓  Tap Resume exam to re-pin and continue.'
-                      : '✓  Exam mode resumes automatically.'}
+                {pinError ? (
+                  <Text style={[styles.error, { color: theme.timer.red.text }]}>
+                    {pinError}
                   </Text>
-                </View>
+                ) : (
+                  <View style={[styles.redesignNote, { backgroundColor: reconnectPalette.greenBg }]}>
+                    <Text style={[styles.redesignNoteText, { color: reconnectPalette.green }]}>
+                      {pinVerified
+                        ? '✓  Exam mode resumes automatically.'
+                        : '✓  Tap Pin and continue to lock the screen and resume.'}
+                    </Text>
+                  </View>
+                )}
 
                 <Pressable
                   accessibilityRole="button"
@@ -272,7 +286,7 @@ export function ExamWifiDisconnectOverlay({
                   ]}
                 >
                   <Text style={[styles.redesignBtnText, { color: reconnectPalette.primaryBtnText }]}>
-                    {autoUnpinned ? 'Resume exam' : 'Continue exam now'}
+                    {pinVerified ? 'Continue exam now' : 'Pin and continue'}
                   </Text>
                 </Pressable>
               </>

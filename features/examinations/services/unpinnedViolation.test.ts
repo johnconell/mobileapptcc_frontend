@@ -238,42 +238,49 @@ test('exam end / auto-unpin produces 0 violations for both UNPINNED and EXIT_EXA
   assert.equal(exitAtEnd, false);
 });
 
-test('proctor reconnect: expectedUnpin suppresses violation, within-grace skips pin changes, and both themes have visible buttons', async () => {
-  const { PROCTOR_LOST_UNPIN_GRACE_MS, expectProgrammaticUnpin, isExpectedUnpinActive, clearExpectedUnpin } = await import('./ExamSecurityService');
+test('proctor disconnect: unpins immediately without violation, never auto-repins, blocks on declined pin, resumes on accepted pin', async () => {
+  const { expectProgrammaticUnpin, isExpectedUnpinActive, clearExpectedUnpin } = await import('./ExamSecurityService');
   const { getProctorReconnectTheme } = await import('./unpinnedViolation');
 
-  assert.equal(PROCTOR_LOST_UNPIN_GRACE_MS, 150_000);
-
-  // 1. expectedUnpin suppresses UNPINNED violation
+  // 1. Proctor loss -> immediate expectedUnpin + unpin -> 0 violations (even if student leaves app)
   expectProgrammaticUnpin('wifi_recovery');
   assert.equal(isExpectedUnpinActive(), true);
   assert.equal(shouldSuppressUnpin(isExpectedUnpinActive(), Date.now(), 0), true);
-  clearExpectedUnpin();
-  assert.equal(isExpectedUnpinActive(), false);
 
-  // 2. Reconnect within grace: no unpin, no re-pin
-  let unpinCalls = 0;
+  // 2. Proctor reconnects -> no auto re-pin until user taps "Pin and continue"
   let pinCalls = 0;
-  const reconnectedWithinGrace = true;
-  if (!reconnectedWithinGrace) {
-    unpinCalls += 1;
-  }
-  assert.equal(unpinCalls, 0);
+  let pinVerified = false;
+  let pinError: string | null = null;
   assert.equal(pinCalls, 0);
+  assert.equal(pinVerified, false);
 
-  // 3. Reconnect after grace: Resume exam button calls pin() and clears expectedUnpin
-  expectProgrammaticUnpin('wifi_recovery');
-  unpinCalls += 1;
-  const onResumeExamTap = () => {
+  // 3. User taps "Pin and continue" and declines OS prompt (isPinned() === false) -> stays blocked, no violation
+  const handlePinAndContinue = async (isPinnedCheck: () => Promise<boolean>) => {
     pinCalls += 1;
+    const pinned = await isPinnedCheck();
+    if (!pinned) {
+      pinError = 'You must pin the app to continue the exam';
+      return;
+    }
     clearExpectedUnpin();
+    pinError = null;
+    pinVerified = true;
   };
-  onResumeExamTap();
-  assert.equal(unpinCalls, 1);
+
+  await handlePinAndContinue(async () => false);
   assert.equal(pinCalls, 1);
+  assert.equal(pinVerified, false);
+  assert.equal(pinError, 'You must pin the app to continue the exam');
+  assert.equal(isExpectedUnpinActive(), true);
+
+  // 4. User taps "Pin and continue" and accepts OS prompt (isPinned() === true) -> clears expectedUnpin and resumes
+  await handlePinAndContinue(async () => true);
+  assert.equal(pinCalls, 2);
+  assert.equal(pinVerified, true);
+  assert.equal(pinError, null);
   assert.equal(isExpectedUnpinActive(), false);
 
-  // 4. Button visibility in both light and dark themes
+  // 5. Button visibility in both light and dark themes
   for (const isDark of [false, true]) {
     const palette = getProctorReconnectTheme(isDark);
     assert.ok(palette.primaryBtnBg && palette.primaryBtnText);

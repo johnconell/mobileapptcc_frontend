@@ -82,8 +82,8 @@ import {
 } from '@/features/examinations/services/examSessionRestrictions';
 import {
   clearExpectedUnpin,
+  isPinned,
   pin,
-  PROCTOR_LOST_UNPIN_GRACE_MS,
 } from '@/features/examinations/services/ExamSecurityService';
 import {
   openWifiSettings,
@@ -200,6 +200,8 @@ function ExamScreenInner() {
   const [emergencyReason, setEmergencyReason] = useState<string | null>(null);
   const [manualReconnectFailed, setManualReconnectFailed] = useState(false);
   const [proctorConnectedState, setProctorConnectedState] = useState(false);
+  const [pinVerifiedAfterReconnect, setPinVerifiedAfterReconnect] = useState(false);
+  const [pinPromptError, setPinPromptError] = useState<string | null>(null);
   const [autoUnpinnedByGrace, setAutoUnpinnedByGrace] = useState(false);
   const [reconnectCountdown, setReconnectCountdown] = useState(3);
   const [isLeavingExam, setIsLeavingExam] = useState(false);
@@ -597,6 +599,8 @@ function ExamScreenInner() {
         setRecoveryReleaseAuthorized(false);
         setKioskReleaseError(null);
         setProctorConnectedState(true);
+        setPinVerifiedAfterReconnect(false);
+        setPinPromptError(null);
         setReconnectCountdown(3);
       }
     },
@@ -662,20 +666,17 @@ function ExamScreenInner() {
     if (recoveryReleaseAttemptRef.current === attemptKey) return;
     recoveryReleaseAttemptRef.current = attemptKey;
     let cancelled = false;
-    const graceTimer = setTimeout(() => {
-      void (async () => {
-        const saved = await persistLocalCheckpoint();
-        if (cancelled || !saved) return;
-        await releaseKioskForRecovery();
-        if (!cancelled) {
-          setAutoUnpinnedByGrace(true);
-        }
-      })();
-    }, PROCTOR_LOST_UNPIN_GRACE_MS);
+    void (async () => {
+      const saved = await persistLocalCheckpoint();
+      if (cancelled || !saved) return;
+      await releaseKioskForRecovery();
+      if (!cancelled) {
+        setAutoUnpinnedByGrace(true);
+      }
+    })();
 
     return () => {
       cancelled = true;
-      clearTimeout(graceTimer);
     };
   }, [
     connectionInterrupted,
@@ -690,16 +691,30 @@ function ExamScreenInner() {
   ]);
 
   const handleContinueAfterProctorReconnect = useCallback(async () => {
-    if (autoUnpinnedByGrace) {
+    if (!pinVerifiedAfterReconnect) {
       await pin().catch(() => undefined);
+      const actuallyPinned = Platform.OS === 'android'
+        ? await isPinned().catch(() => false)
+        : true;
+      if (!actuallyPinned) {
+        setPinPromptError('You must pin the app to continue the exam');
+        return;
+      }
       clearExpectedUnpin();
+      setPinPromptError(null);
+      setPinVerifiedAfterReconnect(true);
+      setReconnectCountdown(3);
+      void LobbyRepository.sendHeartbeat().catch(() => undefined);
+      return;
     }
     setProctorConnectedState(false);
+    setPinVerifiedAfterReconnect(false);
     setAutoUnpinnedByGrace(false);
-  }, [autoUnpinnedByGrace]);
+    setPinPromptError(null);
+  }, [pinVerifiedAfterReconnect]);
 
   useEffect(() => {
-    if (!proctorConnectedState || autoUnpinnedByGrace) return;
+    if (!proctorConnectedState || !pinVerifiedAfterReconnect) return;
     if (reconnectCountdown <= 0) {
       void handleContinueAfterProctorReconnect();
       return;
@@ -708,7 +723,7 @@ function ExamScreenInner() {
       setReconnectCountdown((c) => c - 1);
     }, 1000);
     return () => clearTimeout(timer);
-  }, [proctorConnectedState, autoUnpinnedByGrace, reconnectCountdown, handleContinueAfterProctorReconnect]);
+  }, [proctorConnectedState, pinVerifiedAfterReconnect, reconnectCountdown, handleContinueAfterProctorReconnect]);
 
   const retryRecoveryCheckpoint = useCallback(async () => {
     const saved = await persistLocalCheckpoint();
@@ -2004,6 +2019,8 @@ function ExamScreenInner() {
         wrongNetwork={disconnectReason === 'wrong_network'}
         proctorNetworkChanged={disconnectReason === 'proctor_network_change'}
         proctorConnected={proctorConnectedState}
+        pinVerified={pinVerifiedAfterReconnect}
+        pinError={pinPromptError}
         autoUnpinned={autoUnpinnedByGrace}
         reconnectCountdownSeconds={reconnectCountdown}
         graceSecondsRemaining={graceSecondsRemaining ?? undefined}
