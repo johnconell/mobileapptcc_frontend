@@ -75,6 +75,7 @@ describe('PeerExamServer /heartbeat presence & status recovery (Problem 1)', () 
       violationCount: 0,
       terminationReason: null,
       answers: {},
+      order: [],
       flags: {},
       currentIndex: 0,
       navMode: 'scroll',
@@ -222,5 +223,115 @@ describe('PeerExamServer /heartbeat presence & status recovery (Problem 1)', () 
 
     const wrongDevRes = await harness.dispatch('POST', '/heartbeat', { participation_token: 'tok-dev', device_id: 'other-phone' });
     assert.equal(wrongDevRes.status, 403);
+  });
+
+  it('restores disconnected student on /lobby, /questions, /answers, /ack-start and promotes waiting/disconnected to taking_exam (Problem 2)', async () => {
+    const staleAt = new Date(Date.now() - 25_000).toISOString();
+    // 1. /lobby in lobby_open restores disconnected -> waiting
+    harness.setSession(makeSession('lobby_open', {
+      1001: makeStudent({ status: 'disconnected', lastActivityAt: staleAt }),
+    }));
+    const lobbyRes = await harness.dispatch('GET', '/lobby', undefined, { participation_token: 'token-1001' });
+    assert.equal(lobbyRes.status, 200);
+    assert.equal(lobbyRes.body.data.my_status, 'waiting');
+    assert.notEqual(harness.getSession()?.students[1001].lastActivityAt, staleAt);
+
+    // 2. GET /questions and POST /questions in in_progress restore disconnected -> taking_exam
+    harness.setSession(makeSession('in_progress', {
+      1001: makeStudent({ status: 'disconnected', lastActivityAt: staleAt }),
+    }));
+    const qGetRes = await harness.dispatch('GET', '/questions', undefined, { participation_token: 'token-1001' });
+    assert.equal(qGetRes.status, 200);
+    assert.equal(harness.getSession()?.students[1001].status, 'taking_exam');
+
+    harness.setSession(makeSession('in_progress', {
+      1001: makeStudent({ status: 'disconnected', lastActivityAt: staleAt }),
+    }));
+    const qPostRes = await harness.dispatch('POST', '/questions', { participation_token: 'token-1001' });
+    assert.equal(qPostRes.status, 200);
+    assert.equal(harness.getSession()?.students[1001].status, 'taking_exam');
+
+    // 3. /answers promotes waiting -> taking_exam and disconnected -> taking_exam
+    harness.setSession(makeSession('in_progress', {
+      1001: makeStudent({ status: 'waiting', lastActivityAt: staleAt }),
+    }));
+    const ansWaitRes = await harness.dispatch('POST', '/answers', {
+      participation_token: 'token-1001',
+      answers: { q1: 'A' },
+      checkpoint_version: 1,
+    });
+    assert.equal(ansWaitRes.status, 200);
+    assert.equal(harness.getSession()?.students[1001].status, 'taking_exam');
+
+    harness.setSession(makeSession('in_progress', {
+      1001: makeStudent({ status: 'disconnected', lastActivityAt: staleAt }),
+    }));
+    const ansDiscRes = await harness.dispatch('POST', '/answers', {
+      participation_token: 'token-1001',
+      answers: { q1: 'B' },
+      checkpoint_version: 1,
+    });
+    assert.equal(ansDiscRes.status, 200);
+    assert.equal(harness.getSession()?.students[1001].status, 'taking_exam');
+
+    // 4. /ack-start (entered) promotes waiting and disconnected -> taking_exam
+    harness.setSession(makeSession('in_progress', {
+      1001: makeStudent({ status: 'disconnected', lastActivityAt: staleAt }),
+    }));
+    const ackRes = await harness.dispatch('POST', '/ack-start', {
+      participation_token: 'token-1001',
+      phase: 'entered',
+    });
+    assert.equal(ackRes.status, 200);
+    assert.equal(harness.getSession()?.students[1001].status, 'taking_exam');
+  });
+
+  it('terminated, declined, removed, transferred, and submitted students cannot be revived by /lobby, /questions, /answers, /ack-start, or /submit (Problem 2)', async () => {
+    const sess = makeSession('in_progress', {
+      1001: makeStudent({ status: 'terminated', token: 'tok-term' }),
+      1002: makeStudent({ registrationId: 1002, applicantCode: 'APP-2', status: 'declined', approvalStatus: 'declined', token: 'tok-decl' }),
+      1003: makeStudent({ registrationId: 1003, applicantCode: 'APP-3', status: 'finished', submittedAt: new Date().toISOString(), submissionConfirmed: true, token: 'tok-fin' }),
+    });
+    sess.removedStudents = { 'tok-rem': { reason: 'Removed by proctor', removedAt: new Date().toISOString() } };
+    sess.transferredTokens = { 'tok-xfer': true };
+    harness.setSession(sess);
+
+    const rejectedTokens = ['tok-term', 'tok-decl', 'tok-rem', 'tok-xfer'];
+    for (const tok of rejectedTokens) {
+      assert.equal((await harness.dispatch('GET', '/lobby', undefined, { participation_token: tok })).status, 403);
+      assert.equal((await harness.dispatch('GET', '/questions', undefined, { participation_token: tok })).status, 403);
+      assert.equal((await harness.dispatch('POST', '/questions', { participation_token: tok })).status, 403);
+      assert.equal((await harness.dispatch('POST', '/answers', { participation_token: tok, answers: { q1: 'A' }, checkpoint_version: 1 })).status, 403);
+      assert.equal((await harness.dispatch('POST', '/ack-start', { participation_token: tok, phase: 'entered' })).status, 403);
+    }
+
+    // Submitted/finished student cannot be revived or modify answers
+    assert.equal((await harness.dispatch('GET', '/questions', undefined, { participation_token: 'tok-fin' })).status, 403);
+    assert.equal((await harness.dispatch('POST', '/questions', { participation_token: 'tok-fin' })).status, 403);
+    assert.equal((await harness.dispatch('POST', '/answers', { participation_token: 'tok-fin', answers: { q1: 'A' }, checkpoint_version: 1 })).status, 403);
+    const finLobby = await harness.dispatch('GET', '/lobby', undefined, { participation_token: 'tok-fin' });
+    assert.equal(finLobby.status, 200);
+    assert.equal(finLobby.body.data.my_status, 'finished');
+    const finAck = await harness.dispatch('POST', '/ack-start', { participation_token: 'tok-fin', phase: 'entered' });
+    assert.equal(finAck.status, 200);
+    assert.equal(harness.getSession()?.students[1003].status, 'finished');
+
+    // /submit keeps terminated status as terminated and rejects declined/removed/transferred
+    for (const tok of ['tok-decl', 'tok-rem', 'tok-xfer']) {
+      const subRes = await harness.dispatch('POST', '/submit', {
+        participation_token: tok,
+        idempotency_key: 'sub-key-123456',
+        answers: { q1: 'A' },
+      });
+      assert.equal(subRes.status, 403);
+    }
+    const termSubmit = await harness.dispatch('POST', '/submit', {
+      participation_token: 'tok-term',
+      idempotency_key: 'sub-term-123456',
+      final_reason: 'proctor_terminated',
+      answers: { q1: 'A' },
+    });
+    assert.equal(termSubmit.status, 200);
+    assert.equal(harness.getSession()?.students[1001].status, 'terminated');
   });
 });

@@ -871,13 +871,52 @@ function statusPayload(student: PeerStudentState | null, token?: string) {
   };
 }
 
+function isProtectedStudentStatus(student: PeerStudentState): boolean {
+  return (
+    student.status === 'terminated' ||
+    student.status === 'declined' ||
+    student.status === 'finished' ||
+    student.approvalStatus === 'declined' ||
+    Boolean(student.submittedAt) ||
+    Boolean(student.submissionConfirmed) ||
+    Boolean(student.transferGrant?.used)
+  );
+}
+
+function restoreStudentPresenceOnRequest(
+  state: PeerSessionState,
+  student: PeerStudentState,
+  providedDeviceId?: string,
+): boolean {
+  student.lastActivityAt = new Date().toISOString();
+  if (isProtectedStudentStatus(student)) return false;
+  const deviceMatches =
+    !providedDeviceId || !student.deviceId || providedDeviceId === student.deviceId;
+  if (!deviceMatches) return false;
+  if (student.status === 'disconnected') {
+    if (state.status === 'lobby_open') {
+      student.status = 'waiting';
+      return true;
+    }
+    if (state.status === 'in_progress' && (student.approvalStatus ?? 'approved') === 'approved') {
+      student.status = 'taking_exam';
+      return true;
+    }
+  }
+  return false;
+}
+
 function applyStartAck(student: PeerStudentState, phase: 'received' | 'entered') {
   const order = { waiting: 0, received: 1, entered: 2 };
   const current = student.startPhase ?? 'waiting';
   if (order[phase] >= order[current]) {
     student.startPhase = phase;
   }
-  if (phase === 'entered' && student.status === 'waiting') {
+  if (
+    phase === 'entered' &&
+    !isProtectedStudentStatus(student) &&
+    (student.status === 'waiting' || student.status === 'disconnected')
+  ) {
     student.status = 'taking_exam';
     student.startedAt = student.startedAt ?? new Date().toISOString();
     console.log(`[SESSION] ${student.applicantCode} entered examination`);
@@ -2331,6 +2370,9 @@ function registerRoutes(mod: HttpServerModule) {
       console.warn(`[SERVER] Token not found: ${token.slice(0, 10)}...`);
       return fail(403, 'You are no longer joined to this examination.');
     }
+    if (student.status === 'terminated' && !student.submissionConfirmed) {
+      return fail(403, 'You have been removed from this examination session.');
+    }
     if (student.approvalStatus === 'declined' || student.status === 'declined') {
       return fail(403, 'Your admission request was declined by the proctor.', {
         error_code: 'ADMISSION_DECLINED',
@@ -2340,16 +2382,25 @@ function registerRoutes(mod: HttpServerModule) {
     const roomFailure = await enforceStudentRoom(session, student);
     if (roomFailure) return roomFailure;
 
+    let lobbyChanged = false;
     // A successful authenticated lobby fetch after approval acknowledges
     // admission. Persist once; later disconnects and reconnects cannot undo it.
     if (student.approvalStatus === 'approved' && student.attendanceStatus !== 'present') {
       student.attendanceStatus = recordAdmissionAttendance(student.attendanceStatus);
-      await persist();
-      invalidateSnapshot();
-      notify();
+      lobbyChanged = true;
     }
 
-    student.lastActivityAt = new Date().toISOString();
+    if (restoreStudentPresenceOnRequest(session, student)) {
+      lobbyChanged = true;
+    }
+
+    invalidateSnapshot();
+    if (lobbyChanged) {
+      await persist();
+      notify();
+    } else {
+      notifyHeartbeatThrottled();
+    }
 
     // Presence only. Do not mark taking_exam here — that hid stuck lobby students.
 
@@ -2407,6 +2458,9 @@ function registerRoutes(mod: HttpServerModule) {
     }
     const student = studentByToken(token);
     if (!student) return fail(404, 'You are no longer joined to this examination.');
+    if (student.status === 'terminated' && !student.submissionConfirmed) {
+      return fail(403, 'You have been removed from this examination session.');
+    }
     if (student.approvalStatus === 'declined' || student.status === 'declined') {
       return fail(403, 'Your admission request was declined by the proctor.');
     }
@@ -2417,6 +2471,14 @@ function registerRoutes(mod: HttpServerModule) {
     }
     if (session.status !== 'in_progress' && session.status !== 'lobby_open') {
       return fail(409, 'This examination is not active or has ended.');
+    }
+    const restoredOnQuestionsGet = restoreStudentPresenceOnRequest(session, student);
+    invalidateSnapshot();
+    if (restoredOnQuestionsGet) {
+      await persist();
+      notify();
+    } else {
+      notifyHeartbeatThrottled();
     }
 
     if (!_packCache) {
@@ -2472,6 +2534,9 @@ function registerRoutes(mod: HttpServerModule) {
     }
     const student = studentByToken(token);
     if (!student) return fail(404, 'You are no longer joined to this examination.');
+    if (student.status === 'terminated' && !student.submissionConfirmed) {
+      return fail(403, 'You have been removed from this examination session.');
+    }
     if (student.approvalStatus === 'declined' || student.status === 'declined') {
       return fail(403, 'Your admission request was declined by the proctor.');
     }
@@ -2482,6 +2547,14 @@ function registerRoutes(mod: HttpServerModule) {
     }
     if (session.status !== 'in_progress' && session.status !== 'lobby_open') {
       return fail(409, 'This examination is not active or has ended.');
+    }
+    const restoredOnQuestionsPost = restoreStudentPresenceOnRequest(session, student);
+    invalidateSnapshot();
+    if (restoredOnQuestionsPost) {
+      await persist();
+      notify();
+    } else {
+      notifyHeartbeatThrottled();
     }
     if (!_packCache) {
       _packCache = await OfflineStore.getPack();
@@ -2529,6 +2602,9 @@ function registerRoutes(mod: HttpServerModule) {
     }
     const student = studentByToken(token);
     if (!student) return fail(404, 'You are no longer joined to this examination.');
+    if (student.status === 'terminated' && !student.submissionConfirmed) {
+      return fail(403, 'You have been removed from this examination session.');
+    }
     if (student.approvalStatus === 'declined' || student.status === 'declined') {
       return fail(403, 'Your admission request was declined by the proctor.');
     }
@@ -2537,6 +2613,21 @@ function registerRoutes(mod: HttpServerModule) {
     if (student.submittedAt || student.status === 'finished') {
       return fail(403, 'Examination Already Completed: Cannot modify answers for a submitted examination.');
     }
+
+    const markAnsweringIfInProgress = () => {
+      const restored = restoreStudentPresenceOnRequest(session!, student);
+      if (
+        session!.status === 'in_progress' &&
+        !isProtectedStudentStatus(student) &&
+        (student.approvalStatus ?? 'approved') === 'approved' &&
+        (student.status === 'waiting' || student.status === 'disconnected')
+      ) {
+        student.status = 'taking_exam';
+        student.startedAt = student.startedAt ?? new Date().toISOString();
+        return true;
+      }
+      return restored;
+    };
 
     if (body.choice_maps && typeof body.choice_maps === 'object' && (!student.choiceMaps || Object.keys(student.choiceMaps).length === 0)) {
       student.choiceMaps = body.choice_maps as Record<string, ChoiceDisplayMap>;
@@ -2556,6 +2647,14 @@ function registerRoutes(mod: HttpServerModule) {
     });
     const currentRevision = Number(student.answerRevision ?? 0);
     if (!shouldApplyAnswerCheckpoint(currentRevision, checkpoint.revision)) {
+      if (markAnsweringIfInProgress()) {
+        invalidateSnapshot();
+        await persist();
+        notify();
+      } else {
+        invalidateSnapshot();
+        notifyHeartbeatThrottled();
+      }
       return ok({
         saved: Object.keys(student.answers).length,
         stale: true,
@@ -2584,7 +2683,7 @@ function registerRoutes(mod: HttpServerModule) {
       student.answerRevision = checkpoint.revision;
     }
     student.answersUpdatedAt = checkpoint.savedAt ?? new Date().toISOString();
-    student.lastActivityAt = new Date().toISOString();
+    markAnsweringIfInProgress();
     const isFirstAnswersAfterTransfer = Boolean(student.pendingTransferPersist);
     if (isFirstAnswersAfterTransfer) {
       student.pendingTransferPersist = false;
@@ -2620,6 +2719,7 @@ function registerRoutes(mod: HttpServerModule) {
     if (student.approvalStatus === 'declined' || student.status === 'declined') {
       return fail(403, 'Your admission request was declined by the proctor.');
     }
+    restoreStudentPresenceOnRequest(session, student);
 
     if (body.choice_maps && typeof body.choice_maps === 'object' && (!student.choiceMaps || Object.keys(student.choiceMaps).length === 0)) {
       student.choiceMaps = body.choice_maps as Record<string, ChoiceDisplayMap>;
@@ -2915,37 +3015,7 @@ function registerRoutes(mod: HttpServerModule) {
         code: 'ADMISSION_DECLINED',
       });
     }
-    const heartbeatNow = new Date().toISOString();
-    // A valid heartbeat from the original device is enough to resume the
-    // persisted attempt after a LAN flap. Never restore or overwrite terminal/
-    // protected statuses (terminated, declined, removed, transferred, finished).
-    const isProtectedStatus =
-      student.status === 'terminated' ||
-      student.status === 'declined' ||
-      student.status === 'finished' ||
-      student.approvalStatus === 'declined' ||
-      Boolean(student.submittedAt) ||
-      Boolean(student.submissionConfirmed) ||
-      Boolean(student.transferGrant?.used);
-    const deviceMatches =
-      !providedDeviceId || !student.deviceId || providedDeviceId === student.deviceId;
-    const canRestoreInLobby =
-      !isProtectedStatus &&
-      session.status === 'lobby_open' &&
-      student.status === 'disconnected' &&
-      deviceMatches;
-    const canAutoResume =
-      !isProtectedStatus &&
-      session.status === 'in_progress' &&
-      student.status === 'disconnected' &&
-      (student.approvalStatus ?? 'approved') === 'approved' &&
-      deviceMatches;
-    if (canRestoreInLobby) {
-      student.status = 'waiting';
-    } else if (canAutoResume) {
-      student.status = 'taking_exam';
-    }
-    student.lastActivityAt = heartbeatNow;
+    const statusRestored = restoreStudentPresenceOnRequest(session, student, providedDeviceId);
 
     const nextPercent = body.download_percent != null
       ? Math.max(0, Math.min(100, Number(body.download_percent) || 0))
@@ -2956,8 +3026,7 @@ function registerRoutes(mod: HttpServerModule) {
       : Boolean(student.moduleReady);
     const nextReady = nextModule && nextHash && nextPercent >= 100;
 
-    let changed = canRestoreInLobby ||
-      canAutoResume ||
+    let changed = statusRestored ||
       student.downloadPercent !== nextPercent ||
       student.hashVerified !== nextHash ||
       student.moduleReady !== nextModule ||
@@ -3023,16 +3092,33 @@ function registerRoutes(mod: HttpServerModule) {
     if (token && session.transferredTokens?.[token]) {
       return fail(403, 'This examination was moved to another device.', { error_code: 'DEVICE_TRANSFERRED' });
     }
+    if (token && session.removedStudents?.[token]) {
+      const removedInfo = session.removedStudents[token];
+      const isDeclined = removedInfo.reason.toLowerCase().includes('declined');
+      return fail(403, isDeclined ? 'Your admission request was declined by the proctor.' : 'You have been removed from this examination session.', {
+        error_code: isDeclined ? 'ADMISSION_DECLINED' : 'STUDENT_REMOVED',
+        code: isDeclined ? 'ADMISSION_DECLINED' : 'STUDENT_REMOVED',
+      });
+    }
     const student = studentByToken(token);
     if (!student) return fail(404, 'You are no longer joined to this examination.');
+    if (student.status === 'terminated' && !student.submissionConfirmed) {
+      return fail(403, 'You have been removed from this examination session.');
+    }
+    if (student.status === 'declined' || student.approvalStatus === 'declined') {
+      return fail(403, 'Your admission request was declined by the proctor.', {
+        error_code: 'ADMISSION_DECLINED',
+        code: 'ADMISSION_DECLINED',
+      });
+    }
     if ((student.approvalStatus ?? 'approved') !== 'approved') {
       return fail(403, 'Your admission request has not been approved by the proctor.');
     }
     const roomFailure = await enforceStudentRoom(session, student);
     if (roomFailure) return roomFailure;
     const phase = String(body.phase ?? 'received') === 'entered' ? 'entered' : 'received';
+    restoreStudentPresenceOnRequest(session, student);
     applyStartAck(student, phase);
-    student.lastActivityAt = new Date().toISOString();
     invalidateSnapshot();
     await persist();
     notify();
