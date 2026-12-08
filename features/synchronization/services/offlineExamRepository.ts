@@ -1660,60 +1660,63 @@ export const OfflineExamRepository = {
     message: string;
   }> {
     console.log('[RECOVERY TOOL] Scanning OfflineStore for unsynced or corrupt results...');
-    const all = await OfflineStore.getResults();
     const pack = await OfflineStore.getPack();
     const { resolveNumericScheduleId } = require('@/features/examinations/services/peerExamServer');
 
     let repaired = 0;
-    const fixedRows = all.map((row) => {
-      let schedId = Number(row.examination_schedule_id);
-      if (!Number.isInteger(schedId) || schedId <= 0) {
-        schedId = resolveNumericScheduleId(row.examination_schedule_id, pack, row.applicant_code);
-        if (schedId <= 0 && pack?.registrations && pack.applicants) {
-          const app = pack.applicants.find((a) => a.applicant_code === row.applicant_code);
-          if (app) {
-            const reg = pack.registrations.find((r) => Number(r.applicant_id) === Number(app.id));
-            if (reg && Number(reg.examination_schedule_id) > 0) {
-              schedId = Number(reg.examination_schedule_id);
+    const fixedRows = await OfflineStore.updateResults((all) => {
+      if (!all.length) return null;
+
+      return all.map((row) => {
+        let schedId = Number(row.examination_schedule_id);
+        if (!Number.isInteger(schedId) || schedId <= 0) {
+          schedId = resolveNumericScheduleId(row.examination_schedule_id, pack, row.applicant_code);
+          if (schedId <= 0 && pack?.registrations && pack.applicants) {
+            const app = pack.applicants.find((a) => a.applicant_code === row.applicant_code);
+            if (app) {
+              const reg = pack.registrations.find((r) => Number(r.applicant_id) === Number(app.id));
+              if (reg && Number(reg.examination_schedule_id) > 0) {
+                schedId = Number(reg.examination_schedule_id);
+              }
             }
           }
-        }
-        if (schedId <= 0 && pack?.schedules?.length === 1 && Number(pack.schedules[0].id) > 0) {
-          schedId = Number(pack.schedules[0].id);
+
+          if (schedId <= 0 && pack?.schedules?.length === 1 && Number(pack.schedules[0].id) > 0) {
+            schedId = Number(pack.schedules[0].id);
+          }
+
+          if (schedId > 0) {
+            repaired++;
+          }
         }
 
-        if (schedId > 0) {
-          repaired++;
+        let bankId = Number(row.question_bank_id);
+        if (!Number.isInteger(bankId) || bankId <= 0) {
+          bankId = resolvePackQuestionBankId(pack) ?? 0;
+          if (bankId > 0) {
+            repaired++;
+          }
         }
-      }
 
-      let bankId = Number(row.question_bank_id);
-      if (!Number.isInteger(bankId) || bankId <= 0) {
-        bankId = resolvePackQuestionBankId(pack) ?? 0;
-        if (bankId > 0) {
-          repaired++;
-        }
-      }
-
-      return {
-        ...row,
-        examination_schedule_id: schedId > 0 ? schedId : row.examination_schedule_id,
-        question_bank_id: bankId > 0 ? bankId : row.question_bank_id,
-        synced: false, // Reset synced flag to force re-evaluation by sync worker
-        sync_status: 'pending' as const,
-        sync_error: null,
-        synced_at: null,
-      };
+        return {
+          ...row,
+          examination_schedule_id: schedId > 0 ? schedId : row.examination_schedule_id,
+          question_bank_id: bankId > 0 ? bankId : row.question_bank_id,
+          synced: false, // Reset synced flag to force re-evaluation by sync worker
+          sync_status: 'pending' as const,
+          sync_error: null,
+          synced_at: null,
+        };
+      });
     });
 
-    if (repaired > 0 || all.length > 0) {
-      await OfflineStore.saveResults(fixedRows);
-      console.log(`[RECOVERY TOOL] Repaired ${repaired} record(s) out of ${all.length} total record(s).`);
+    if (repaired > 0 || fixedRows.length > 0) {
+      console.log(`[RECOVERY TOOL] Repaired ${repaired} record(s) out of ${fixedRows.length} total record(s).`);
     }
 
     const syncRes = await this.syncQueuedToCloud();
     return {
-      scanned: all.length,
+      scanned: fixedRows.length,
       repaired,
       synced: syncRes.synced,
       message: `Recovery Complete: ${repaired} record(s) repaired. ${syncRes.message}`,

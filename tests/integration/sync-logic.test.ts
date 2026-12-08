@@ -1,10 +1,154 @@
 import assert from 'node:assert/strict';
-import { describe, it } from 'node:test';
+import { describe, it, mock } from 'node:test';
 import { appStorage } from '@/shared/services/storage';
 import { authStorageKeys } from '@/features/local-testing/localMode';
+import { __peerTestHarness } from '@/features/examinations/services/peerExamServer';
 import { OfflineExamRepository, resolvePackQuestionBankId } from '@/features/synchronization/services/offlineExamRepository';
 import { OfflineStore, type OfflineQueuedResult, type OfflinePack } from '@/features/synchronization/services/offlineStore';
 import { makeLocalFixtures, makeOfflinePackFromLocalState } from '@/features/local-testing/fixtures';
+
+const RESULT_STORAGE_KEY = 'tcc.offline.results.enc';
+
+function delay(milliseconds: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, milliseconds));
+}
+
+function delayResultStorage(milliseconds: number, failFirstWrite = false): () => void {
+  const getItem = appStorage.getItem;
+  const setItem = appStorage.setItem;
+  let shouldFailWrite = failFirstWrite;
+
+  appStorage.getItem = async (key) => {
+    if (key === RESULT_STORAGE_KEY) await delay(milliseconds);
+    return getItem(key);
+  };
+  appStorage.setItem = async (key, value) => {
+    if (key === RESULT_STORAGE_KEY) {
+      await delay(milliseconds);
+      if (shouldFailWrite) {
+        shouldFailWrite = false;
+        throw new Error('Simulated result storage write failure.');
+      }
+    }
+    return setItem(key, value);
+  };
+
+  return () => {
+    appStorage.getItem = getItem;
+    appStorage.setItem = setItem;
+  };
+}
+
+function makeQueuedResult(
+  localId: string,
+  applicantCode: string,
+): OfflineQueuedResult {
+  return {
+    local_id: localId,
+    applicant_code: applicantCode,
+    applicant_name: applicantCode,
+    examination_schedule_id: 101,
+    attendance_status: 'present',
+    result_status: 'completed',
+    score: 85,
+    items_correct: 34,
+    items_total: 40,
+    answers: [{ exam_question_id: 5001, selected_answer: 'A', is_correct: true }],
+    submitted_at: '2026-11-02T09:00:00.000Z',
+    synced: false,
+  };
+}
+
+function setupSubmitHarness(studentCount: number) {
+  const peerTestHarness = __peerTestHarness;
+  if (!peerTestHarness) throw new Error('Peer server test harness is unavailable.');
+  peerTestHarness.ensureRoutes();
+
+  const pack = makeOfflinePackFromLocalState(
+    makeLocalFixtures(new Date('2026-11-02T08:00:00.000Z')),
+    901,
+  );
+  const registrations = pack.registrations.slice(0, studentCount);
+  const students: Record<number, Record<string, unknown>> = {};
+  const tokenMap: Record<string, number> = {};
+
+  registrations.forEach((registration) => {
+    const applicant = pack.applicants.find(
+      (candidate) => Number(candidate.id) === Number(registration.applicant_id),
+    );
+    if (!applicant) throw new Error(`Missing applicant for registration ${registration.id}.`);
+    const token = `submit-test-token-${registration.id}`;
+    students[registration.id] = {
+      registrationId: registration.id,
+      applicantId: applicant.id,
+      applicantCode: applicant.applicant_code,
+      fullName: applicant.applicant_code,
+      email: '',
+      programCode: '',
+      programName: '',
+      avatarInitials: 'ST',
+      token,
+      status: 'taking_exam',
+      approvalStatus: 'approved',
+      joinedAt: new Date(0).toISOString(),
+      startedAt: new Date(0).toISOString(),
+      lastActivityAt: new Date(0).toISOString(),
+      violationCount: 0,
+      terminationReason: null,
+      answers: {},
+      choiceMaps: {},
+      order: [],
+      submittedAt: null,
+      score: null,
+      reconnectCode: null,
+      reconnectCodeExpiresAt: null,
+      isReady: true,
+      packageHash: null,
+      downloadPercent: 100,
+      hashVerified: true,
+      moduleReady: true,
+      startPhase: 'entered',
+      assignedExamSet: registration.exam_set,
+    };
+    tokenMap[token] = registration.id;
+  });
+
+  const getPack = mock.method(OfflineStore, 'getPack', async () => pack);
+  const savePeerSession = mock.method(OfflineStore, 'savePeerSession', async () => {});
+  peerTestHarness.setSession({
+    scheduleId: Number(pack.schedules[0].id),
+    roomId: Number(registrations[0].assigned_room_id),
+    examCode: 'TESTCODE',
+    status: 'in_progress',
+    openedAt: new Date(0).toISOString(),
+    startedAt: new Date(0).toISOString(),
+    endedAt: null,
+    durationMinutes: 60,
+    violationLimit: 3,
+    students,
+    tokenMap,
+    violations: [],
+    violationSeq: 0,
+  } as any);
+
+  return {
+    submit: (index: number, idempotencyKey: string) => {
+      const registration = registrations[index];
+      if (!registration) throw new Error(`No registration for student index ${index}.`);
+      const token = `submit-test-token-${registration.id}`;
+      return peerTestHarness.dispatch('POST', '/submit', {
+        participation_token: token,
+        idempotency_key: idempotencyKey,
+        answers: {},
+      });
+    },
+    restore: () => {
+      peerTestHarness.setSession(null);
+      savePeerSession.mock.restore();
+      getPack.mock.restore();
+    },
+  };
+}
 
 /**
  * Offline pack + cloud sync integration tests.
@@ -74,6 +218,103 @@ describe('sync logic integration', () => {
     assert.equal(pending[0].synced, false);
     assert.equal(pending[0].score, 85);
     await OfflineStore.clearResults();
+  });
+
+  it('keeps six simultaneous result writes and acknowledges only after each write', async () => {
+    await OfflineStore.clearResults();
+    const server = setupSubmitHarness(6);
+    const restoreStorage = delayResultStorage(5);
+    try {
+      const submissions = Array.from({ length: 6 }, (_, index) =>
+        `simultaneous-${index + 1}`,
+      );
+      const acknowledgements = await Promise.all(
+        submissions.map((idempotencyKey, index) => server.submit(index, idempotencyKey)),
+      );
+      const saved = await OfflineStore.getResults();
+
+      assert.equal(acknowledgements.filter((ack) => ack.body.data?.submitted === true).length, 6);
+      assert.equal(saved.length, 6);
+      assert.deepEqual(
+        saved.map((row) => row.local_id).sort(),
+        submissions.sort(),
+      );
+    } finally {
+      restoreStorage();
+      server.restore();
+      await OfflineStore.clearResults();
+    }
+  });
+
+  it('stores one row when the same examinee retries concurrently', async () => {
+    await OfflineStore.clearResults();
+    const server = setupSubmitHarness(1);
+    const restoreStorage = delayResultStorage(5);
+    try {
+      const acknowledgements = await Promise.all(
+        [0, 1].map(() => server.submit(0, 'simultaneous-retry')),
+      );
+
+      assert.equal(acknowledgements.filter((ack) => ack.body.data?.submitted === true).length, 2);
+      assert.equal((await OfflineStore.getResults()).length, 1);
+    } finally {
+      restoreStorage();
+      server.restore();
+      await OfflineStore.clearResults();
+    }
+  });
+
+  it('does not acknowledge a failed result write and releases the queue for the next submission', async () => {
+    await OfflineStore.clearResults();
+    const server = setupSubmitHarness(2);
+    const restoreStorage = delayResultStorage(5, true);
+    try {
+      const failedAck = await server.submit(0, 'failed-write').then(
+        (response) => response.body.data?.submitted === true,
+        () => false,
+      );
+      const nextAck = await server.submit(1, 'after-failed-write').then(
+        (response) => response.body.data?.submitted === true,
+        () => false,
+      );
+
+      assert.equal(failedAck, false);
+      assert.equal(nextAck, true);
+      assert.deepEqual((await OfflineStore.getResults()).map((row) => row.local_id), ['after-failed-write']);
+    } finally {
+      restoreStorage();
+      server.restore();
+      await OfflineStore.clearResults();
+    }
+  });
+
+  it('preserves sync updates while a new result is queued', async () => {
+    await OfflineStore.clearResults();
+    const synced = makeQueuedResult('sync-existing', 'APP-SYNCED');
+    const failed = makeQueuedResult('failed-existing', 'APP-FAILED-SYNC');
+    await OfflineStore.queueResult(synced);
+    await OfflineStore.queueResult(failed);
+
+    const restoreStorage = delayResultStorage(5);
+    try {
+      await Promise.all([
+        OfflineStore.markSynced([synced.local_id]),
+        OfflineStore.updateResultSyncStatus([failed.local_id], 'failed', 'Retry required.'),
+        OfflineStore.queueResult(makeQueuedResult('new-during-sync', 'APP-NEW')),
+      ]);
+
+      const results = await OfflineStore.getResults();
+      const byId = new Map(results.map((row) => [row.local_id, row]));
+      assert.equal(results.length, 3);
+      assert.equal(byId.get(synced.local_id)?.synced, true);
+      assert.equal(byId.get(synced.local_id)?.sync_status, 'synced');
+      assert.equal(byId.get(failed.local_id)?.sync_status, 'failed');
+      assert.equal(byId.get(failed.local_id)?.sync_error, 'Retry required.');
+      assert.equal(byId.get('new-during-sync')?.synced, false);
+    } finally {
+      restoreStorage();
+      await OfflineStore.clearResults();
+    }
   });
 
   it('preserves malformed legacy queue records during status saves for recovery', async () => {

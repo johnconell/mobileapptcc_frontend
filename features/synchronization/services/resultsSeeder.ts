@@ -440,11 +440,10 @@ export async function seedSampleResults(): Promise<SeedResultsReport> {
   const allSeedResults = [...sched1Results, ...sched2Results, ...sched3Results];
 
   // Merge with any non-seed results already stored
-  const existingResults = await OfflineStore.getResults();
-  const nonSeedExisting = existingResults.filter((r) => !r.local_id?.startsWith('seed-res-'));
-  const finalResults = [...nonSeedExisting, ...allSeedResults];
-
-  await OfflineStore.saveResults(finalResults);
+  const finalResults = await OfflineStore.updateResults((existingResults) => {
+    const nonSeedExisting = existingResults.filter((r) => !r.local_id?.startsWith('seed-res-'));
+    return [...nonSeedExisting, ...allSeedResults];
+  });
 
   const unsyncedCount = finalResults.filter((r) => !r.synced).length;
 
@@ -462,9 +461,9 @@ export async function seedSampleResults(): Promise<SeedResultsReport> {
  */
 export async function clearSampleResults(): Promise<{ success: boolean; message: string }> {
   // 1. Remove seeded results
-  const existingResults = await OfflineStore.getResults();
-  const retained = existingResults.filter((r) => !r.local_id?.startsWith('seed-res-'));
-  await OfflineStore.saveResults(retained);
+  await OfflineStore.updateResults((existingResults) =>
+    existingResults.filter((r) => !r.local_id?.startsWith('seed-res-')),
+  );
 
   // 2. Clear seed opened rooms
   await OfflineStore.clearOpenedRoom(1, 1);

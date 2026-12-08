@@ -231,6 +231,43 @@ export type OfflineQueuedResult = {
   synced_at?: string | null;
 };
 
+let resultsWriteQueue: Promise<void> = Promise.resolve();
+
+function withResultsWrite<T>(operation: () => Promise<T>): Promise<T> {
+  const previous = resultsWriteQueue;
+  let release!: () => void;
+  resultsWriteQueue = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+
+  return (async () => {
+    await previous;
+    try {
+      return await operation();
+    } finally {
+      release();
+    }
+  })();
+}
+
+async function writeResults(rows: OfflineQueuedResult[]): Promise<void> {
+  rows.forEach((r) => {
+    const validSched = Number.isInteger(Number(r.examination_schedule_id)) && Number(r.examination_schedule_id) > 0;
+    const validCode = Boolean(r.applicant_code && typeof r.applicant_code === 'string' && r.applicant_code.trim());
+    if (!validSched || !validCode) {
+      console.error(
+        '[OfflineStore] Preserving invalid queued result for recovery: local_id=' +
+          r?.local_id +
+          ', schedule_id=' +
+          r?.examination_schedule_id,
+      );
+    }
+  });
+  await writeEncryptedFile(RESULTS_ENC_FILE, WEB_RESULTS_ENC_KEY, rows, {
+    meta: { type: 'offline_results' },
+  });
+}
+
 export type OfflineEmergencyReport = {
   client_report_id: string;
   emergency_incident_id?: number;
@@ -1083,28 +1120,28 @@ export const OfflineStore = {
   },
 
   async saveResults(rows: OfflineQueuedResult[]): Promise<void> {
-    rows.forEach((r) => {
-      const validSched = Number.isInteger(Number(r.examination_schedule_id)) && Number(r.examination_schedule_id) > 0;
-      const validCode = Boolean(r.applicant_code && typeof r.applicant_code === 'string' && r.applicant_code.trim());
-      if (!validSched || !validCode) {
-        console.error(
-          '[OfflineStore] Preserving invalid queued result for recovery: local_id=' +
-            r?.local_id +
-            ', schedule_id=' +
-            r?.examination_schedule_id,
-        );
-      }
-    });
-    await writeEncryptedFile(RESULTS_ENC_FILE, WEB_RESULTS_ENC_KEY, rows, {
-      meta: { type: 'offline_results' },
+    await withResultsWrite(() => writeResults(rows));
+  },
+
+  async updateResults(
+    update: (rows: OfflineQueuedResult[]) => OfflineQueuedResult[] | null,
+  ): Promise<OfflineQueuedResult[]> {
+    return withResultsWrite(async () => {
+      const rows = await this.getResults();
+      const updated = update(rows);
+      if (updated === null) return rows;
+      await writeResults(updated);
+      return updated;
     });
   },
 
   async clearResults(): Promise<void> {
-    await deleteEncryptedFile(RESULTS_ENC_FILE, WEB_RESULTS_ENC_KEY, {
-      legacyPlaintextPath: RESULTS_FILE,
-      legacyWebKey: WEB_RESULTS_KEY,
-    });
+    await withResultsWrite(() =>
+      deleteEncryptedFile(RESULTS_ENC_FILE, WEB_RESULTS_ENC_KEY, {
+        legacyPlaintextPath: RESULTS_FILE,
+        legacyWebKey: WEB_RESULTS_KEY,
+      }),
+    );
     emitResultsChanged();
   },
 
@@ -1175,31 +1212,33 @@ export const OfflineStore = {
       throw new Error(err);
     }
 
-    const rows = await this.getResults();
-    const { matchQueuedResult } = await import('./resultQueueIdentity');
-    const match = matchQueuedResult(rows, {
-      localId: row.local_id,
-      applicantCode: row.applicant_code,
-      scheduleId: row.examination_schedule_id,
-      answers: row.answers,
-    });
-    if (match.kind === 'duplicate') return;
-    if (match.kind === 'conflict') {
-      throw new Error(
-        'A different result is already queued for this student and examination. The saved result was preserved.',
-      );
-    }
+    await withResultsWrite(async () => {
+      const rows = await this.getResults();
+      const { matchQueuedResult } = await import('./resultQueueIdentity');
+      const match = matchQueuedResult(rows, {
+        localId: row.local_id,
+        applicantCode: row.applicant_code,
+        scheduleId: row.examination_schedule_id,
+        answers: row.answers,
+      });
+      if (match.kind === 'duplicate') return;
+      if (match.kind === 'conflict') {
+        throw new Error(
+          'A different result is already queued for this student and examination. The saved result was preserved.',
+        );
+      }
 
-    const next = [...rows];
-    next.push({
-      ...row,
-      synced: false,
-      sync_status: 'pending',
-      sync_error: null,
-      synced_at: null,
+      const next = [...rows];
+      next.push({
+        ...row,
+        synced: false,
+        sync_status: 'pending',
+        sync_error: null,
+        synced_at: null,
+      });
+      await writeResults(next);
+      emitResultsChanged();
     });
-    await this.saveResults(next);
-    emitResultsChanged();
   },
 
   async pendingResults(): Promise<OfflineQueuedResult[]> {
@@ -1214,42 +1253,46 @@ export const OfflineStore = {
   ): Promise<void> {
     const ids = new Set(localIds);
     if (!ids.size) return;
-    const rows = await this.getResults();
-    await this.saveResults(
-      rows.map((row) =>
-        ids.has(row.local_id)
-          ? {
-              ...row,
-              synced: false,
-              sync_status: status,
-              sync_error: typeof error === 'object' && error !== null
-                ? error[row.local_id] ?? 'The server did not confirm this result.'
-                : error,
-              synced_at: null,
-            }
-          : row,
-      ),
-    );
-    emitResultsChanged();
+    await withResultsWrite(async () => {
+      const rows = await this.getResults();
+      await writeResults(
+        rows.map((row) =>
+          ids.has(row.local_id)
+            ? {
+                ...row,
+                synced: false,
+                sync_status: status,
+                sync_error: typeof error === 'object' && error !== null
+                  ? error[row.local_id] ?? 'The server did not confirm this result.'
+                  : error,
+                synced_at: null,
+              }
+            : row,
+        ),
+      );
+      emitResultsChanged();
+    });
   },
 
   async markSynced(localIds: string[]): Promise<void> {
-    const set = new Set(localIds);
-    const rows = await this.getResults();
-    await this.saveResults(
-      rows.map((r) =>
-        set.has(r.local_id)
-          ? {
-              ...r,
-              synced: true,
-              sync_status: 'synced' as const,
-              sync_error: null,
-              synced_at: new Date().toISOString(),
-            }
-          : r,
-      ),
-    );
-    emitResultsChanged();
+    const ids = new Set(localIds);
+    await withResultsWrite(async () => {
+      const rows = await this.getResults();
+      await writeResults(
+        rows.map((row) =>
+          ids.has(row.local_id)
+            ? {
+                ...row,
+                synced: true,
+                sync_status: 'synced' as const,
+                sync_error: null,
+                synced_at: new Date().toISOString(),
+              }
+            : row,
+        ),
+      );
+      emitResultsChanged();
+    });
   },
 
   async setOfflineMode(enabled: boolean): Promise<void> {
