@@ -1,4 +1,4 @@
-import React, { memo, useState } from 'react';
+import React, { memo, useEffect, useState } from 'react';
 import { Modal, Pressable, StyleSheet, Text, View } from 'react-native';
 import { Moon, RotateCcw, Settings, ShieldAlert, Sun, X } from 'lucide-react-native';
 import {
@@ -39,6 +39,10 @@ function ExamHeaderComponent({
   const fontScale = useFontScale();
   const { stepFontScale, setFontScale } = useFontScaleActions();
   const [settingsOpen, setSettingsOpen] = useState(false);
+
+  useEffect(() => {
+    if (disabled) setSettingsOpen(false);
+  }, [disabled]);
 
   const isAtMin = fontScale <= FONT_SCALE_MIN + 0.01;
   const isAtMax = fontScale >= FONT_SCALE_MAX - 0.01;
@@ -162,7 +166,7 @@ function ExamHeaderComponent({
 
       {/* Settings Modal (Font Size Controls) */}
       <Modal
-        visible={settingsOpen}
+        visible={settingsOpen && !disabled}
         transparent
         animationType="fade"
         onRequestClose={() => setSettingsOpen(false)}

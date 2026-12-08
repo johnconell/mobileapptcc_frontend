@@ -46,6 +46,22 @@ describe('examination start signal', () => {
     });
   });
 
+  it('parses the scheduled start timestamp and server clock reference', () => {
+    assert.deepEqual(parseStartPulse({
+      roomStatus: 'in_progress',
+      startAt: '2026-12-07T12:00:05.000Z',
+      startedAt: '2026-12-07T12:00:05.000Z',
+      serverTime: '2026-12-07T12:00:00.000Z',
+    }), {
+      roomStatus: 'in_progress',
+      authorityStatus: undefined,
+      startSeq: undefined,
+      startedAt: '2026-12-07T12:00:05.000Z',
+      startAt: '2026-12-07T12:00:05.000Z',
+      serverTime: '2026-12-07T12:00:00.000Z',
+    });
+  });
+
   it('navigates only when authority is ACTIVE and the pack is ready', () => {
     assert.equal(
       shouldNavigateToExam({
@@ -77,6 +93,25 @@ describe('examination start signal', () => {
       }),
       true,
     );
+  });
+
+  it('waits for the scheduled start and a current connected signal', () => {
+    const scheduled = '2026-12-07T12:00:05.000Z';
+    const base = {
+      authority: 'ACTIVE' as const,
+      moduleReady: true,
+      hashVerified: true,
+      percent: 100,
+      alreadyEntered: false,
+      connected: true,
+      startAt: scheduled,
+      now: Date.parse('2026-12-07T12:00:02.000Z'),
+    };
+    assert.equal(shouldNavigateToExam(base), false);
+    assert.equal(shouldNavigateToExam({ ...base, now: Date.parse('2026-12-07T12:00:03.000Z'), clockOffsetReady: true }), false);
+    assert.equal(shouldNavigateToExam({ ...base, now: Date.parse(scheduled), clockOffsetReady: true }), true);
+    assert.equal(shouldNavigateToExam({ ...base, now: Date.parse(scheduled), clockOffsetReady: true, connected: false }), false);
+    assert.equal(shouldNavigateToExam({ ...base, now: Date.parse(scheduled), clockOffsetReady: false }), false);
   });
 
   it('propagates start to every ready student from 10 through 60', () => {

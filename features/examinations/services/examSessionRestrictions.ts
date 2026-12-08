@@ -1,5 +1,6 @@
 import { Platform } from 'react-native';
 import { isExamLocked, startExamLock, stopExamLock } from './ExamSecurityService';
+import type { ExpectedUnpinReason } from './ExamSecurityService';
 import {
   readGuidedAccessStatus,
   requestAutonomousSingleAppMode,
@@ -38,6 +39,7 @@ export type ExamEndPath =
   | 'force_submit'
   | 'kick'
   | 'reconnect_ended'
+  | 'max_notice_closed'
   | 'startup_cleanup';
 
 /**
@@ -46,21 +48,28 @@ export type ExamEndPath =
  * app never invokes a device-lock or keyguard API.
  */
 export async function releaseExamSessionRestrictions(
-  _reason: ExamRestrictionReleaseReason,
-  releaseLock: () => Promise<void> = stopExamLock,
+  reason: ExamRestrictionReleaseReason,
+  releaseLock?: () => Promise<void>,
   readLockState: () => Promise<boolean> = isExamLocked,
+  expectedUnpinReason?: ExpectedUnpinReason,
 ): Promise<void> {
   if (Platform.OS === 'ios') {
     await releaseGuidedAccessForExam();
     return;
   }
 
-  await releaseLock();
+  const reasonForUnpin = expectedUnpinReason ?? (
+    reason === 'exam_exit' ? 'proctor_kicked'
+      : reason === 'session_ended' ? 'proctor_ended'
+        : 'student_submitted'
+  );
+  const release = releaseLock ?? (() => stopExamLock(reasonForUnpin));
+  await release();
   if (!(await readLockState())) return;
 
   // Some Android builds report the state change one activity frame later.
   await new Promise((resolve) => setTimeout(resolve, 100));
-  await releaseLock();
+  await release();
   if (await readLockState()) {
     throw new Error(
       'Android screen pinning is still active. Use the system unpin gesture before joining another examination.',
@@ -76,7 +85,7 @@ export async function releaseExamSessionRestrictions(
 export async function releaseKioskForNetworkRecovery(
   platform: 'android' | 'ios' | 'other' =
     Platform.OS === 'android' ? 'android' : Platform.OS === 'ios' ? 'ios' : 'other',
-  releaseLock: () => Promise<void> = stopExamLock,
+  releaseLock: () => Promise<void> = () => stopExamLock('wifi_recovery'),
   readLockState: () => Promise<boolean> = isExamLocked,
   readGuidedStatus: () => GuidedAccessStatus = readGuidedAccessStatus,
   requestGuidedAccess: (enabled: boolean) => Promise<boolean> = requestAutonomousSingleAppMode,
@@ -138,5 +147,16 @@ export async function releaseForExamEnd(
       : path === 'startup_cleanup'
         ? 'session_ended'
         : 'submission_confirmed';
-  await release(reason);
+  const expectedReason: ExpectedUnpinReason =
+    path === 'timeout' ? 'timer_ended'
+      : path === 'proctor_end' || path === 'reconnect_ended' || path === 'startup_cleanup' ? 'proctor_ended'
+        : path === 'kick' ? 'proctor_kicked'
+          : path === 'max_notice_closed' ? 'max_notice_closed'
+            : path === 'force_submit' ? 'auto_submit'
+              : 'student_submitted';
+  if (release === releaseExamSessionRestrictions) {
+    await releaseExamSessionRestrictions(reason, undefined, undefined, expectedReason);
+  } else {
+    await release(reason);
+  }
 }

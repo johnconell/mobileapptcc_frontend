@@ -2,21 +2,20 @@
 import {
   Keyboard,
   Platform,
+  PixelRatio,
   Pressable,
   StyleSheet,
   Text,
   View,
   useWindowDimensions,
 } from 'react-native';
+import Svg, { Path } from 'react-native-svg';
 import Animated, {
   Easing,
-  cancelAnimation,
   useAnimatedStyle,
   useReducedMotion,
   useSharedValue,
   withDelay,
-  withRepeat,
-  withSequence,
   withTiming,
 } from 'react-native-reanimated';
 import { usePathname } from 'expo-router';
@@ -76,11 +75,7 @@ export function CoachMarkHost({ source, targetVersion }: { source: TargetSource;
   const [fallback, setFallback] = useState(false);
   const [tipHeight, setTipHeight] = useState(0);
   const [shownIndex, setShownIndex] = useState(-1);
-  const x = useSharedValue(0); const y = useSharedValue(0);
-  const w = useSharedValue(0); const h = useSharedValue(0);
   const tipTop = useSharedValue(0); const tipOpacity = useSharedValue(0);
-  const pulse = useSharedValue(0);
-  const arrowBounce = useSharedValue(0);
   const active = context?.active ?? false;
   const targetRect = context?.targetRect;
   const steps = context?.steps ?? [];
@@ -120,25 +115,26 @@ export function CoachMarkHost({ source, targetVersion }: { source: TargetSource;
     targetRect(step.target, (measurement) => {
       if (!measurement.rect) return;
       rootRef.current?.measureInWindow((rootX, rootY) => {
-        const local = { ...measurement.rect!, x: measurement.rect!.x - rootX, y: measurement.rect!.y - rootY };
+        const round = PixelRatio.roundToNearestPixel;
+        const local = {
+          x: round(measurement.rect!.x - rootX),
+          y: round(measurement.rect!.y - rootY),
+          width: round(measurement.rect!.width),
+          height: round(measurement.rect!.height),
+        };
         setRect(local);
         setFallback(false);
-        const ringPadding = isJumpAnywhereStep ? 4 : 5;
-        x.value = reducedMotion ? local.x - ringPadding : withTiming(local.x - ringPadding, { duration: 350, easing: Easing.out(Easing.ease) });
-        y.value = reducedMotion ? local.y - ringPadding : withTiming(local.y - ringPadding, { duration: 350, easing: Easing.out(Easing.ease) });
-        w.value = reducedMotion ? local.width + ringPadding * 2 : withTiming(local.width + ringPadding * 2, { duration: 350, easing: Easing.out(Easing.ease) });
-        h.value = reducedMotion ? local.height + ringPadding * 2 : withTiming(local.height + ringPadding * 2, { duration: 350, easing: Easing.out(Easing.ease) });
         // The card's onLayout handler positions it using its measured height.
         // Keep the target measurement independent of card layout so changing
         // tipHeight cannot restart the reveal effect.
         const top = placeTip(local, 0);
-        const resolvedTop = top ?? 10;
+        const resolvedTop = PixelRatio.roundToNearestPixel(top ?? 10);
         tipTop.value = reducedMotion ? resolvedTop : withTiming(resolvedTop, { duration: 450, easing: Easing.bezier(0.3, 0.7, 0.2, 1) });
         setShownIndex(index);
         tipOpacity.value = reducedMotion ? 1 : withDelay(230, withTiming(1, { duration: 220 }));
       });
     });
-  }, [targetRect, step, active, isCorrectHost, pathname, expectedRoute, reducedMotion, placeTip, index, x, y, w, h, tipTop, tipOpacity, isJumpAnywhereStep]);
+  }, [targetRect, step, active, isCorrectHost, pathname, expectedRoute, reducedMotion, placeTip, index, tipTop, tipOpacity, isJumpAnywhereStep]);
 
   useEffect(() => {
     if (!active || !step || !isCorrectHost || pathname !== expectedRoute) {
@@ -218,26 +214,6 @@ export function CoachMarkHost({ source, targetVersion }: { source: TargetSource;
   }, [active, index, step, isCorrectHost, targetVersion, width, height, pathname, expectedRoute, targetRect, measure, reducedMotion, tipOpacity, tipTop]);
 
   useEffect(() => {
-    if (reducedMotion || !active) { cancelAnimation(pulse); pulse.value = 0; return; }
-    pulse.value = withRepeat(withSequence(withTiming(1, { duration: 700 }), withTiming(0, { duration: 700 })), -1, false);
-    return () => cancelAnimation(pulse);
-  }, [active, reducedMotion, pulse]);
-
-  useEffect(() => {
-    if (reducedMotion || !active || !step?.action || !rect) {
-      cancelAnimation(arrowBounce);
-      arrowBounce.value = 0;
-      return;
-    }
-    arrowBounce.value = withRepeat(
-      withSequence(withTiming(1, { duration: 420, easing: Easing.inOut(Easing.ease) }), withTiming(0, { duration: 420, easing: Easing.inOut(Easing.ease) })),
-      -1,
-      false,
-    );
-    return () => cancelAnimation(arrowBounce);
-  }, [active, step?.action, rect, reducedMotion, arrowBounce]);
-
-  useEffect(() => {
     const showEvent = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
     const hideEvent = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
     const a = Keyboard.addListener(showEvent, measure);
@@ -245,54 +221,70 @@ export function CoachMarkHost({ source, targetVersion }: { source: TargetSource;
     return () => { a.remove(); b.remove(); };
   }, [measure]);
 
-  const ringStyle = useAnimatedStyle(() => ({
-    left: x.value, top: y.value, width: w.value, height: h.value,
-    shadowRadius: reducedMotion ? 22 : 22 + pulse.value * 8,
-    shadowOpacity: 0.55 - pulse.value * 0.18,
-  }));
   const tipStyle = useAnimatedStyle(() => ({ top: tipTop.value, opacity: tipOpacity.value }));
-  const arrowPointsDown = Boolean(rect && (placeTip(rect, tipHeight) ?? 0) + tipHeight / 2 < rect.y);
-  const arrowLeft = rect ? Math.max(12, Math.min(width - 56, rect.x + rect.width / 2 - 21)) : 12;
-  // Anchor the pointer beside its target. Positioning it beside the tooltip
-  // leaves a large gap on confirmation screens where the card stays at top.
-  const arrowTop = rect
-    ? (arrowPointsDown ? rect.y - (isJumpAnywhereStep ? 18 : 42) : rect.y + rect.height - 4)
-    : 0;
-  const arrowStyle = useAnimatedStyle(() => ({
-    top: arrowTop,
-    left: arrowLeft,
-    transform: [{ translateY: (arrowPointsDown ? 1 : -1) * arrowBounce.value * 7 }],
-  }));
   const displayedStep = steps[shownIndex];
 
   if (!active || !step || !isCorrectHost || pathname !== expectedRoute) return null;
   const overlayVisible = Boolean((rect || fallback) && displayedStep);
-  const left = rect ? Math.max(0, rect.x - 5) : 0;
-  const top = rect ? Math.max(0, rect.y - 5) : 0;
-  const right = rect ? Math.min(width, rect.x + rect.width + 5) : width;
-  const bottom = rect ? Math.min(height, rect.y + rect.height + 5) : height;
   const targetIsAction = fallback ? false : displayedStep?.action;
-  const blocker = (key: string, style: object) => <Pressable key={key} onPress={() => undefined} style={[isJumpAnywhereStep ? styles.touchBlocker : styles.scrim, style]} />;
+  const blocker = (key: string, style: object) => <Pressable key={key} onPress={() => undefined} style={[styles.touchBlocker, style]} />;
+  const round = PixelRatio.roundToNearestPixel;
+  const hole = rect ? {
+    x: round(Math.max(0, rect.x - 5)),
+    y: round(Math.max(0, rect.y - 5)),
+    width: round(Math.min(width, rect.x + rect.width + 5) - Math.max(0, rect.x - 5)),
+    height: round(Math.min(height, rect.y + rect.height + 5) - Math.max(0, rect.y - 5)),
+  } : null;
+  const left = hole?.x ?? 0;
+  const top = hole?.y ?? 0;
+  const right = hole ? round(hole.x + hole.width) : 0;
+  const bottom = hole ? round(hole.y + hole.height) : 0;
+  const blockerBottom = round(Math.max(0, height - bottom));
+  const holeRadius = hole ? round(Math.min(20, hole.width / 2, hole.height / 2)) : 0;
+  const roundedHolePath = hole
+    ? `M ${round(hole.x + holeRadius)} ${hole.y} H ${round(hole.x + hole.width - holeRadius)} Q ${round(hole.x + hole.width)} ${hole.y} ${round(hole.x + hole.width)} ${round(hole.y + holeRadius)} V ${round(hole.y + hole.height - holeRadius)} Q ${round(hole.x + hole.width)} ${round(hole.y + hole.height)} ${round(hole.x + hole.width - holeRadius)} ${round(hole.y + hole.height)} H ${round(hole.x + holeRadius)} Q ${hole.x} ${round(hole.y + hole.height)} ${hole.x} ${round(hole.y + hole.height - holeRadius)} V ${round(hole.y + holeRadius)} Q ${hole.x} ${hole.y} ${round(hole.x + holeRadius)} ${hole.y} Z`
+    : '';
+  const maskPath = hole
+    ? `M 0 0 H ${round(width)} V ${round(height)} H 0 Z ${roundedHolePath}`
+    : '';
+  const cardTop = rect
+    ? (placeTip(rect, tipHeight) ?? Math.max(12, (height - tipHeight) / 2))
+    : Math.max(12, (height - tipHeight) / 2);
+  const arrowPointsDown = Boolean(rect && cardTop + tipHeight / 2 < rect.y + rect.height / 2);
+  const cardLeft = 12;
+  const cardRight = round(width - 12);
+  const arrowLeft = rect
+    ? round(Math.max(cardLeft + 16, Math.min(cardRight - 16 - 18, rect.x + rect.width / 2 - 9)))
+    : cardLeft + 16;
+  const arrowTop = round(arrowPointsDown ? cardTop + tipHeight : cardTop - 10);
+  const arrowPath = rect && tipHeight > 0
+    ? arrowPointsDown
+      ? `M ${arrowLeft} ${arrowTop} L ${round(arrowLeft + 9)} ${round(arrowTop + 10)} L ${round(arrowLeft + 18)} ${arrowTop} Z`
+      : `M ${arrowLeft} ${round(arrowTop + 10)} L ${round(arrowLeft + 9)} ${arrowTop} L ${round(arrowLeft + 18)} ${round(arrowTop + 10)} Z`
+    : '';
 
   return (
     <View ref={rootRef} pointerEvents={overlayVisible ? 'box-none' : 'none'} style={[StyleSheet.absoluteFill, styles.overlayRoot]}>
       {overlayVisible && rect ? <>
+        <Svg width={round(width)} height={round(height)} style={StyleSheet.absoluteFill} pointerEvents="none">
+          <Path d={maskPath} fill="rgba(0,0,0,0.55)" fillRule="evenodd" />
+          <Path d={roundedHolePath} fill="none" stroke="#F3D48A" strokeWidth={round(2.5)} strokeOpacity={0.95} />
+          {arrowPath ? <Path d={arrowPath} fill="#F3D48A" /> : null}
+        </Svg>
         {blocker('top', { left: 0, top: 0, right: 0, height: top })}
-        {blocker('left', { left: 0, top, width: left, bottom: Math.max(0, height - bottom) })}
-        {blocker('right', { right: 0, top, left: right, bottom: Math.max(0, height - bottom) })}
+        {blocker('left', { left: 0, top, width: left, bottom: blockerBottom })}
+        {blocker('right', { right: 0, top, left: right, bottom: blockerBottom })}
         {blocker('bottom', { left: 0, right: 0, top: bottom, bottom: 0 })}
-        {!targetIsAction ? blocker('target', { left, top, width: right - left, height: bottom - top, backgroundColor: 'transparent' }) : null}
-        <Animated.View pointerEvents="none" style={[styles.ring, isJumpAnywhereStep && styles.jumpAnywhereRing, ringStyle]} />
-      </> : overlayVisible ? blocker('fallback-scrim', { left: 0, top: 0, right: 0, bottom: 0 }) : null}
-      {overlayVisible && targetIsAction && rect ? <Animated.Text pointerEvents="none" style={[styles.directionArrow, isJumpAnywhereStep && styles.jumpAnywhereArrow, arrowStyle, { color: isJumpAnywhereStep ? '#E8B84A' : '#F3D48A' }]} accessibilityLabel="Animated arrow pointing to the highlighted control">
-        {arrowPointsDown ? '\u2193' : '\u2191'}
-      </Animated.Text> : null}
+      </> : null}
       {overlayVisible && displayedStep ? <Animated.View
         onLayout={(event) => {
           const nextHeight = event.nativeEvent.layout.height;
           if (nextHeight !== tipHeight) setTipHeight(nextHeight);
           const nextTop = rect ? placeTip(rect, nextHeight) : Math.max(12, (height - nextHeight) / 2);
-          if (nextTop !== undefined) tipTop.value = reducedMotion ? nextTop : withTiming(nextTop, { duration: 450, easing: Easing.bezier(0.3, 0.7, 0.2, 1) });
+          if (nextTop !== undefined) {
+            const snappedTop = PixelRatio.roundToNearestPixel(nextTop);
+            tipTop.value = reducedMotion ? snappedTop : withTiming(snappedTop, { duration: 450, easing: Easing.bezier(0.3, 0.7, 0.2, 1) });
+          }
         }}
           style={[styles.tip, isJumpAnywhereStep && styles.jumpAnywhereTip, { left: 12, right: 12 }, tipStyle]}
       >
@@ -316,14 +308,9 @@ export function CoachMarkHost({ source, targetVersion }: { source: TargetSource;
 }
 
 const styles = StyleSheet.create({
-  host: { flex: 1, zIndex: 10000, elevation: 10000 },
-  overlayRoot: { zIndex: 10001, elevation: 10001 },
-  scrim: { position: 'absolute', backgroundColor: 'rgba(70,45,50,0.34)', zIndex: 9000, elevation: 9000 },
-  touchBlocker: { position: 'absolute', backgroundColor: 'transparent', zIndex: 9000, elevation: 9000 },
-  ring: { position: 'absolute', borderRadius: 20, borderWidth: 2, borderColor: '#F3D48A', backgroundColor: 'transparent', zIndex: 9001, shadowColor: '#F3D48A', shadowOffset: { width: 0, height: 0 }, shadowRadius: 22, shadowOpacity: 0.55, elevation: 9001 },
-  jumpAnywhereRing: { borderRadius: 15, borderColor: '#E8B84A', shadowColor: '#E8B84A', shadowRadius: 10, shadowOpacity: 0.62 },
-  jumpAnywhereArrow: { fontSize: 10, lineHeight: 8, textShadowColor: '#E8B84A', textShadowRadius: 3 },
-  tip: { position: 'absolute', zIndex: 9003, backgroundColor: '#FFFDF9', borderRadius: 24, paddingHorizontal: 18, paddingVertical: 16, gap: 6, shadowColor: '#462830', shadowOffset: { width: 0, height: 12 }, shadowOpacity: 0.18, shadowRadius: 32, elevation: 9003 },
+  overlayRoot: { zIndex: 10001 },
+  touchBlocker: { position: 'absolute', backgroundColor: 'transparent', zIndex: 9000 },
+  tip: { position: 'absolute', zIndex: 9003, backgroundColor: '#FFFDF9', borderRadius: 24, paddingHorizontal: 18, paddingVertical: 16, gap: 6 },
   jumpAnywhereTip: { paddingHorizontal: 14, paddingVertical: 10, gap: 4, maxHeight: 190 },
   meta: { flexDirection: 'row', alignItems: 'center', gap: 10 },
   progressTrack: { height: 4, flex: 1, borderRadius: 4, backgroundColor: '#F1E8DA', overflow: 'hidden' },
@@ -337,7 +324,6 @@ const styles = StyleSheet.create({
   nextText: { color: '#FFFFFF', fontSize: 13, fontWeight: '600' },
   actionPill: { backgroundColor: '#FBF0D6', borderRadius: 999, paddingHorizontal: 12, paddingVertical: 7 },
   actionText: { color: '#8A6A1F', fontSize: 12, fontWeight: '600' },
-  directionArrow: { position: 'absolute', alignSelf: 'center', fontSize: 42, lineHeight: 46, fontWeight: '900', zIndex: 9004, textShadowColor: '#462830', textShadowRadius: 6, textShadowOffset: { width: 0, height: 2 } },
   finishTutorial: { minHeight: 42, alignItems: 'center', justifyContent: 'center', backgroundColor: '#8A3A46', borderRadius: 12, marginTop: 4, paddingHorizontal: 16 },
   finishTutorialText: { color: '#FFFFFF', fontSize: 14, fontWeight: '700' },
 });

@@ -1,8 +1,276 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { proctorLoginSchema } from '../../features/authentication/validation/proctorLoginSchema';
+import {
+  beginProctorLogout,
+  canRestoreProctorSession,
+  completeProctorLogout,
+  getProctorSessionRevision,
+  getProctorStartupDestination,
+  isProctorLogoutInProgress,
+  isExplicitPublicLandingRequest,
+  isLocallyValidProctorSession,
+  markProctorLoginSucceeded,
+  releaseProctorLogoutFlagAfter,
+  runSingleFlightProctorLogout,
+  runProctorLogoutFlow,
+  setProctorStartupDestination,
+  withProctorLogoutTimeout,
+} from '../../features/authentication/services/proctorSessionBootstrap';
+import { appStorage } from '../../shared/services/storage';
 
 describe('Proctor Mobile Login Validation and Credential Handling', () => {
+  it('shares one concurrent logout result without producing a duplicate-call warning', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let logoutCount = 0;
+    const warnings: string[] = [];
+    const logout = () => runSingleFlightProctorLogout(async () => {
+      logoutCount += 1;
+      await gate;
+    });
+
+    const firstResult = logout();
+    const secondResult = logout();
+    assert.strictEqual(firstResult, secondResult);
+    const first = firstResult.catch((error) => warnings.push(String(error)));
+    const second = secondResult.catch((error) => warnings.push(String(error)));
+    assert.strictEqual(logoutCount, 0);
+    release();
+    await Promise.all([first, second]);
+
+    assert.equal(logoutCount, 1);
+    assert.deepEqual(warnings, []);
+  });
+
+  it('notifies a concurrent caller when another caller started logout first', async () => {
+    let release!: () => void;
+    let signalSessionCleared!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let operationCount = 0;
+    let navigationCount = 0;
+    const first = runSingleFlightProctorLogout(async (onSessionCleared) => {
+      operationCount += 1;
+      signalSessionCleared = onSessionCleared;
+      await gate;
+    });
+    const second = runSingleFlightProctorLogout(
+      async () => { throw new Error('concurrent operation must not run'); },
+      () => { navigationCount += 1; },
+    );
+
+    assert.strictEqual(first, second);
+    await Promise.resolve();
+    signalSessionCleared();
+    assert.equal(navigationCount, 1);
+    release();
+    await Promise.all([first, second]);
+
+    assert.equal(operationCount, 1);
+    assert.equal(navigationCount, 1);
+  });
+
+  it('navigates despite a cleanup step that never settles', async () => {
+    let sessionCleared = false;
+    const events: string[] = [];
+
+    await runProctorLogoutFlow(
+      async (onSessionCleared) => {
+        sessionCleared = true;
+        onSessionCleared();
+        await withProctorLogoutTimeout('test hanging cleanup', () => new Promise<void>(() => undefined), 10);
+      },
+      () => sessionCleared,
+      () => events.push('navigate'),
+      () => events.push('warning'),
+    );
+
+    assert.deepEqual(events, ['navigate', 'warning']);
+  });
+
+  it('releases the logout flag after a failed or timed out operation', async () => {
+    markProctorLoginSucceeded();
+    assert.equal(beginProctorLogout(), true);
+    assert.equal(isProctorLogoutInProgress(), true);
+
+    await assert.rejects(
+      releaseProctorLogoutFlagAfter(() => withProctorLogoutTimeout(
+        'test hanging cleanup',
+        () => new Promise<void>(() => undefined),
+        10,
+      )),
+      /timed out/,
+    );
+
+    assert.equal(isProctorLogoutInProgress(), false);
+  });
+
+  it('allows a new sign-out attempt after the previous flight fails', async () => {
+    let invocationCount = 0;
+    const first = runSingleFlightProctorLogout(async () => {
+      invocationCount += 1;
+      throw new Error('cleanup failed');
+    });
+    await assert.rejects(first, /cleanup failed/);
+
+    await runSingleFlightProctorLogout(async () => {
+      invocationCount += 1;
+    });
+
+    assert.equal(invocationCount, 2);
+  });
+
+  it('runs concurrent logout flow once and navigates to the public landing once', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let logoutCount = 0;
+    let navigationCount = 0;
+    let sessionCleared = false;
+    const warnings: unknown[] = [];
+    const run = () => runProctorLogoutFlow(
+      async (onSessionCleared) => {
+        logoutCount += 1;
+        sessionCleared = true;
+        onSessionCleared();
+        await gate;
+      },
+      () => sessionCleared,
+      () => { navigationCount += 1; },
+      (error) => warnings.push(error),
+    );
+
+    const first = run();
+    const second = run();
+    assert.strictEqual(first, second);
+    release();
+    await Promise.all([first, second]);
+
+    assert.equal(logoutCount, 1);
+    assert.equal(navigationCount, 1);
+    assert.deepEqual(warnings, []);
+  });
+
+  it('navigates to landing before reporting a real cleanup failure', async () => {
+    let sessionCleared = false;
+    const events: string[] = [];
+
+    await runProctorLogoutFlow(
+      async (onSessionCleared) => {
+        sessionCleared = true;
+        onSessionCleared();
+        throw new Error('secondary cleanup failed');
+      },
+      () => sessionCleared,
+      () => events.push('navigate'),
+      () => events.push('warning'),
+    );
+
+    assert.deepEqual(events, ['navigate', 'warning']);
+  });
+
+  it('does not show a warning when concurrent logout callers share a successful flow', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let sessionCleared = false;
+    let warningCount = 0;
+    const run = () => runProctorLogoutFlow(
+      async (onSessionCleared) => {
+        sessionCleared = true;
+        onSessionCleared();
+        await gate;
+      },
+      () => sessionCleared,
+      () => undefined,
+      () => { warningCount += 1; },
+    );
+
+    const first = run();
+    const second = run();
+    release();
+    await Promise.all([first, second]);
+
+    assert.equal(warningCount, 0);
+  });
+
+  it('accepts a stored session when its local exp is still valid', () => {
+    const now = 1_800_000_000_000;
+    assert.equal(
+      isLocallyValidProctorSession({ id: '7', username: 'p', displayName: 'P', roleLabel: 'Proctor', token: 'opaque', exp: now / 1000 + 60 }, now),
+      true,
+    );
+  });
+
+  it('does not restore an expired or malformed stored session', () => {
+    const now = 1_800_000_000_000;
+    const profile = { id: '7', username: 'p', displayName: 'P', roleLabel: 'Proctor', token: 'opaque' };
+    assert.equal(isLocallyValidProctorSession({ ...profile, expires_at: new Date(now - 1).toISOString() }, now), false);
+    assert.equal(isLocallyValidProctorSession({ ...profile, exp: 'not-a-date' }, now), false);
+  });
+
+  it('allows an opaque Sanctum session when no expiration is configured', () => {
+    assert.equal(
+      isLocallyValidProctorSession({ id: '7', username: 'p', displayName: 'P', roleLabel: 'Proctor', token: 'opaque' }),
+      true,
+    );
+  });
+
+  it('prevents stale session restores after logout until a new login succeeds', () => {
+    markProctorLoginSucceeded();
+    setProctorStartupDestination({ route: '/(proctor)/lobby?roomId=2' });
+    const staleRevision = getProctorSessionRevision();
+    assert.equal(canRestoreProctorSession(staleRevision), true);
+
+    assert.equal(beginProctorLogout(), true);
+    assert.equal(beginProctorLogout(), false);
+    assert.equal(getProctorStartupDestination(), null);
+    assert.equal(canRestoreProctorSession(staleRevision), false);
+    completeProctorLogout();
+
+    const loggedOutRevision = getProctorSessionRevision();
+    assert.equal(canRestoreProctorSession(loggedOutRevision), false);
+
+    markProctorLoginSucceeded();
+    const loginRevision = getProctorSessionRevision();
+    assert.equal(canRestoreProctorSession(loginRevision), true);
+  });
+
+  it('recognizes explicit landing requests independently of pending cold-start recovery', () => {
+    assert.equal(isExplicitPublicLandingRequest({ stay: '1' }), true);
+    assert.equal(isExplicitPublicLandingRequest({ from: 'logout' }), true);
+    assert.equal(isExplicitPublicLandingRequest({ from: 'login' }), true);
+    assert.equal(isExplicitPublicLandingRequest({}), false);
+  });
+
+  it('surfaces strict credential storage deletion failures', async () => {
+    const originalDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: {
+        removeItem() {
+          throw new Error('storage unavailable');
+        },
+      },
+    });
+
+    try {
+      await assert.rejects(appStorage.deleteItemStrict('logout-test'), /storage unavailable/);
+    } finally {
+      if (originalDescriptor) {
+        Object.defineProperty(globalThis, 'localStorage', originalDescriptor);
+      } else {
+        Reflect.deleteProperty(globalThis, 'localStorage');
+      }
+    }
+  });
+
   it('accepts valid proctor usernames with letters, numbers, dots, underscores, and hyphens', () => {
     const validUsernames = [
       'proctor',

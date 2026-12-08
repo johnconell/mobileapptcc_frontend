@@ -41,12 +41,15 @@ test('queued incidents retry after disconnection with the same idempotency key',
 
   assert.equal(deliveries.length, 1);
   assert.equal(deliveries[0]?.local_event_id != null, true);
+  const originalTimestamp = deliveries[0]?.occurred_at;
 
   connected = true;
   await SecurityRepository.flushPending();
 
   assert.equal(deliveries.length, 2);
   assert.equal(deliveries[0]?.local_event_id, deliveries[1]?.local_event_id);
+  assert.equal(deliveries[0]?.occurred_at, originalTimestamp);
+  assert.equal(deliveries[1]?.occurred_at, originalTimestamp);
   assert.equal(deliveries[0]?.participation_token, 'participation-token');
   assert.equal('session_id' in (deliveries[1] ?? {}), false);
 
@@ -119,6 +122,29 @@ test('server count sync persists a session and student count across repository r
 
   assert.equal(count, 4);
   assert.equal(await SecurityRepository.getViolationCount('restored-session', 'restored-student'), 4);
+});
+
+test('a lower proctor count cannot reduce the locally persisted violation count', async () => {
+  await appStorage.deleteItem(STORAGE_KEYS.participationToken);
+  const input = {
+    sessionId: 'offline-merge-session',
+    studentId: 'offline-merge-student',
+    studentName: 'Offline Student',
+    type: 'UNPINNED' as const,
+    message: 'The examinee unpinned the app during the examination.',
+  };
+  await SecurityRepository.recordViolation(input);
+  await SecurityRepository.recordViolation(input);
+  await SecurityRepository.recordViolation(input);
+
+  const merged = await SecurityRepository.syncViolationCount(
+    input.sessionId,
+    input.studentId,
+    1,
+  );
+
+  assert.equal(merged, 3);
+  assert.equal(await SecurityRepository.getViolationCount(input.sessionId, input.studentId), 3);
 });
 
 test('an immediate server acknowledgement does not double-count its own incident', async (context) => {

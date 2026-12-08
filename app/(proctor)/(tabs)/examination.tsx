@@ -41,7 +41,6 @@ import {
   ScheduleRepository,
   type OfficialExaminationDay,
 } from '@/features/schedules/repositories/ScheduleRepository';
-import { AuthRepository } from '@/features/authentication/repositories/AuthRepository';
 import { LobbyRepository } from '@/features/lobby/repositories/LobbyRepository';
 import { QUERY_KEYS } from '@/shared/constants';
 import { useProctorStore } from '@/features/proctors/stores/proctorStore';
@@ -53,6 +52,7 @@ import {
 } from '@/features/synchronization/services/ensureExamPack';
 import { OfflineStore } from '@/features/synchronization/services/offlineStore';
 import { OfflineExamRepository } from '@/features/synchronization/services/offlineExamRepository';
+import { resolvePackNoticeAfterRefresh } from '@/features/synchronization/services/packRefreshStatus';
 import { assertCampusWifiForJoin } from '@/features/monitoring/services/campusWifiGate';
 import { shadows } from '@/shared/theme';
 import type { ExamSchedule, ExamSession } from '@/shared/types';
@@ -61,6 +61,7 @@ import { useHardwareBack } from '@/shared/hooks/useHardwareBack';
 import { useAppTheme } from '@/shared/hooks/useAppTheme';
 import { useScheduleRedesignTheme } from '@/features/schedules/components/scheduleRedesignTheme';
 import { userFacingError } from '@/shared/utils/userFacingError';
+import { traceEvent } from '@/shared/utils/debugDiagnostics';
 import { extractNumericScheduleId, matchOpenedRoom } from '@/features/schedules/utils/examScheduleStatus';
 import {
   compareScheduleTimeline,
@@ -78,6 +79,7 @@ if (Platform.OS === 'android' && UIManager.setLayoutAnimationEnabledExperimental
 }
 
 type PackSummary = Awaited<ReturnType<typeof OfflineStore.getPackSummary>>;
+const SCHEDULE_ENTRIES_QUERY_KEY = ['proctor', 'schedule-entries'] as const;
 
 type SelectedSlotDetails = {
   session: ExamSession;
@@ -99,7 +101,6 @@ export default function ProctorExaminationTabScreen() {
   const scheduleTheme = useScheduleRedesignTheme();
   const queryClient = useQueryClient();
   const profile = useProctorStore((s) => s.profile);
-  const setProfile = useProctorStore((s) => s.setProfile);
   const setSelectedSchedule = useProctorStore((s) => s.setSelectedSchedule);
   const setSelectedSession = useProctorStore((s) => s.setSelectedSession);
   const schedulesQuery = useSchedules(Boolean(profile));
@@ -122,7 +123,9 @@ export default function ProctorExaminationTabScreen() {
   const [seeding, setSeeding] = useState(false);
 
   // Tracks multiple expanded schedules simultaneously
-  const [scheduleEntries, setScheduleEntries] = useState<ScheduleEntry[]>([]);
+  const [scheduleEntries, setScheduleEntries] = useState<ScheduleEntry[]>(
+    () => queryClient.getQueryData<ScheduleEntry[]>(SCHEDULE_ENTRIES_QUERY_KEY) ?? [],
+  );
   const [officialDays, setOfficialDays] = useState<OfficialExaminationDay[]>([]);
   const [scheduleEntriesLoading, setScheduleEntriesLoading] = useState(false);
   const [scheduleEntriesError, setScheduleEntriesError] = useState<string | null>(null);
@@ -171,35 +174,36 @@ export default function ProctorExaminationTabScreen() {
 
   const refreshPackData = useCallback(async () => {
     try {
-      const [summary, today, rooms, status] = await Promise.all([
+      const [summary, today, rooms] = await Promise.all([
         OfflineStore.getPackSummary(),
         OfflineStore.isPackDownloadedToday(),
         OfflineStore.getOpenedRooms(),
-        OfflineExamRepository.checkPackUpdateStatus(),
       ]);
       setPackReadError(null);
       setPack(summary);
       setTodayStatus(today);
       setOpenedRooms(rooms);
-      const updateRequired = status.updateRequired || !today.downloadedToday;
-      const updateReason = status.reason ?? (!today.downloadedToday ? 'stale_day' : null);
-      const updateMessage = status.updateRequired
-        ? status.message
-        : !today.downloadedToday
-          ? "Download today's latest examination pack before opening a room."
-          : status.message;
-      setPackNotice({
-        updateRequired,
-        message: updateMessage,
-        rescheduledSince: status.rescheduledSince,
-        rescheduledToday: status.rescheduledToday,
-        questionsChangedSince: status.questionsChangedSince,
-        questionsChangedToday: status.questionsChangedToday,
-        reason: updateReason,
-      });
+      setPackNotice((current) =>
+        resolvePackNoticeAfterRefresh(current, today.downloadedToday, {
+          checked: false,
+          updateRequired: false,
+          message: '',
+          rescheduledSince: 0,
+          rescheduledToday: 0,
+          questionsChangedSince: 0,
+          questionsChangedToday: 0,
+          reason: null,
+        }),
+      );
 
+      const status = await OfflineExamRepository.checkPackUpdateStatus();
+      setPackNotice((current) =>
+        resolvePackNoticeAfterRefresh(current, today.downloadedToday, status),
+      );
+      const updateRequired = status.updateRequired || !today.downloadedToday;
       if (
         !updateRequired ||
+        (!status.checked && today.downloadedToday) ||
         packUpdateInFlightRef.current ||
         Date.now() - lastAutomaticPackAttemptAtRef.current < 60_000
       ) return;
@@ -229,43 +233,28 @@ export default function ProctorExaminationTabScreen() {
         if (!update.ok) throw new Error(update.message);
 
         await queryClient.invalidateQueries({ queryKey: QUERY_KEYS.schedules });
-        const [freshSummary, freshToday, freshRooms, freshStatus] = await Promise.all([
+        const [freshSummary, freshToday, freshRooms] = await Promise.all([
           OfflineStore.getPackSummary(),
           OfflineStore.isPackDownloadedToday(),
           OfflineStore.getOpenedRooms(),
-          OfflineExamRepository.checkPackUpdateStatus(),
         ]);
         setPack(freshSummary);
         setTodayStatus(freshToday);
         setOpenedRooms(freshRooms);
-        setPackNotice({
-          updateRequired: freshStatus.updateRequired || !freshToday.downloadedToday,
-          message: freshStatus.updateRequired
-            ? freshStatus.message
-            : !freshToday.downloadedToday
-              ? "Download today's latest examination pack before opening a room."
-              : freshStatus.message,
-          rescheduledSince: freshStatus.rescheduledSince,
-          rescheduledToday: freshStatus.rescheduledToday,
-          questionsChangedSince: freshStatus.questionsChangedSince,
-          questionsChangedToday: freshStatus.questionsChangedToday,
-          reason: freshStatus.reason ?? (!freshToday.downloadedToday ? 'stale_day' : null),
-        });
+        const freshStatus = await OfflineExamRepository.checkPackUpdateStatus();
+        setPackNotice((current) =>
+          resolvePackNoticeAfterRefresh(current, freshToday.downloadedToday, freshStatus),
+        );
       } catch (error) {
         const message = error instanceof Error ? error.message : 'Unknown download error.';
         console.error('[EXAM SCHEDULES] Automatic exam pack update failed:', {
           errorName: error instanceof Error ? error.name : 'UnknownError',
           message,
         });
-        setPackNotice({
-          updateRequired: true,
-          message: `Automatic exam pack update failed: ${message}`,
-          rescheduledSince: status.rescheduledSince,
-          rescheduledToday: status.rescheduledToday,
-          questionsChangedSince: status.questionsChangedSince,
-          questionsChangedToday: status.questionsChangedToday,
-          reason: updateReason,
-        });
+        setPackNotice((current) => ({
+          ...current,
+          message: `${current.message || 'Exam pack status could not be refreshed.'} Automatic update failed: ${message}`,
+        }));
       } finally {
         packUpdateInFlightRef.current = false;
         setRefreshing(false);
@@ -277,15 +266,6 @@ export default function ProctorExaminationTabScreen() {
       setPackReadError(error instanceof Error ? error.message : 'Saved examination data could not be read.');
     }
   }, [queryClient]);
-
-  useEffect(() => {
-    if (!profile) {
-      void AuthRepository.getCachedSessionFast().then((session) => {
-        if (session) setProfile(session);
-        else router.replace({ pathname: '/', params: { stay: '1', from: 'logout' } } as any);
-      });
-    }
-  }, [profile, setProfile, router]);
 
   useEffect(() => {
     void refreshPackData();
@@ -337,6 +317,7 @@ export default function ProctorExaminationTabScreen() {
   const todayIso = getManilaDateIso(scheduleNowMs);
 
   useEffect(() => {
+    if (schedulesQuery.isLoading && !schedulesQuery.data) return;
     const schedules = schedulesQuery.data ?? [];
     let active = true;
     setScheduleEntriesLoading(schedules.length > 0);
@@ -349,22 +330,29 @@ export default function ProctorExaminationTabScreen() {
     )
       .then((groups) => {
         if (active) {
-          setScheduleEntries(groups.flat());
+          const entries = groups.flat();
+          setScheduleEntries(entries);
+          queryClient.setQueryData(SCHEDULE_ENTRIES_QUERY_KEY, entries);
           setScheduleEntriesLoading(false);
         }
       })
       .catch((error) => {
         console.error('Failed to load schedule time slots:', error);
         if (active) {
-          setScheduleEntries([]);
+          const cachedEntries = queryClient.getQueryData<ScheduleEntry[]>(
+            SCHEDULE_ENTRIES_QUERY_KEY,
+          );
+          if (!cachedEntries?.length) {
+            setScheduleEntries([]);
+            setScheduleEntriesError('Unable to load examination time slots.');
+          }
           setScheduleEntriesLoading(false);
-          setScheduleEntriesError('Unable to load examination time slots.');
         }
       });
     return () => {
       active = false;
     };
-  }, [schedulesQuery.data, scheduleEntriesAttempt]);
+  }, [queryClient, schedulesQuery.data, schedulesQuery.isLoading, scheduleEntriesAttempt]);
 
   useEffect(() => {
     let active = true;
@@ -378,10 +366,6 @@ export default function ProctorExaminationTabScreen() {
 
   const scheduleDataLoading =
     schedulesQuery.isLoading ||
-    schedulesQuery.cloudRefreshState === 'loading' ||
-    (schedulesQuery.cloudRefreshState === 'checking' &&
-      internetAvailable !== false &&
-      !schedulesQuery.data?.length) ||
     scheduleEntriesLoading;
   const scheduleLoadingTimedOut = useSkeletonLoadingTimeout(
     scheduleDataLoading,
@@ -390,16 +374,16 @@ export default function ProctorExaminationTabScreen() {
   );
   const showScheduleSkeleton =
     scheduleDataLoading &&
+    !scheduleEntries.length &&
     !scheduleLoadingTimedOut &&
     !(
       internetAvailable !== true &&
       schedulesQuery.data?.some((schedule) => schedule.offlineReady)
     );
   const scheduleLoadingError =
-    scheduleLoadingTimedOut ||
-    schedulesQuery.isError ||
-    schedulesQuery.cloudRefreshState === 'error' ||
-    Boolean(scheduleEntriesError);
+    (!scheduleEntries.length && scheduleLoadingTimedOut) ||
+    (!scheduleEntries.length && schedulesQuery.isError) ||
+    (!scheduleEntries.length && Boolean(scheduleEntriesError));
 
   const retryScheduleLoading = () => {
     setScheduleEntriesError(null);
@@ -652,12 +636,20 @@ export default function ProctorExaminationTabScreen() {
     // Otherwise, validate and open room
     const executeOpenRoom = async () => {
       setBusy(true);
+      const openStartedAt = Date.now();
+      traceEvent('room.open.start', { scheduleId: selectedSlot.sidNum, roomId: selectedSlot.roomId });
       try {
         // 2. Wi-Fi check
         const { PeerExamClient } = await import('@/features/examinations/services/peerExamClient');
+        traceEvent('room.open.peer-client-clear.start');
         await PeerExamClient.clear();
+        traceEvent('room.open.peer-client-clear.end');
+        traceEvent('room.open.pack-check.start');
         const hasPack = await OfflineStore.hasPack();
+        traceEvent('room.open.pack-check.end', { hasPack });
+        traceEvent('room.open.wifi-check.start', { requiresServer: !hasPack });
         const wifiCheck = await assertCampusWifiForJoin({ requireServer: !hasPack, isProctor: true });
+        traceEvent('room.open.wifi-check.end', { ok: wifiCheck.ok, reason: wifiCheck.ok ? null : wifiCheck.message });
 
         if (!wifiCheck.ok) {
           Alert.alert(
@@ -668,11 +660,13 @@ export default function ProctorExaminationTabScreen() {
         }
 
         // 3. Ensure lobby / open room
+        traceEvent('room.open.ensure-lobby.start', { source: hasPack ? 'offline-pack' : 'cloud-or-existing' });
         const snapshot = await LobbyRepository.ensureLobby(
           selectedSlot.session.id,
           undefined,
           String(selectedSlot.roomId),
         );
+        traceEvent('room.open.ensure-lobby.end', { status: snapshot?.status ?? null, elapsedMs: Date.now() - openStartedAt });
 
         // 4. Update opened rooms
         const updatedOpened = await OfflineStore.getOpenedRooms();
@@ -687,6 +681,7 @@ export default function ProctorExaminationTabScreen() {
         router.push(`/(proctor)/lobby?${new URLSearchParams(queryParams).toString()}` as any);
         router.replace(`/(proctor)/lobby?${new URLSearchParams(queryParams).toString()}` as any);
       } catch (err) {
+        traceEvent('room.open.error', { message: err instanceof Error ? err.message : String(err), elapsedMs: Date.now() - openStartedAt });
         console.error('Failed to open examination room:', {
           errorName: err instanceof Error ? err.name : 'UnknownError',
         });
@@ -695,6 +690,7 @@ export default function ProctorExaminationTabScreen() {
           userFacingError(err, 'Unable to open this examination room. Check the room data and local Wi-Fi, then try again.'),
         );
       } finally {
+        traceEvent('room.open.end', { elapsedMs: Date.now() - openStartedAt });
         setBusy(false);
       }
     };
@@ -1151,7 +1147,7 @@ export default function ProctorExaminationTabScreen() {
           </View>
         }
         ListEmptyComponent={
-          schedulesQuery.isLoading || schedulesQuery.cloudRefreshState === 'loading' ? null : searchQuery ? (
+          schedulesQuery.isLoading ? null : searchQuery ? (
             <EmptyState title="No matching schedules found" />
           ) : !internetAvailable ? (
             <View style={styles.offlineEmptyState}>

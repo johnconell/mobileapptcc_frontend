@@ -47,6 +47,70 @@ export type OfflineRoomDecision =
       recoveryRequired: boolean;
     };
 
+export type ProctorRoomAccess = {
+  kind: 'mine' | 'open' | 'locked';
+  canOpen: boolean;
+  claimRequired: boolean;
+  reason: 'assigned_to_another' | 'owned_by_another' | 'active_room_conflict' | 'ended' | null;
+};
+
+/** Shared assignment rule for online room-list responses and offline packs. */
+export function getProctorRoomAccess(input: {
+  actorId: number | null | undefined;
+  assignedProctorId: number | null | undefined;
+  ownerId?: number | null;
+  hasOtherActiveRoom?: boolean;
+  ended?: boolean;
+}): ProctorRoomAccess {
+  const actorId = positiveInteger(input.actorId);
+  const assignedProctorId = positiveInteger(input.assignedProctorId);
+  const ownerId = positiveInteger(input.ownerId);
+
+  if (assignedProctorId != null && assignedProctorId !== actorId) {
+    return { kind: 'locked', canOpen: false, claimRequired: false, reason: 'assigned_to_another' };
+  }
+  if (ownerId != null && ownerId !== actorId) {
+    return { kind: 'locked', canOpen: false, claimRequired: false, reason: 'owned_by_another' };
+  }
+  if (input.ended) {
+    return { kind: 'locked', canOpen: false, claimRequired: false, reason: 'ended' };
+  }
+  if (input.hasOtherActiveRoom) {
+    return { kind: 'locked', canOpen: false, claimRequired: false, reason: 'active_room_conflict' };
+  }
+  if (
+    actorId != null &&
+    (assignedProctorId === actorId || ownerId === actorId)
+  ) {
+    return { kind: 'mine', canOpen: true, claimRequired: false, reason: null };
+  }
+  return { kind: 'open', canOpen: true, claimRequired: true, reason: null };
+}
+
+/** Apply the shared assignment rule to the online rooms endpoint response. */
+export function resolveOnlineProctorRoomAccess(input: {
+  actorId: number | null | undefined;
+  assignedProctorId: number | null | undefined;
+  ownerId?: number | null;
+  status?: string | null;
+  studentCount: number;
+  apiCanOpen?: boolean;
+  authorizationReason?: string | null;
+}): ProctorRoomAccess {
+  const ended = String(input.status ?? '').toLowerCase() === 'ended';
+  const access = getProctorRoomAccess({
+    actorId: input.actorId,
+    assignedProctorId: input.assignedProctorId,
+    ownerId: input.ownerId,
+    ended,
+  });
+  const legacyAssignmentDenial = /not available for your current assignment|already have an assigned room|only rooms assigned to you/i
+    .test(input.authorizationReason ?? '');
+  const canOpen = positiveInteger(input.actorId) != null && access.canOpen && !ended && input.studentCount > 0 &&
+    (input.apiCanOpen === true || (access.kind === 'open' && legacyAssignmentDenial));
+  return { ...access, canOpen, claimRequired: access.claimRequired && canOpen };
+}
+
 const RECOVERY_MESSAGE =
   'Room assignment data is missing or outdated on the proctor phone. Ask the proctor to connect to the internet, update the examination pack, and reopen this room.';
 
@@ -219,40 +283,25 @@ export function validateOfflineProctorRoom(input: {
       recoveryRequired: false,
     };
   }
-  if (assignedProctorId === actorId) {
-    if (input.hasOtherActiveRoom) {
-      return {
-        ok: false,
-        code: 'active_room_conflict',
-        message: 'You already manage another active examination room. Close it before opening this room.',
-        recoveryRequired: false,
-      };
-    }
-    return { ok: true };
-  }
-
-  if (input.locallyClaimed) return { ok: true };
-
-  const hasAssignedDuty = schedule?.rooms?.some(
-    (candidate) => positiveInteger(candidate.proctor_id) === actorId,
-  );
-  if (hasAssignedDuty || input.hasOtherActiveRoom) {
+  const access = getProctorRoomAccess({
+    actorId,
+    assignedProctorId,
+    ownerId: input.locallyClaimed ? actorId : null,
+    hasOtherActiveRoom: input.hasOtherActiveRoom,
+  });
+  if (access.kind === 'locked') {
     return {
       ok: false,
-      code: 'active_room_conflict',
-      message: hasAssignedDuty
-        ? 'You already have an assigned room for this examination schedule. Please open your assigned room.'
-        : 'You already manage another active examination room. Close it before claiming this room.',
+      code: access.reason === 'assigned_to_another' || access.reason === 'owned_by_another'
+        ? 'unauthorized_proctor'
+        : 'active_room_conflict',
+      message: access.reason === 'assigned_to_another'
+        ? 'This room is assigned to another proctor. Please select your assigned room.'
+        : 'You already manage another active examination room. Close it before opening this room.',
       recoveryRequired: false,
     };
   }
-
-  return {
-    ok: false,
-    code: 'unassigned_room',
-    message: 'This room is unassigned. Only rooms assigned to you may be opened.',
-    recoveryRequired: false,
-  };
+  return { ok: true };
 }
 
 export function validateOfflineHostRoom(input: {

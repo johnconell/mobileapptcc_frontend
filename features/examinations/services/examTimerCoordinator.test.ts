@@ -212,6 +212,7 @@ test('timer: useExamStore locks answering when expired or reconciling and preser
     startedAt: '2026-11-02T08:00:00.000Z',
     deadline: '2026-11-02T09:00:00.000Z',
     attemptId: 'att-101',
+    serverTime: '2026-11-02T08:00:00.000Z',
   });
 
   // Answer while active

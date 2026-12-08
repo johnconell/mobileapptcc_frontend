@@ -16,7 +16,10 @@ export { useExamSecurity } from '@/features/examinations/hooks/useExamSecurity';
 export { useKioskMode } from '@/features/examinations/hooks/useKioskMode';
 export { useExamTimer } from '@/features/examinations/hooks/useExamTimer';
 export { useViolationMonitor } from '@/features/monitoring/hooks/useViolationMonitor';
-export { ExamWifiDisconnectOverlay } from '@/features/examinations/components/ExamWifiDisconnectOverlay';
+export { ReconnectingOverlay } from '@/features/examinations/components/ReconnectingOverlay';
+export type { ReconnectVariant, ReconnectState } from '@/features/examinations/components/ReconnectingOverlay';
+export { computeReconnectState } from '@/features/examinations/services/reconnectState';
+export type { ComputeReconnectStateInput } from '@/features/examinations/services/reconnectState';
 export {
   ExamProcessChrome,
   ExamProcessActions,

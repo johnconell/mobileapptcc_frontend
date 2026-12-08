@@ -3,7 +3,20 @@
   <head>
     <meta charset="utf-8" />
     <meta httpEquiv="X-UA-Compatible" content="IE=edge" />
-    <meta name="viewport" content="width=device-width, initial-scale=1, shrink-to-fit=no" />
+    <meta name="viewport" id="vp" content="width=768, user-scalable=yes">
+<script>
+  (function () {
+    var isPhone = Math.min(screen.width, screen.height) < 768;
+    if (!isPhone) {
+      document.getElementById('vp')
+        .setAttribute('content', 'width=device-width, initial-scale=1');
+    }
+  })();
+</script>
+<style>
+  html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; max-width: 100%; overflow-x: hidden; }
+  body { max-width: 100%; overflow-x: hidden; }
+</style>
     <title>TCC Entrance Exam</title>
     <!-- The `react-native-web` recommended style reset: https://necolas.github.io/react-native-web/docs/setup/#root-element -->
     <style id="expo-reset">

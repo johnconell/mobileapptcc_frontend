@@ -3,17 +3,25 @@ import { useCallback, useEffect, useState } from 'react';
 import * as Network from 'expo-network';
 import { QUERY_KEYS } from '@/shared/constants';
 import { ScheduleRepository } from '@/features/schedules/repositories/ScheduleRepository';
-import type { ExamSchedule } from '@/shared/types';
+import { traceEvent } from '@/shared/utils/debugDiagnostics';
 
 export function useSchedules(enabled = true) {
   const queryClient = useQueryClient();
-  const [cloudRefreshState, setCloudRefreshState] = useState<
-    'checking' | 'loading' | 'error' | 'done'
-  >('checking');
   const [refreshAttempt, setRefreshAttempt] = useState(0);
   const query = useQuery({
     queryKey: QUERY_KEYS.schedules,
-    queryFn: () => ScheduleRepository.getLocalSchedules(),
+    queryFn: async () => {
+      const startedAt = Date.now();
+      traceEvent('schedules.local.start');
+      try {
+        const schedules = await ScheduleRepository.getLocalSchedules();
+        traceEvent('schedules.local.end', { count: schedules.length, source: 'pack+saved-catalog', elapsedMs: Date.now() - startedAt });
+        return schedules;
+      } catch (error) {
+        traceEvent('schedules.local.error', { message: error instanceof Error ? error.message : String(error), elapsedMs: Date.now() - startedAt });
+        throw error;
+      }
+    },
     enabled,
     staleTime: 30_000,
     retry: false,
@@ -21,35 +29,27 @@ export function useSchedules(enabled = true) {
 
   useEffect(() => {
     if (!enabled) {
-      setCloudRefreshState('done');
       return undefined;
     }
     let active = true;
-    let initialAttempt = true;
     const refresh = async () => {
       const network = await Network.getNetworkStateAsync().catch(() => null);
+      traceEvent('schedules.network', { isConnected: network?.isConnected ?? null, isInternetReachable: network?.isInternetReachable ?? null, type: network?.type ?? null, ipAddress: (network as { details?: { ipAddress?: string | null } } | null)?.details?.ipAddress ?? null });
       if (!active) return;
-      if (network?.isInternetReachable !== true) {
-        if (initialAttempt) setCloudRefreshState('done');
-        initialAttempt = false;
-        return;
-      }
-      const localSchedules = queryClient.getQueryData<ExamSchedule[]>(QUERY_KEYS.schedules);
-      if (initialAttempt) {
-        setCloudRefreshState(localSchedules?.length ? 'done' : 'loading');
-      }
+      if (network?.isInternetReachable !== true) return;
       try {
-        const schedules = await ScheduleRepository.refreshSchedulesFromCloud();
+        const startedAt = Date.now();
+        traceEvent('schedules.api.start');
+        await ScheduleRepository.refreshSchedulesFromCloud();
+        const schedules = await ScheduleRepository.getLocalSchedules();
+        traceEvent('schedules.api.end', { count: schedules.length, elapsedMs: Date.now() - startedAt });
         if (active) {
           queryClient.setQueryData(QUERY_KEYS.schedules, schedules);
-          if (initialAttempt) setCloudRefreshState('done');
         }
-      } catch {
-        if (active && initialAttempt && !localSchedules?.length) {
-          setCloudRefreshState('error');
-        }
+      } catch (error) {
+        traceEvent('schedules.api.error', { message: error instanceof Error ? error.message : String(error) });
+        // A cloud failure never changes the local schedule result into an error.
       }
-      initialAttempt = false;
     };
     void refresh();
     const interval = setInterval(() => void refresh(), 30_000);
@@ -69,7 +69,6 @@ export function useSchedules(enabled = true) {
     isLoading: query.isLoading,
     isError: query.isError,
     refetch: query.refetch,
-    cloudRefreshState,
     retryCloudRefresh,
   };
 }

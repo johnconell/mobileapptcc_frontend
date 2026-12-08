@@ -1,4 +1,5 @@
 import React from 'react';
+import { Modal } from 'react-native';
 import { ViolationWarningScreen } from '@/features/examinations/components/ViolationWarningScreen';
 
 interface UnpinnedViolationOverlayProps {
@@ -21,15 +22,23 @@ export function UnpinnedViolationOverlay({
   onReturn,
 }: UnpinnedViolationOverlayProps) {
   return (
-    <ViolationWarningScreen
+    <Modal
       visible={visible}
-      current={current}
-      max={max}
-      title="You left the examination"
-      message={message}
-      error={error}
-      isBusy={isRepinning}
-      onReturn={onReturn}
-    />
+      animationType="none"
+      transparent={false}
+      statusBarTranslucent
+      onRequestClose={() => undefined}
+    >
+      <ViolationWarningScreen
+        visible={visible}
+        current={current}
+        max={max}
+        title="You left the examination"
+        message={message}
+        error={error}
+        isBusy={isRepinning}
+        onReturn={onReturn}
+      />
+    </Modal>
   );
 }

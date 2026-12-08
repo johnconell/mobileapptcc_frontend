@@ -23,6 +23,7 @@ const initialAnswers: Record<string, ExamAnswer> = {};
 const initialFlags: Record<string, boolean> = {};
 
 export const usePracticeStore = create<PracticeState>((set, get) => ({
+  returnRoute: '/',
   sessionCode: 'K7M2P9QX',
   passkey: '',
   applicant: MOCK_APPLICANT,
@@ -33,7 +34,7 @@ export const usePracticeStore = create<PracticeState>((set, get) => ({
   answers: initialAnswers,
   flags: initialFlags,
   currentIndex: 0,
-  navMode: 'one_at_a_time',
+  navMode: 'scroll',
   remainingSeconds: PRACTICE_DURATION_SECONDS,
   totalDurationSeconds: PRACTICE_DURATION_SECONDS,
   timerRunning: false,
@@ -183,7 +184,7 @@ export const usePracticeStore = create<PracticeState>((set, get) => ({
       answers: {},
       flags: {},
       currentIndex: 0,
-      navMode: 'one_at_a_time',
+      navMode: 'scroll',
       remainingSeconds: PRACTICE_DURATION_SECONDS,
       timerRunning: false,
       isSubmitting: false,
@@ -201,6 +202,7 @@ export const usePracticeStore = create<PracticeState>((set, get) => ({
 
   resetPractice: () =>
     set({
+      returnRoute: '/',
       sessionCode: 'K7M2P9QX',
       passkey: '',
       agreed: false,
@@ -208,7 +210,7 @@ export const usePracticeStore = create<PracticeState>((set, get) => ({
       answers: {},
       flags: {},
       currentIndex: 0,
-      navMode: 'one_at_a_time',
+      navMode: 'scroll',
       remainingSeconds: PRACTICE_DURATION_SECONDS,
       timerRunning: false,
       isSubmitting: false,
@@ -223,6 +225,8 @@ export const usePracticeStore = create<PracticeState>((set, get) => ({
       hasFlaggedQ1: false,
       hasAnsweredCurrent: false,
     }),
+
+  setReturnRoute: (returnRoute) => set({ returnRoute }),
 
   setTutorialActive: (active: boolean) => set({ tutorialActive: active }),
 

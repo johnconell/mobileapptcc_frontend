@@ -8,6 +8,7 @@
       "developmentClient": true,
       "distribution": "internal",
       "android": {
+        "image": "sdk-54",
         "buildType": "apk"
       },
       "env": {
@@ -19,6 +20,7 @@
     "preview": {
       "distribution": "internal",
       "android": {
+        "image": "sdk-54",
         "buildType": "apk"
       },
       "env": {
@@ -34,6 +36,7 @@
         "distribution": "store"
       },
       "android": {
+        "image": "sdk-54",
         "buildType": "apk"
       },
       "env": {
@@ -44,6 +47,7 @@
     "production-store": {
       "autoIncrement": true,
       "android": {
+        "image": "sdk-54",
         "buildType": "app-bundle"
       },
       "env": {

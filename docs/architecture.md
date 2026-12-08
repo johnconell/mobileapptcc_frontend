@@ -81,7 +81,12 @@ use, and keep the app open while the room is active. Android shows an ongoing
 exam-room notification and the host service holds partial CPU and Wi-Fi locks
 while the room is running. These protections reduce background suspension, but
 they cannot keep the LAN listener alive after a force-stop or power-off; opening
-the app again restores the saved room and rebinds its listener.
+the app again waits for local storage hydration and resolves the persisted
+open-room state before routing. The lobby then shows its connecting state while
+rebinding the listener. Leaving the lobby returns to
+Examination Schedules without closing the room; its open-room card returns to
+the same saved lobby. Closing the lobby or ending the exam clears/ends the saved
+room so it is not restored as an active lobby on the next launch.
 
 ## Setup
 

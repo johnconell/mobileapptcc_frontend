@@ -5,11 +5,13 @@
 - `POST /api/v1/proctor/login` via `AuthRepository`.
 - Google: `features/authentication/services/proctorGoogleAuth.ts` + backend `/api/v1/proctor/google/*`.
 - After pack download, session is bundled (`OfflineStore.bundleProctorSession`). Logout clears it.
+- Logout clears local session state first, then invalidates the server token in the background; the downloaded pack and queued results are preserved.
 
 ## Navigation
 
 - Landing uses `router.push('/(proctor)/login')`.
 - Logged-out proctor group is a real Stack so hardware back can pop to landing.
+- Successful logout dismisses the nested stack and replaces it with the landing route.
 - Tab screens live under `app/(proctor)/(tabs)/`.
 
 ## Exam engine (do not rewrite casually)

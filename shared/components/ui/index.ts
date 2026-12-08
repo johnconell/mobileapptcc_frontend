@@ -35,4 +35,5 @@ export { BottomBar } from './BottomBar';
 export { ExamViewToggle, type ExamViewToggleProps } from './ExamViewToggle';
 export { QuestionNavigatorSheet } from './QuestionNavigatorSheet';
 export { SubmitConfirmDialog } from './SubmitConfirmDialog';
+export { SubmitExamSheet } from './SubmitExamSheet';
 export { AppButton, Row } from './primitives';

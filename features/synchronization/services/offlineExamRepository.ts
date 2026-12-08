@@ -21,6 +21,7 @@ import * as Crypto from 'expo-crypto';
 import * as Network from 'expo-network';
 import { appStorage } from '@/shared/services/storage';
 import { STORAGE_KEYS } from '@/shared/constants';
+import { getPassingPercentage } from '@/features/examinations/utils/grading';
 import {
   validateOfflineRoomAssignment,
   type OfflineRoomAuthority,
@@ -607,14 +608,7 @@ export function grade(
     };
   });
   const score = Math.round((correct / total) * 10000) / 100;
-  const passing =
-    Number((pack as { grading_settings?: Array<{ passing_percentage?: number }> }).grading_settings?.[0]
-      ?.passing_percentage) > 0
-      ? Number(
-          (pack as { grading_settings?: Array<{ passing_percentage?: number }> }).grading_settings?.[0]
-            ?.passing_percentage,
-        )
-      : 50;
+  const passing = getPassingPercentage(pack);
   return {
     score,
     items_correct: correct,
@@ -759,6 +753,7 @@ export const OfflineExamRepository = {
   async checkPackUpdateStatus(options?: {
     examDate?: string;
   }): Promise<{
+    checked: boolean;
     updateRequired: boolean;
     packRevision: number | null;
     rescheduledSince: number;
@@ -773,6 +768,7 @@ export const OfflineExamRepository = {
     const todayCheck = await OfflineStore.isPackDownloadedToday();
     if (!todayCheck.downloadedToday) {
       return {
+        checked: false,
         updateRequired: true,
         packRevision: null,
         rescheduledSince: 0,
@@ -788,6 +784,7 @@ export const OfflineExamRepository = {
     const network = await Network.getNetworkStateAsync().catch(() => null);
     if (network?.isInternetReachable !== true) {
       return {
+        checked: false,
         updateRequired: false,
         packRevision: null,
         rescheduledSince: 0,
@@ -880,6 +877,7 @@ export const OfflineExamRepository = {
       }
 
       return {
+        checked: true,
         updateRequired,
         packRevision,
         rescheduledSince,
@@ -893,6 +891,7 @@ export const OfflineExamRepository = {
       };
     } catch {
       return {
+        checked: false,
         updateRequired: false,
         packRevision: null,
         rescheduledSince: 0,

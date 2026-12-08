@@ -110,7 +110,7 @@ export function PracticeTutorialProvider({ children }: { children: React.ReactNo
 
   return (
     <TutorialContext.Provider value={context}>
-      <View style={{ flex: 1, zIndex: 10000, elevation: 10000 }}>
+      <View style={{ flex: 1, zIndex: 10000 }}>
         {children}
         <CoachMarkHost source="screen" targetVersion={targetVersion} />
       </View>

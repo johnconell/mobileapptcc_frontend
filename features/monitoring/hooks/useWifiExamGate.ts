@@ -5,6 +5,10 @@ import * as Network from 'expo-network';
 import { PeerExamClient } from '@/features/examinations/services/peerExamClient';
 import { shouldOfferReconnectExit } from '@/features/monitoring/services/reconnectExitPolicy';
 import { observeProctorDisconnectProbe } from '@/features/monitoring/services/proctorDisconnectRecovery';
+import {
+  comparePeerWifiSsid,
+  normalizePeerWifiSsid,
+} from '@/features/monitoring/services/peerAutoReconnectPolicy';
 
 export type WifiDisconnectReason =
   | 'wifi_lost'               // Wi-Fi turned off or disconnected entirely
@@ -134,12 +138,15 @@ export function useWifiExamGate({
       try {
         const netState = await Network.getNetworkStateAsync();
         const isWifi = netState.type === Network.NetworkStateType.WIFI;
-        const currentSsid = ((netState as Record<string, unknown>).ssid as string | undefined) ?? '';
+        const netDetails = (netState as { details?: { ssid?: string | null } }).details;
+        const currentSsid = normalizePeerWifiSsid(
+          (netState as { ssid?: string | null }).ssid ?? netDetails?.ssid,
+        ) ?? '';
         const isPeer = await PeerExamClient.isActive();
-        const peerTarget = isPeer ? await PeerExamClient.getTarget() : null;
-        const expectedSsid = peerTarget?.wifiSsid ?? '';
-        const cleanCurrent = currentSsid.replace(/^"|"$/g, '').trim();
-        const cleanExpected = expectedSsid.replace(/^"|"$/g, '').trim();
+        let peerTarget = isPeer ? await PeerExamClient.getTarget() : null;
+        let expectedSsid = peerTarget?.wifiSsid ?? '';
+        let cleanExpected = normalizePeerWifiSsid(expectedSsid) ?? '';
+        const cleanCurrent = currentSsid;
         let serverReachable = true;
         let reason: WifiDisconnectReason = 'wifi_lost';
 
@@ -147,14 +154,28 @@ export function useWifiExamGate({
           serverReachable = false;
           reason = 'wifi_lost';
         } else if (isPeer) {
-          const ssidsKnown =
-            cleanCurrent.length > 0 &&
-            cleanExpected.length > 0 &&
-            cleanCurrent.toLowerCase() !== '<unknown ssid>';
+          let ssidComparison = comparePeerWifiSsid(cleanCurrent, cleanExpected, false);
+          let refreshedNetworkIdentity = false;
+          if (ssidComparison === 'unverified_mismatch') {
+            refreshedNetworkIdentity = await PeerExamClient.refreshHostOnLan();
+            if (refreshedNetworkIdentity) {
+              peerTarget = await PeerExamClient.getTarget();
+              expectedSsid = peerTarget?.wifiSsid ?? '';
+              cleanExpected = normalizePeerWifiSsid(expectedSsid) ?? '';
+              ssidComparison = comparePeerWifiSsid(cleanCurrent, cleanExpected, true);
+            }
+          }
 
-          if (ssidsKnown && cleanCurrent.toLowerCase() !== cleanExpected.toLowerCase()) {
+          if (ssidComparison === 'mismatch') {
             serverReachable = false;
             reason = 'wrong_network';
+          } else if (ssidComparison === 'unverified_mismatch') {
+            // The QR may describe Wi-Fi A while the proctor has already
+            // rebound to Wi-Fi B. Until discovery confirms the host's current
+            // SSID, do not report the student's network as a violation.
+            await PeerExamClient.ping();
+            serverReachable = false;
+            reason = 'proctor_network_change';
           } else {
             serverReachable = await PeerExamClient.ping();
             if (!serverReachable) reason = 'proctor_network_change';

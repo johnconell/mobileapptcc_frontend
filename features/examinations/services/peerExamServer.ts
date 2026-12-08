@@ -182,6 +182,7 @@ type PeerSessionState = {
   status: 'lobby_open' | 'in_progress' | 'ended';
   openedAt: string;
   startedAt: string | null;
+  startAt?: string | null;
   endedAt: string | null;
   endsAt?: string | null;
   emergencySuspendedAt?: string | null;
@@ -866,6 +867,8 @@ function statusPayload(student: PeerStudentState | null, token?: string) {
     violationLimit: clampViolationLimit(session.violationLimit),
     startPhase: student?.startPhase ?? 'waiting',
     startSeq: session.startSeq ?? 0,
+    startedAt: session.startedAt,
+    startAt: session.startAt ?? session.startedAt,
     serverTime: Date.now(),
     v: session.startSeq ?? (session.status === 'in_progress' ? 2 : 1),
   };
@@ -924,14 +927,15 @@ function applyStartAck(student: PeerStudentState, phase: 'received' | 'entered')
 }
 
 function remainingSeconds(state: PeerSessionState): number | null {
-  if (state.status !== 'in_progress' || !state.startedAt) return null;
+  const startAt = state.startAt ?? state.startedAt;
+  if (state.status !== 'in_progress' || !startAt) return null;
   const endsAtMs = state.endsAt
     ? new Date(state.endsAt).getTime()
-    : new Date(state.startedAt).getTime() + state.durationMinutes * 60_000;
+    : new Date(startAt).getTime() + state.durationMinutes * 60_000;
   const nowMs = state.emergencySuspendedAt
     ? new Date(state.emergencySuspendedAt).getTime()
     : Date.now();
-  return Math.max(0, Math.round((endsAtMs - nowMs) / 1000));
+  return Math.max(0, Math.min(state.durationMinutes * 60, Math.round((endsAtMs - nowMs) / 1000)));
 }
 
 function allStudentsFinished(state: PeerSessionState): boolean {
@@ -1107,11 +1111,12 @@ async function buildSnapshot(state: PeerSessionState): Promise<LobbySnapshot> {
       remainingSeconds: remainingSeconds(state),
       durationMinutes: state.durationMinutes,
       startedAt: state.startedAt,
+      startAt: state.startAt ?? state.startedAt,
       endsAt:
         state.endsAt ??
-        (state.startedAt && state.durationMinutes
+        ((state.startAt ?? state.startedAt) && state.durationMinutes
           ? new Date(
-              new Date(state.startedAt).getTime() + state.durationMinutes * 60_000,
+              new Date((state.startAt ?? state.startedAt) as string).getTime() + state.durationMinutes * 60_000,
             ).toISOString()
           : null),
     },
@@ -1299,6 +1304,7 @@ function registerRoutes(mod: HttpServerModule) {
       schedule_id: session.scheduleId,
       room_id: session.roomId,
       peer_identity_public_key: session.peerIdentityPublicKey,
+      wifi_ssid: session.wifiSsid,
     });
   });
 
@@ -3080,6 +3086,7 @@ function registerRoutes(mod: HttpServerModule) {
       violationLimit: clampViolationLimit(session.violationLimit),
       serverTime: serverNow,
       startedAt: session.startedAt,
+      startAt: session.startAt ?? session.startedAt,
       endsAt: effectiveEndsAt,
       durationMinutes: session.durationMinutes,
     });
@@ -3297,6 +3304,14 @@ async function refreshPeerHostIp(): Promise<string | null> {
   hostIp = ip;
   hostNetworkKey = network.key;
 
+  if (session && (ip !== previousHost || networkIdentityChanged)) {
+    // Make the new Wi-Fi identity visible to discovery before the listener
+    // accepts clients on the rebound interface.
+    session.wifiSsid = network.wifiSsid;
+    session.wifiBssid = network.wifiBssid;
+    await persist();
+  }
+
   if (action === 'mark_unavailable') {
     const mod = loadHttpServer();
     try {
@@ -3335,15 +3350,6 @@ async function refreshPeerHostIp(): Promise<string | null> {
       notify();
       console.warn('[PEER SERVER] LAN listener rebind will be retried:', error);
     }
-  }
-
-  if (session && (ip !== previousHost || networkIdentityChanged)) {
-    // Replace stale labels, including with null when the OS hides SSID/BSSID
-    // on the new interface. The student gate then falls back to LAN reachability
-    // instead of incorrectly treating Wi-Fi B as Wi-Fi A.
-    session.wifiSsid = network.wifiSsid;
-    session.wifiBssid = network.wifiBssid;
-    await persist();
   }
 
   if (ip !== previousHost || action !== 'none') {
@@ -3482,6 +3488,7 @@ export const PeerExamServer = {
       if (!saved) return false;
       session = saved;
       delete (session as PeerSessionState & { hostIp?: string | null }).hostIp;
+      session.startAt = session.startAt ?? session.startedAt;
       session.violationLimit = clampViolationLimit(session.violationLimit);
       session.startSeq = Number(session.startSeq ?? (session.status === 'in_progress' ? 1 : 0));
       // Keep the values captured when the room started. In particular, the
@@ -3789,6 +3796,7 @@ export const PeerExamServer = {
         status: 'lobby_open',
         openedAt: new Date().toISOString(),
         startedAt: null,
+        startAt: null,
         endedAt: null,
         durationMinutes: pack.examination_settings?.duration_minutes ?? 60,
         violationLimit: resolveRoomViolationLimit(pack.examination_settings?.max_violations),
@@ -3860,21 +3868,23 @@ export const PeerExamServer = {
     }
     console.log('[PROCTOR] Examination Started');
     const now = new Date();
-    const nowIso = now.toISOString();
+    const startAtIso = new Date(now.getTime() + 5_000).toISOString();
     // Requests still waiting for a proctor decision cannot become late
     // admissions once the examination starts. Keep the record for audit and
     // let the student receive a clear declined/blocked result.
     for (const student of Object.values(session.students)) {
       if ((student.approvalStatus ?? 'pending') === 'pending') {
         student.approvalStatus = 'declined';
-        student.declinedAt = nowIso;
+        student.declinedAt = now.toISOString();
       }
       student.attendanceStatus = closeAttendanceAtStart(student.attendanceStatus);
     }
     session.status = 'in_progress';
-    session.startedAt = session.startedAt ?? nowIso;
+    session.startAt = session.startAt ?? startAtIso;
+    // Keep the legacy timestamp aligned with the actual timer start.
+    session.startedAt = session.startedAt ?? session.startAt;
     if (!session.endsAt && session.durationMinutes) {
-      session.endsAt = new Date(new Date(session.startedAt).getTime() + session.durationMinutes * 60_000).toISOString();
+      session.endsAt = new Date(new Date(session.startAt).getTime() + session.durationMinutes * 60_000).toISOString();
     }
     session.startSeq = (session.startSeq ?? 0) + 1;
     for (const student of Object.values(session.students)) {

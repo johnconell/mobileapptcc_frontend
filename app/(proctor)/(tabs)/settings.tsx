@@ -39,9 +39,21 @@ export default function ProctorSettingsScreen() {
     useAppTheme();
 
   const [appearanceModalOpen, setAppearanceModalOpen] = useState(false);
+  const [logoutPending, setLogoutPending] = useState(false);
+  const [logoutConfirmation, setLogoutConfirmation] = useState<{
+    confirm: () => void;
+    cancel: () => void;
+  } | null>(null);
 
   const doLogout = () => {
-    confirmProctorLogout();
+    confirmProctorLogout(
+      () => setLogoutPending(true),
+      () => {
+        setLogoutPending(false);
+        setLogoutConfirmation(null);
+      },
+      (confirm, cancel) => setLogoutConfirmation({ confirm, cancel }),
+    );
   };
 
   return (
@@ -81,6 +93,7 @@ export default function ProctorSettingsScreen() {
             accessibilityRole="button"
             style={[styles.navIconBtn, { backgroundColor: colors.card, borderColor: colors.cardBorder }]}
             onPress={doLogout}
+            disabled={logoutPending}
             accessibilityLabel="Logout"
             hitSlop={8}
           >
@@ -226,6 +239,8 @@ export default function ProctorSettingsScreen() {
           variant="outline"
           size="lg"
           fullWidth
+          loading={logoutPending}
+          disabled={logoutPending}
           style={{ borderColor: colors.danger, marginTop: 10 }}
           onPress={doLogout}
         />
@@ -478,6 +493,58 @@ export default function ProctorSettingsScreen() {
               size="md"
               fullWidth
               onPress={() => setAppearanceModalOpen(false)}
+            />
+          </View>
+        </View>
+      </Modal>
+
+      <Modal
+        visible={logoutConfirmation !== null}
+        transparent
+        animationType="fade"
+        onRequestClose={() => {
+          if (logoutPending) return;
+          logoutConfirmation?.cancel();
+          setLogoutConfirmation(null);
+        }}
+      >
+        <View style={[styles.modalOverlay, { justifyContent: 'center', padding: 24 }]}>
+          <View
+            style={{
+              width: '100%',
+              maxWidth: 420,
+              alignSelf: 'center',
+              padding: 22,
+              gap: 14,
+              borderRadius: 20,
+              borderWidth: 1,
+              backgroundColor: colors.modal,
+              borderColor: colors.cardBorder,
+            }}
+          >
+            <Text style={{ color: colors.textPrimary, fontSize: 19, fontWeight: '800' }}>
+              Are you sure you want to log out?
+            </Text>
+            <Text style={{ color: colors.textSecondary, fontSize: 14, lineHeight: 21 }}>
+              Your account will sign out. Saved examination data and unsynchronized results will remain on this device.
+            </Text>
+            <Button
+              title="Yes, Logout"
+              variant="danger"
+              fullWidth
+              loading={logoutPending}
+              disabled={logoutPending}
+              onPress={() => logoutConfirmation?.confirm()}
+            />
+            <Button
+              title="Cancel"
+              variant="outline"
+              fullWidth
+              disabled={logoutPending}
+              onPress={() => {
+                logoutConfirmation?.cancel();
+                setLogoutConfirmation(null);
+              }}
             />
           </View>
         </View>

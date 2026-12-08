@@ -85,7 +85,7 @@ async function readRecoveryHeartbeat(): Promise<RecoveryHeartbeat | null> {
 }
 
 async function wipeEndedLocalSession(notice?: string): Promise<void> {
-  await stopExamLock().catch(() => undefined);
+  await stopExamLock('proctor_ended').catch(() => undefined);
   if (notice) {
     await appStorage.setItem(STORAGE_KEYS.pendingExamExitNotice, notice).catch(() => undefined);
   }
@@ -114,7 +114,25 @@ export async function recoverOrphanedStudentKioskAtStartup(): Promise<void> {
     return null;
   });
   if (finalizedSubmission && finalizedSubmission.status !== 'confirmed') {
+    if (finalizedSubmission.finalReason === 'policy_violation') {
+      const maxViolationNoticePending =
+        await appStorage.getItem('tcc.student.max_violation_notice_pending').catch(() => null);
+      if (maxViolationNoticePending !== '1') {
+        await stopExamLock('auto_submit').catch(() => undefined);
+      }
+      return;
+    }
     // Keep kiosk active so the app smoothly resumes into /(student)/submitting without locking the phone
+    return;
+  }
+
+  if (finalizedSubmission?.status === 'confirmed') {
+    const maxViolationNoticePending =
+      await appStorage.getItem('tcc.student.max_violation_notice_pending').catch(() => null);
+    if (finalizedSubmission.finalReason === 'policy_violation' && maxViolationNoticePending === '1') {
+      return;
+    }
+    await stopExamLock(finalizedSubmission.finalReason === 'policy_violation' ? 'auto_submit' : 'student_submitted').catch(() => undefined);
     return;
   }
 
@@ -127,14 +145,6 @@ export async function recoverOrphanedStudentKioskAtStartup(): Promise<void> {
     progress = progressRaw ? (JSON.parse(progressRaw) as StoredStudentProgress) : null;
   } catch {
     progress = null;
-  }
-
-  if (
-    finalizedSubmission?.status === 'confirmed' &&
-    progress?.sessionId === finalizedSubmission.sessionId
-  ) {
-    await stopExamLock().catch(() => undefined);
-    return;
   }
 
   await ExamLifecycle.hydrate();
@@ -197,10 +207,14 @@ export async function tryResumeStudentExam(): Promise<ResumeExamResult> {
   // 1. Resume unconfirmed finalized submissions straight to submitting screen
   const pendingSubmission = await ExamSubmissionStore.load().catch(() => null);
   if (pendingSubmission) {
+    const maxViolationNoticePending =
+      await appStorage.getItem('tcc.student.max_violation_notice_pending').catch(() => null);
     return {
       ok: true,
       route:
-        pendingSubmission.status === 'confirmed'
+        pendingSubmission.finalReason === 'policy_violation' && maxViolationNoticePending === '1'
+          ? '/(student)/submitting'
+          : pendingSubmission.status === 'confirmed'
           ? '/(student)/completed'
           : '/(student)/submitting',
     };
@@ -211,7 +225,7 @@ export async function tryResumeStudentExam(): Promise<ResumeExamResult> {
     if (await isExamLocked()) {
       await wipeEndedLocalSession('No active examination participation was found. The app has been unlocked.');
     } else {
-      await stopExamLock().catch(() => undefined);
+      await stopExamLock('proctor_ended').catch(() => undefined);
     }
     return { ok: false, reason: 'no_token' };
   }

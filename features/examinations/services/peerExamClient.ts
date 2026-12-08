@@ -15,6 +15,7 @@ import {
   type PeerCiphertext,
   type PeerHandshakeResponse,
 } from '@/features/examinations/services/peerTransportCrypto';
+import { updatePeerTargetFromDiscovery } from '@/features/monitoring/services/peerAutoReconnectPolicy';
 
 export type PeerTarget = {
   host: string;
@@ -36,6 +37,7 @@ let channel: {
 } | null = null;
 let requestQueue: Promise<void> = Promise.resolve();
 const connectionListeners = new Set<(event: 'drop' | 'restored') => void>();
+let hostRefreshInFlight: Promise<boolean> | null = null;
 
 function emitConnectionEvent(event: 'drop' | 'restored') {
   connectionListeners.forEach((listener) => {
@@ -316,26 +318,31 @@ export const PeerExamClient = {
   },
 
   async refreshHostOnLan(): Promise<boolean> {
-    const current = await this.getTarget();
-    if (!current) return false;
-    try {
-      const { discoverPeerExamHostByCode } = await import(
-        '@/features/monitoring/services/peerLanDiscovery'
-      );
-      const discovered = await discoverPeerExamHostByCode(current.code);
-      if (
-        !discovered ||
-        discovered.code !== current.code ||
-        discovered.peerPublicKey !== current.peerPublicKey ||
-        (current.scheduleId != null && discovered.scheduleId !== current.scheduleId) ||
-        (current.roomId != null && discovered.roomId !== current.roomId)
-      ) {
+    if (hostRefreshInFlight) return hostRefreshInFlight;
+    const refresh = (async () => {
+      const current = await this.getTarget();
+      if (!current) return false;
+      try {
+        const { discoverPeerExamHostByCode } = await import(
+          '@/features/monitoring/services/peerLanDiscovery'
+        );
+        const discovered = await discoverPeerExamHostByCode(current.code);
+        const nextTarget = discovered
+          ? updatePeerTargetFromDiscovery(current, discovered)
+          : null;
+        if (!nextTarget || !(await this.ping(nextTarget))) return false;
+
+        await this.setTarget(nextTarget);
+        return true;
+      } catch {
         return false;
       }
-      await this.setTarget({ ...discovered, wifiSsid: current.wifiSsid });
-      return true;
-    } catch {
-      return false;
+    })();
+    hostRefreshInFlight = refresh;
+    try {
+      return await refresh;
+    } finally {
+      if (hostRefreshInFlight === refresh) hostRefreshInFlight = null;
     }
   },
 
@@ -674,21 +681,33 @@ export const PeerExamClient = {
     try {
       return await queuedSecureRequest<T>(target, path, options);
     } catch (error) {
+        let requestError = error;
+        if (isTransportFailure(error)) {
+          const recovered = await this.refreshHostOnLan();
+          const refreshedTarget = recovered ? await this.getTarget() : null;
+          if (refreshedTarget) {
+            try {
+              return await queuedSecureRequest<T>(refreshedTarget, path, options);
+            } catch (retryError) {
+              requestError = retryError;
+            }
+          }
+        }
         const isTimeout =
-          error instanceof Error &&
-          (error.name === 'AbortError' || error.message.toLowerCase().includes('timeout'));
+            requestError instanceof Error &&
+            (requestError.name === 'AbortError' || requestError.message.toLowerCase().includes('timeout'));
         if (isTimeout) {
           throw new Error('Connection to the proctor phone timed out. Please check your Wi-Fi signal.');
         }
-        if (error instanceof TypeError && Platform.OS === 'ios') {
+          if (requestError instanceof TypeError && Platform.OS === 'ios') {
           throw new Error(
             'Cannot reach the proctor phone. Ensure you are on exam Wi-Fi and have allowed Local Network access in iOS Settings.',
           );
         }
-        if (error instanceof TypeError) {
+          if (requestError instanceof TypeError) {
           throw new Error('Cannot reach the proctor. Check the exam Wi-Fi and device-to-device access.');
         }
-        throw error;
+          throw requestError;
     }
   },
 };

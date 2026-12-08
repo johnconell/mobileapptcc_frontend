@@ -13,6 +13,8 @@ import android.app.Activity
 import android.Manifest
 import android.os.Build
 import android.os.PowerManager
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.net.Uri
 import android.content.Intent
@@ -44,11 +46,58 @@ import com.facebook.react.modules.core.DeviceEventManagerModule
 class ExamKioskModule(private val reactContext: ReactApplicationContext) :
     ReactContextBaseJavaModule(reactContext) {
 
+    private val lockTaskHandler = Handler(Looper.getMainLooper())
+    private var lockTaskMonitorRunning = false
+    private var lastLockTaskPinned: Boolean? = null
+    private val lockTaskMonitor = object : Runnable {
+        override fun run() {
+            if (!lockTaskMonitorRunning) return
+            val activity = reactContext.currentActivity
+            val pinned = try {
+                val manager = activity?.getSystemService(android.content.Context.ACTIVITY_SERVICE)
+                    as? android.app.ActivityManager
+                manager?.lockTaskModeState != android.app.ActivityManager.LOCK_TASK_MODE_NONE
+            } catch (_: Exception) { false }
+            val previous = lastLockTaskPinned
+            if (previous == null || previous != pinned) {
+                lastLockTaskPinned = pinned
+                sendEvent("onLockTaskModeChanged", Arguments.createMap().apply {
+                    putBoolean("pinned", pinned)
+                    putBoolean("initial", previous == null)
+                })
+            }
+            lockTaskHandler.postDelayed(this, 200)
+        }
+    }
+
     init {
         instance = this
     }
 
     override fun getName(): String = "ExamKioskModule"
+
+    override fun invalidate() {
+        lockTaskMonitorRunning = false
+        lockTaskHandler.removeCallbacks(lockTaskMonitor)
+        super.invalidate()
+    }
+
+    @ReactMethod
+    fun startLockTaskMonitoring(promise: Promise) {
+        lockTaskMonitorRunning = true
+        lockTaskHandler.removeCallbacks(lockTaskMonitor)
+        lastLockTaskPinned = null
+        lockTaskHandler.post(lockTaskMonitor)
+        promise.resolve(null)
+    }
+
+    @ReactMethod
+    fun stopLockTaskMonitoring(promise: Promise) {
+        lockTaskMonitorRunning = false
+        lockTaskHandler.removeCallbacks(lockTaskMonitor)
+        lastLockTaskPinned = null
+        promise.resolve(null)
+    }
 
     companion object {
         private var instance: ExamKioskModule? = null
@@ -219,6 +268,7 @@ class ExamKioskModule(private val reactContext: ReactApplicationContext) :
                 val am = activity.getSystemService(android.content.Context.ACTIVITY_SERVICE)
                     as android.app.ActivityManager
                 if (am.lockTaskModeState != android.app.ActivityManager.LOCK_TASK_MODE_NONE) {
+                    sendEvent("onExpectedUnpin", Arguments.createMap().apply { putString("reason", "wifi_recovery") })
                     activity.stopLockTask()
                 }
                 isKioskActive = false

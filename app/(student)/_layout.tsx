@@ -4,7 +4,6 @@ import { Platform, View } from 'react-native';
 import { useThemeTokens } from '@/shared/contexts/ThemeContext';
 import { useGuidedAccessStatus } from '@/features/examinations/hooks/useGuidedAccessStatus';
 import { GuidedAccessBlocked } from '@/features/examinations/components/GuidedAccessBlocked';
-import { ApplicantExamTutorialProvider } from '@/features/tutorial/components/ApplicantExamTutorialProvider';
 import {
   releaseExamineeWifiUsage,
   retainExamineeWifiUsage,
@@ -42,7 +41,6 @@ export default function StudentLayout() {
     },
   );
   return (
-    <ApplicantExamTutorialProvider>
     <View style={{ flex: 1, backgroundColor: theme.surface0 }}>
     <Stack
       screenOptions={{
@@ -87,6 +85,5 @@ export default function StudentLayout() {
       <GuidedAccessBlocked status={guidedAccess} onCheck={refreshGuidedAccess} inExam={route === 'exam'} />
     ) : null}
     </View>
-    </ApplicantExamTutorialProvider>
   );
 }

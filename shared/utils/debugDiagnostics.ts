@@ -1,6 +1,18 @@
 import { Platform } from 'react-native';
 
 const DEBUG_DIAGNOSTICS = process.env.EXPO_PUBLIC_DEBUG_DIAGNOSTICS === '1';
+const traceStartedAt = Date.now();
+
+/** Temporary root-cause trace. Enable with EXPO_PUBLIC_DEBUG_DIAGNOSTICS=1. */
+export function traceEvent(event: string, fields: Record<string, unknown> = {}) {
+  if (!DEBUG_DIAGNOSTICS) return;
+  console.info('[TRACE]', JSON.stringify({
+    at: new Date().toISOString(),
+    elapsedMs: Date.now() - traceStartedAt,
+    event,
+    ...fields,
+  }));
+}
 
 export function debugEvent(event: string, fields: Record<string, unknown> = {}) {
   if (!DEBUG_DIAGNOSTICS) return;

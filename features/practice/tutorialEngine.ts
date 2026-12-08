@@ -27,6 +27,8 @@ export const PRACTICE_TUTORIAL_ROUTES = [
   ...Array.from({ length: 8 }, () => '/practice/exam'),
 ] as const;
 
+export const PRACTICE_QUESTION_TUTORIAL_START_INDEX = 6;
+
 export function nextPracticeTutorialIndex(index: number): number {
   return Math.min(PRACTICE_TUTORIAL_STEPS.length - 1, Math.max(0, index) + 1);
 }

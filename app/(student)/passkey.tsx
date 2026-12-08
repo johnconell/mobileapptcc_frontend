@@ -295,11 +295,6 @@ export function StudentPasskeyScreen({ practiceMode = false }: { practiceMode?: 
                   },
                 ]}
               >
-                <Pressable
-                  style={styles.inputSideSlot}
-                  onPress={() => inputRef.current?.focus()}
-                  accessible={false}
-                />
                 <TextInput
                   testID="passkey-input"
                   ref={inputRef}
@@ -333,30 +328,22 @@ export function StudentPasskeyScreen({ practiceMode = false }: { practiceMode?: 
                   onSubmitEditing={onContinue}
                   returnKeyType="done"
                 />
-                <View style={styles.inputSideSlot}>
-                  {hasValue ? (
-                    <Pressable
-                      testID="clear-passkey-button"
-                      accessibilityRole="button"
-                      accessibilityLabel="Clear examination key"
-                      onPress={handleClear}
-                      style={({ pressed }) => [
-                        styles.clearButton,
-                        { backgroundColor: theme.secondaryCard },
-                        pressed && { opacity: 0.7 },
-                      ]}
-                      hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
-                    >
-                      <X size={16} color={theme.secondaryText} strokeWidth={2.2} />
-                    </Pressable>
-                  ) : (
-                    <Pressable
-                      style={styles.inputSideSlot}
-                      onPress={() => inputRef.current?.focus()}
-                      accessible={false}
-                    />
-                  )}
-                </View>
+                {hasValue ? (
+                  <Pressable
+                    testID="clear-passkey-button"
+                    accessibilityRole="button"
+                    accessibilityLabel="Clear examination key"
+                    onPress={handleClear}
+                    style={({ pressed }) => [
+                      styles.clearButton,
+                      { backgroundColor: theme.secondaryCard },
+                      pressed && { opacity: 0.7 },
+                    ]}
+                    hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
+                  >
+                    <X size={16} color={theme.secondaryText} strokeWidth={2.2} />
+                  </Pressable>
+                ) : null}
               </View>
             );
           }}
@@ -428,31 +415,31 @@ const styles = StyleSheet.create({
     fontFamily: 'Poppins_400Regular',
   },
   inputContainer: {
+    position: 'relative',
     height: 68,
     borderWidth: 1,
     borderRadius: examineeRedesignLayout.cardRadius,
-    flexDirection: 'row',
     alignItems: 'center',
     width: '100%',
     paddingHorizontal: 8,
   },
-  inputSideSlot: {
-    width: 44,
-    height: 44,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
   input: {
-    flex: 1,
-    height: '100%',
+    position: 'absolute',
+    top: 0,
+    bottom: 0,
+    left: 0,
+    right: 0,
     fontSize: 24,
     fontFamily: 'Poppins_600SemiBold',
     letterSpacing: 2.5,
     textAlign: 'center',
     paddingVertical: 0,
-    paddingHorizontal: 0,
+    paddingHorizontal: 48,
   },
   clearButton: {
+    position: 'absolute',
+    right: 16,
+    top: 18,
     width: 32,
     height: 32,
     borderRadius: 16,

@@ -6,11 +6,18 @@ import {
   isConfirmPhrase,
   createSubmitController,
 } from '../../features/examinations/services/submitGate';
+import {
+  canSubmitExam,
+  confirmationPhraseReducer,
+  formatAnsweredProgress,
+  formatMarkedNotSure,
+  getUnansweredSummary,
+} from '../../shared/components/ui/SubmitExamSheet.model';
 import { usePracticeStore } from '../../features/practice/practiceStore';
 
 test('SubmitConfirmDialog: Confirmation Phrase Validation', async (t) => {
-  await t.test('exact required phrase constant is "exam submit"', () => {
-    assert.equal(CONFIRM_PHRASE, 'exam submit');
+  await t.test('exact required phrase constant is "EXAM SUBMIT"', () => {
+    assert.equal(CONFIRM_PHRASE, 'EXAM SUBMIT');
   });
 
   await t.test('accepts exact uppercase "EXAM SUBMIT"', () => {
@@ -44,6 +51,48 @@ test('SubmitConfirmDialog: Confirmation Phrase Validation', async (t) => {
     assert.equal(isConfirmPhrase('examm submit'), false);
     assert.equal(isConfirmPhrase('confirm submit'), false);
     assert.equal(isConfirmPhrase('yes submit'), false);
+  });
+});
+
+test('SubmitExamSheet confirmation state and summary', async (t) => {
+  await t.test('submit is enabled only for the matching phrase and while idle', () => {
+    assert.equal(canSubmitExam('', false), false);
+    assert.equal(canSubmitExam('EXAM SUBMIT', false), true);
+    assert.equal(canSubmitExam('EXAM SUBMIT', true), false);
+  });
+
+  await t.test('pluralizes unanswered and marked-not-sure summaries', () => {
+    assert.equal(getUnansweredSummary(1).fullText, '1 question unanswered');
+    assert.equal(getUnansweredSummary(24).fullText, '24 questions unanswered');
+    assert.equal(formatMarkedNotSure(1), '1 marked not sure');
+    assert.equal(formatMarkedNotSure(3), '3 marked not sure');
+  });
+
+  await t.test('omits the marked-not-sure row at zero and uses the all-answered variant', () => {
+    assert.equal(formatMarkedNotSure(0), null);
+    assert.deepEqual(getUnansweredSummary(0), {
+      allAnswered: true,
+      fullText: 'All questions answered',
+      compactText: 'All questions answered',
+    });
+  });
+
+  await t.test('reports the answered progress in the accessible label format', () => {
+    assert.equal(formatAnsweredProgress(1, 25), '1 of 25 answered');
+  });
+
+  await t.test('resets the typed phrase whenever the sheet opens again', () => {
+    const typed = confirmationPhraseReducer('', { type: 'changed', value: 'EXAM' });
+    const closed = confirmationPhraseReducer(typed, { type: 'closed' });
+    const reopened = confirmationPhraseReducer(closed, { type: 'opened' });
+    assert.equal(reopened, '');
+  });
+
+  await t.test('does not invoke submit while isSubmitting is true', () => {
+    let submitCalls = 0;
+    const phrase = 'EXAM SUBMIT';
+    if (canSubmitExam(phrase, true)) submitCalls += 1;
+    assert.equal(submitCalls, 0);
   });
 });
 
@@ -276,5 +325,15 @@ test('SubmitController: State Machine and Submission Gate', async (t) => {
     const res = controller.requestSubmit('manual', 'EXAM SUBMIT');
     assert.equal(res.ok, true);
     assert.equal(controller.getState(), 'submitting');
+  });
+
+  await t.test('controller rejects a second submit while the first is in progress', () => {
+    const controller = createSubmitController({
+      finalizeSubmission: async () => {},
+    });
+
+    assert.equal(controller.requestSubmit('manual', 'EXAM SUBMIT').ok, true);
+    const duplicate = controller.requestSubmit('manual', 'EXAM SUBMIT');
+    assert.deepEqual(duplicate, { ok: false, error: 'ALREADY_SUBMITTING' });
   });
 });

@@ -55,6 +55,8 @@ import { PracticeModeChip } from '@/features/practice/components/PracticeModeChi
 import type { PracticeApplicant } from '@/features/practice/practiceTypes';
 import { usePracticeStore } from '@/features/practice/practiceStore';
 import { usePracticeTutorialTarget } from '@/features/practice/components/PracticeTutorialProvider';
+import { useExamStartCountdownStore } from '@/features/examinations/stores/examStartCountdownStore';
+import { PRACTICE_QUESTION_TUTORIAL_START_INDEX } from '@/features/practice/tutorialEngine';
 
 /**
  * DETERMINISTIC LOBBY STATES
@@ -71,6 +73,7 @@ function useLobbyController() {
   const setQuestions = useExamStore((s) => s.setQuestions);
   const setSessionId = useExamStore((s) => s.setSessionId);
   const startExam = useExamStore((s) => s.startExam);
+  const setCountdownStartAt = useExamStartCountdownStore((s) => s.setStartAt);
 
   const [state, setState] = useState<LobbyState>('DASHBOARD');
   const [error, setError] = useState<string | null>(null);
@@ -83,12 +86,17 @@ function useLobbyController() {
   const [durableParticipation, setDurableParticipation] = useState(false);
   const [approvalStatus, setApprovalStatus] = useState<'pending' | 'approved' | 'declined'>('pending');
   const [hydratedSessionId, setHydratedSessionId] = useState<string | null>(null);
+  const [startAt, setStartAt] = useState<string | null>(null);
+  const [clockOffsetMs, setClockOffsetMs] = useState(0);
+  const [clockOffsetReady, setClockOffsetReady] = useState(false);
+  const [liveStartSignal, setLiveStartSignal] = useState(false);
 
   const hasEntered = useRef(false);
   const downloading = useRef(false);
   const entering = useRef(false);
   const ackedReceived = useRef(false);
   const isRemovedRef = useRef(false);
+  const leavingLobby = useRef(false);
 
   // Zustand stores are process memory only. Hydrate the durable participation
   // marker before route guards run, otherwise a cold restart briefly appears
@@ -194,8 +202,21 @@ function useLobbyController() {
     setLastPulseAt(Date.now());
     setLastSeen(Date.now());
     const parsed = parseStartPulse(pulse);
-    if (parsed) await applyLiveStatus(parsed.roomStatus, parsed.startSeq);
-  }, [applyLiveStatus]);
+    if (parsed && pulse.ok && (pulse.approvalStatus ?? 'approved') === 'approved' && pulse.myStatus !== 'disconnected') {
+      setLiveStartSignal(true);
+      const scheduledStart = parsed.startAt ?? parsed.startedAt;
+      if (scheduledStart) {
+        setStartAt(scheduledStart);
+        setCountdownStartAt(scheduledStart, parsed.serverTime);
+        const serverTimeMs = parsed.serverTime ? Date.parse(parsed.serverTime) : Number.NaN;
+        if (Number.isFinite(serverTimeMs)) {
+          setClockOffsetMs(serverTimeMs - Date.now());
+          setClockOffsetReady(true);
+        }
+      }
+      await applyLiveStatus(parsed.roomStatus, parsed.startSeq);
+    }
+  }, [applyLiveStatus, setCountdownStartAt]);
 
   const { networkBanner } = usePeerAutoReconnect({
     enabled: Boolean(scannedSessionId),
@@ -244,7 +265,7 @@ function useLobbyController() {
     let inFlight = false;
 
     const checkSignal = async () => {
-      if (inFlight || cancelled || hasEntered.current || isRemovedRef.current) return;
+      if (inFlight || cancelled || leavingLobby.current || hasEntered.current || isRemovedRef.current) return;
       inFlight = true;
       try {
         let beat = await LobbyRepository.sendHeartbeat();
@@ -393,7 +414,25 @@ function useLobbyController() {
           setLastPulseAt(Date.now());
           setLastSeen(Date.now());
           console.log('[STUDENT] Pulse', pulse.roomStatus, pulse.authorityStatus ?? '');
-          if (beat.approvalStatus && beat.approvalStatus !== 'approved') return;
+          if (beat.approvalStatus && beat.approvalStatus !== 'approved') {
+            setLiveStartSignal(false);
+            return;
+          }
+          if (beat.myStatus === 'disconnected') {
+            setLiveStartSignal(false);
+            return;
+          }
+          setLiveStartSignal(true);
+          const scheduledStart = pulse.startAt ?? pulse.startedAt;
+          if (scheduledStart) {
+            setStartAt(scheduledStart);
+            setCountdownStartAt(scheduledStart, pulse.serverTime);
+            const serverTimeMs = pulse.serverTime ? Date.parse(pulse.serverTime) : Number.NaN;
+            if (Number.isFinite(serverTimeMs)) {
+              setClockOffsetMs(serverTimeMs - Date.now());
+              setClockOffsetReady(true);
+            }
+          }
           const next = await applyLiveStatus(pulse.roomStatus, pulse.startSeq);
           if (next === 'ACTIVE') {
             console.log('[STUDENT] ACTIVE Received');
@@ -404,6 +443,7 @@ function useLobbyController() {
           }
           return;
         }
+        setLiveStartSignal(false);
         // Proctor may have ended/closed the room while this student was away.
         // Or the proctor changed Wi‑Fi — refresh host IP from cloud before giving up.
         let health = await PeerExamClient.probeHealth();
@@ -430,14 +470,17 @@ function useLobbyController() {
       cancelled = true;
       clearInterval(id);
     };
-  }, [applyLiveStatus, router]);
+  }, [applyLiveStatus, router, setCountdownStartAt]);
 
   const enterExamination = useCallback(async () => {
     if (hasEntered.current || entering.current || !scannedSessionId) return;
     if (approvalStatus !== 'approved') return;
+    if (!liveStartSignal || !pulseOk || Date.now() - lastPulseAt > 15000) return;
     if (guidedAccess !== 'enabled') return;
     if (authority === 'ENDED') return;
     if (authority !== 'ACTIVE') return;
+    const effectiveStartAt = startAt ?? lobbyData?.session?.startAt ?? lobbyData?.session?.startedAt ?? null;
+    if (effectiveStartAt && (!clockOffsetReady || Date.parse(effectiveStartAt) > Date.now() + clockOffsetMs)) return;
 
     if (!progress.moduleReady || !progress.hashVerified || progress.percent < 100) {
       setState('FINISHING_DOWNLOAD');
@@ -535,14 +578,14 @@ function useLobbyController() {
       setQuestions(questionsToUse, choiceMapsToUse);
       setSessionId(scannedSessionId);
       const token = await appStorage.getItem(STORAGE_KEYS.participationToken);
-      const authoritativeStartedAt = lobbyData?.session?.startedAt || new Date().toISOString();
+      const authoritativeStartedAt = startAt || lobbyData?.session?.startAt || lobbyData?.session?.startedAt || new Date().toISOString();
       const authoritativeDeadline = lobbyData?.session?.endsAt || undefined;
       startExam({
         durationMinutes: duration,
         attemptId: token ?? undefined,
         startedAt: authoritativeStartedAt,
         deadline: authoritativeDeadline,
-        serverTime: new Date().toISOString(),
+        serverTime: new Date(Date.now() + clockOffsetMs).toISOString(),
       });
       await ExamLifecycle.apply('ACTIVE', { sessionId: scannedSessionId });
       router.replace('/(student)/exam');
@@ -563,6 +606,9 @@ function useLobbyController() {
     }
   }, [
     authority,
+    startAt,
+    clockOffsetMs,
+    clockOffsetReady,
     scannedSessionId,
     progress,
     lobbyData,
@@ -573,6 +619,9 @@ function useLobbyController() {
     startExam,
     guidedAccess,
     approvalStatus,
+    liveStartSignal,
+    pulseOk,
+    lastPulseAt,
   ]);
 
   useEffect(() => {
@@ -591,16 +640,24 @@ function useLobbyController() {
         hashVerified: progress.hashVerified,
         percent: progress.percent,
         alreadyEntered: hasEntered.current,
+        connected: liveStartSignal && pulseOk && Date.now() - lastPulseAt <= 15000,
+        startAt: startAt ?? lobbyData?.session?.startAt ?? lobbyData?.session?.startedAt,
+        clockOffsetMs,
+        clockOffsetReady,
       })
     ) {
-      if (authority === 'ACTIVE' && !hasEntered.current) {
+      const waitingForScheduledStart = Boolean(
+        (startAt ?? lobbyData?.session?.startAt ?? lobbyData?.session?.startedAt) &&
+        !clockOffsetReady || Date.parse(startAt ?? lobbyData?.session?.startAt ?? lobbyData?.session?.startedAt ?? '') > Date.now() + clockOffsetMs,
+      );
+      if (authority === 'ACTIVE' && !hasEntered.current && !waitingForScheduledStart) {
         setState('FINISHING_DOWNLOAD');
         void ensurePackDownload();
       }
       return;
     }
     void enterExamination();
-  }, [authority, approvalStatus, progress.moduleReady, progress.hashVerified, progress.percent, enterExamination, guidedAccess]);
+  }, [authority, approvalStatus, progress.moduleReady, progress.hashVerified, progress.percent, enterExamination, guidedAccess, liveStartSignal, startAt, lobbyData?.session?.startAt, lobbyData?.session?.startedAt, clockOffsetMs, clockOffsetReady, pulseOk, lastPulseAt]);
 
   // Registration is completed on Confirm after agreement and successful pinning.
   useEffect(() => {
@@ -625,6 +682,8 @@ function useLobbyController() {
     pulseOk,
     approvalStatus,
     networkBanner,
+    stopLobbyHeartbeat: () => { leavingLobby.current = true; },
+    resumeLobbyHeartbeat: () => { leavingLobby.current = false; },
   };
 }
 
@@ -659,9 +718,11 @@ export default function StudentLobbyScreen() {
 
   const handleExit = () => {
     const leave = async () => {
+      controller.stopLobbyHeartbeat();
       try {
         await releaseExamSessionRestrictions('lobby_exit');
       } catch (error) {
+        controller.resumeLobbyHeartbeat();
         Alert.alert(
           'Unable to release examination restrictions',
           error instanceof Error
@@ -669,6 +730,10 @@ export default function StudentLobbyScreen() {
             : 'Use your device system controls to exit app pinning, then try again.',
         );
         return;
+      }
+
+      if (authority !== 'ENDED') {
+        await LobbyRepository.leavePeerLobby();
       }
 
       if (authority === 'ENDED') {
@@ -1206,6 +1271,9 @@ export function LobbyRedesign({
   const isTerminal = authority === 'ENDED';
   const isDeclined = approvalStatus === 'declined';
   const showWhileWaiting = !isTerminal && !isDeclined;
+  const router = useRouter();
+  const resetPractice = usePracticeStore((state) => state.resetPractice);
+  const countdownStartAt = useExamStartCountdownStore((state) => state.startAt);
 
   let statusTitle = 'Please wait for the proctor to start';
   let statusBody =
@@ -1386,6 +1454,22 @@ export function LobbyRedesign({
           <LobbyWaitRow text="Keep this screen open" theme={theme} />
           <LobbyWaitRow text="Passing score is 75%" theme={theme} />
           <LobbyWaitRow text="Put away other devices" theme={theme} />
+          {!practiceMode && authority !== 'ACTIVE' && !countdownStartAt ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Try Examination"
+              onPress={() => {
+                resetPractice();
+                usePracticeStore.getState().setReturnRoute('/(student)/lobby');
+                usePracticeStore.getState().setTutorialIndex(PRACTICE_QUESTION_TUTORIAL_START_INDEX);
+                router.push('/practice/exam' as any);
+              }}
+              style={[redesignStyles.practiceButton, { backgroundColor: '#C62828', borderColor: '#9F1D1D' }]}
+            >
+              <Text style={[redesignStyles.practiceButtonTitle, { color: '#FFFFFF' }]}>Try Examination</Text>
+              <Text style={[redesignStyles.practiceButtonHint, { color: '#FFFFFF' }]}>Practice how to use the exam while you wait</Text>
+            </Pressable>
+          ) : null}
         </View>
       ) : null}
 
@@ -1699,6 +1783,25 @@ const redesignStyles = StyleSheet.create({
   },
   footer: {
     paddingTop: 14,
+  },
+  practiceButton: {
+    minHeight: 66,
+    borderWidth: 1.5,
+    borderRadius: 14,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    justifyContent: 'center',
+    gap: 3,
+    marginTop: 4,
+  },
+  practiceButtonTitle: {
+    fontSize: 16,
+    fontFamily: 'Poppins_700Bold',
+  },
+  practiceButtonHint: {
+    fontSize: 13,
+    lineHeight: 18,
+    fontFamily: 'Poppins_400Regular',
   },
   secondaryButton: {
     minHeight: examineeRedesignLayout.buttonHeight,

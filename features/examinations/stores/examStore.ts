@@ -343,13 +343,17 @@ export const useExamStore = create<ExamState>((set, get) => ({
     const { deadlineIso: computedDeadline } = computeEffectiveDeadline(startedAt, durationMinutes, scheduleClosingTime);
     const deadlineIso = deadlineOverride ?? computedDeadline;
     const initialSync = createInitialTimeSync({ serverTimeIso: serverTime });
+    const initialNow = serverTime ? Date.parse(serverTime) : Date.now();
+    const initialRemainingSeconds = Number.isFinite(initialNow)
+      ? Math.max(0, Math.min(durationMinutes * 60, Math.ceil((Date.parse(deadlineIso) - initialNow) / 1000)))
+      : durationMinutes * 60;
 
     set({
       startedAt,
       deadline: deadlineIso,
       scheduleClosingTime,
       attemptId,
-      remainingSeconds: durationMinutes * 60,
+      remainingSeconds: initialRemainingSeconds,
       totalDurationSeconds: durationMinutes * 60,
       timerStatus: 'running',
       reconciliationReason: null,

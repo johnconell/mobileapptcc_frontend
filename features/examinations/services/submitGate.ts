@@ -1,10 +1,10 @@
-export const CONFIRM_PHRASE = 'exam submit';
+export const CONFIRM_PHRASE = 'EXAM SUBMIT';
 
 export const normalizePhrase = (value: string) =>
   value.trim().replace(/\s+/g, ' ').toLowerCase();
 
 export const isConfirmPhrase = (value: string) =>
-  normalizePhrase(value) === CONFIRM_PHRASE;
+  normalizePhrase(value) === normalizePhrase(CONFIRM_PHRASE);
 
 export type SubmitReason = 'manual' | 'timeout' | 'proctor_ended' | 'violation_limit';
 

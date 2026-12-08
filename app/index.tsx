@@ -6,21 +6,23 @@ import {
   View,
   StyleSheet,
   Alert,
-  ActivityIndicator,
   ScrollView,
   Modal,
   Image,
 } from 'react-native';
-import { useRouter, useLocalSearchParams } from 'expo-router';
+import { Redirect, useRouter, useLocalSearchParams } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { ArrowDown, LogIn, Mail, RefreshCw, Sparkles } from 'lucide-react-native';
 import { APP_NAME, SCHOOL_NAME } from '@/shared/constants';
 import { typography } from '@/shared/theme';
 import { Button } from '@/shared/components/ui/Button';
-import { AuthRepository } from '@/features/authentication/repositories/AuthRepository';
 import * as Updates from 'expo-updates';
 import * as Network from 'expo-network';
 import { useProctorStore } from '@/features/proctors/stores/proctorStore';
+import {
+  getProctorStartupDestination,
+  isExplicitPublicLandingRequest,
+} from '@/features/authentication/services/proctorSessionBootstrap';
 import { useSettingsStore } from '@/features/settings/stores/settingsStore';
 import { usePracticeStore } from '@/features/practice/practiceStore';
 import { VersionInfo } from '@/shared/components/VersionInfo';
@@ -43,17 +45,26 @@ export default function HomeScreen() {
   const { colors: themeColors, isDark } = useAppTheme();
   const designTheme = useExamineeRedesignTheme();
   const router = useRouter();
+  const profile = useProctorStore((state) => state.profile);
+  const startupDestination = getProctorStartupDestination();
+  const proctorRoute = profile
+    ? startupDestination?.route && startupDestination.route !== '/'
+      ? startupDestination.route
+      : '/(proctor)/(tabs)/examination'
+    : null;
   const startPracticeSession = usePracticeStore((state) => state.replayTutorial);
+  const setPracticeReturnRoute = usePracticeStore((state) => state.setReturnRoute);
   const params = useLocalSearchParams<{
     stay?: string;
     from?: string;
     completed?: string;
     examExitNotice?: string;
+    logoutCleanupWarning?: string;
   }>();
   const insets = useSafeAreaInsets();
-  const [checkingAuth, setCheckingAuth] = useState(true);
   const [showCompletedModal, setShowCompletedModal] = useState(false);
   const [showUpdateModal, setShowUpdateModal] = useState(false);
+  const [showLogoutCleanupWarning, setShowLogoutCleanupWarning] = useState(false);
   const handledExitNoticeRef = useRef<string | null>(null);
 
   // Gentle bouncing animation for the "Try Examination" pointing arrow
@@ -107,42 +118,44 @@ export default function HomeScreen() {
   }, [params.examExitNotice, router]);
 
   useEffect(() => {
+    if (params.logoutCleanupWarning !== '1') return;
+    setShowLogoutCleanupWarning(true);
+    router.setParams({ logoutCleanupWarning: undefined } as any);
+  }, [params.logoutCleanupWarning, router]);
+
+  useEffect(() => {
     void showPendingExitNotice();
   }, [showPendingExitNotice]);
 
-  // If a proctor session exists on this phone on initial cold launch, go straight to proctor dashboard.
+  // Resolve a saved proctor destination before revealing the public landing page.
   // When a user deliberately navigates here (e.g. after logout, back from login, or mode toggle),
   // stay on the landing page so applicants can scan QR code!
   // Also resume an in-progress student exam after a closed browser tab.
   useEffect(() => {
     let active = true;
     void (async () => {
+      if (isExplicitPublicLandingRequest(params)) {
+        isAppColdBoot = false;
+        return;
+      }
+
       if (startupRecoveryInFlight) return;
       try {
-        if (!isAppColdBoot || params.stay === '1' || params.from === 'login' || params.from === 'logout') {
+        if (profile && active) {
           isAppColdBoot = false;
-          if (active) {
-            setCheckingAuth(false);
+          if (startupDestination?.recoveryMessage) {
+            Alert.alert('Room recovery', startupDestination.recoveryMessage);
           }
+          return;
+        }
+
+        if (!isAppColdBoot) {
+          isAppColdBoot = false;
           return;
         }
 
         startupRecoveryInFlight = true;
         isAppColdBoot = false;
-        const session = await AuthRepository.getCachedSessionFast();
-        if (session && active) {
-          useProctorStore.getState().setProfile(session);
-          const { restoreProctorDestination } = await import(
-            '@/features/examinations/services/restoreProctorDestination'
-          );
-          const destination = await restoreProctorDestination();
-          if (destination.recoveryMessage) {
-            Alert.alert('Room recovery', destination.recoveryMessage);
-          }
-          router.replace(destination.route as any);
-          return;
-        }
-
         const { tryResumeStudentExam } = await import(
           '@/features/examinations/services/resumeExamSession'
         );
@@ -167,15 +180,12 @@ export default function HomeScreen() {
         console.warn('Fast session check error:', err);
       } finally {
         startupRecoveryInFlight = false;
-        if (active) {
-          setCheckingAuth(false);
-        }
       }
     })();
     return () => {
       active = false;
     };
-  }, [router, params.stay, params.from, showPendingExitNotice]);
+  }, [profile, router, params.stay, params.from, showPendingExitNotice, startupDestination?.recoveryMessage]);
 
   // Join screen merges QR scan + room code. Wi‑Fi is validated after a payload is provided.
   const startTakeExam = () => {
@@ -248,21 +258,12 @@ export default function HomeScreen() {
     }
   };
 
-  if (checkingAuth) {
-    return (
-      <View
-        style={[
-          styles.screen,
-          { backgroundColor: themeColors.background, alignItems: 'center', justifyContent: 'center' },
-        ]}
-      >
-        <ActivityIndicator size="large" color={themeColors.accent} />
-      </View>
-    );
+  if (proctorRoute && !isExplicitPublicLandingRequest(params)) {
+    return <Redirect href={proctorRoute as any} />;
   }
 
   return (
-    <View style={[styles.screen, { backgroundColor: designTheme.background }]}>
+    <View style={[styles.screen, { backgroundColor: themeColors.background }]}>
       <View style={[styles.header, { paddingTop: Math.max(insets.top, 10) }]}>
         <View style={styles.topBar}>
           <View style={styles.topBarSpacer} />
@@ -287,7 +288,7 @@ export default function HomeScreen() {
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="Proctor Login"
-            onPress={() => router.push('/(proctor)/login')}
+            onPress={() => router.push({ pathname: '/(proctor)/login', params: { from: 'landing' } } as any)}
             style={[
               styles.headerBtn,
               {
@@ -304,6 +305,30 @@ export default function HomeScreen() {
           </Pressable>
         </View>
       </View>
+
+      {showLogoutCleanupWarning ? (
+        <View
+          accessibilityRole="alert"
+          style={{
+            marginHorizontal: 20,
+            marginTop: 8,
+            paddingHorizontal: 14,
+            paddingVertical: 10,
+            borderRadius: 12,
+            backgroundColor: themeColors.warningMuted,
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 10,
+          }}
+        >
+          <Text style={{ flex: 1, color: themeColors.textPrimary, fontSize: 12 }}>
+            You are signed out. Some cleanup could not finish; saved examination data remains on this device.
+          </Text>
+          <Pressable accessibilityRole="button" accessibilityLabel="Dismiss logout notice" onPress={() => setShowLogoutCleanupWarning(false)}>
+            <Text style={{ color: themeColors.accent, fontWeight: '700' }}>OK</Text>
+          </Pressable>
+        </View>
+      ) : null}
 
       <ScrollView
         style={styles.scroll}
@@ -392,6 +417,7 @@ export default function HomeScreen() {
           accessibilityLabel="Try Examination in Practice Mode"
           onPress={() => {
             startPracticeSession();
+            setPracticeReturnRoute('/');
             router.push('/practice/scan' as any);
           }}
           style={[
@@ -417,7 +443,7 @@ export default function HomeScreen() {
           styles.footer,
           {
             paddingBottom: Math.max(insets.bottom, 16),
-            backgroundColor: designTheme.background,
+            backgroundColor: themeColors.background,
           },
         ]}
       >

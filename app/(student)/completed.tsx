@@ -1,4 +1,5 @@
 import React from 'react';
+import { AppState } from 'react-native';
 import { Pressable, Text, View, StyleSheet } from 'react-native';
 import { useRouter } from 'expo-router';
 import Animated, { FadeInDown } from 'react-native-reanimated';
@@ -7,6 +8,10 @@ import { clearApplicantExamMaterial } from '@/features/applicants/services/appli
 import { useStudentStore } from '@/features/applicants/stores/studentStore';
 import { useExamStore } from '@/features/examinations/stores/examStore';
 import { ExamSubmissionStore } from '@/features/examinations/services/examSubmissionStore';
+import { ExamSubmissionCoordinator } from '@/features/examinations/services/examSubmissionCoordinator';
+import { SecurityRepository } from '@/features/examinations/repositories/SecurityRepository';
+import { LobbyRepository } from '@/features/lobby/repositories/LobbyRepository';
+import * as Network from 'expo-network';
 import { releaseForExamEnd } from '@/features/examinations/services/examSessionRestrictions';
 import { ExamineeRedesignChrome } from '@/features/examinations/components/ExamineeRedesignChrome';
 import {
@@ -21,6 +26,40 @@ export default function CompletedScreen() {
   const resetStudent = useStudentStore((s) => s.reset);
   const verifiedStudent = useStudentStore((s) => s.verifiedStudent);
   const theme = useExamineeRedesignTheme();
+
+  React.useEffect(() => {
+    if (terminationReason !== 'policy_violation') return;
+    let active = true;
+    let inFlight = false;
+    const retryQueuedWork = async () => {
+      if (!active || inFlight) return;
+      inFlight = true;
+      try {
+        await Promise.allSettled([
+          SecurityRepository.flushPending(),
+          ExamSubmissionCoordinator.deliver(),
+        ]);
+        await LobbyRepository.sendHeartbeat().catch(() => undefined);
+      } finally {
+        inFlight = false;
+      }
+    };
+    void retryQueuedWork();
+    const interval = setInterval(() => void retryQueuedWork(), 15_000);
+    const appState = AppState.addEventListener('change', (state) => {
+      if (state === 'active') void retryQueuedWork();
+    });
+    const network = Network.addNetworkStateListener((state) => {
+      if (state.isConnected) void retryQueuedWork();
+    });
+    return () => {
+      active = false;
+      clearInterval(interval);
+      appState.remove();
+      network.remove();
+      ExamSubmissionCoordinator.cancelScheduledRetry();
+    };
+  }, [terminationReason]);
 
   const terminated =
     terminationReason === 'policy_violation' || terminationReason === 'proctor_terminated';

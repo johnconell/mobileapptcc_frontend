@@ -41,6 +41,7 @@ describe('Proctor Pack Update Evaluation', () => {
     // Mock checkPackUpdateStatus to report up to date
     const originalCheck = OfflineExamRepository.checkPackUpdateStatus;
     OfflineExamRepository.checkPackUpdateStatus = async () => ({
+      checked: true,
       updateRequired: false,
       packRevision: 1,
       rescheduledSince: 0,
@@ -76,6 +77,7 @@ describe('Proctor Pack Update Evaluation', () => {
     // Mock checkPackUpdateStatus to report reschedule update
     const originalCheck = OfflineExamRepository.checkPackUpdateStatus;
     OfflineExamRepository.checkPackUpdateStatus = async () => ({
+      checked: true,
       updateRequired: true,
       packRevision: 2,
       rescheduledSince: 2,

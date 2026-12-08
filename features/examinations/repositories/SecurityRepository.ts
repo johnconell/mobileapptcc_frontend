@@ -185,6 +185,7 @@ async function deliverPendingIncidents(): Promise<void> {
         participation_token: token,
         local_event_id: incident.id,
         type: incident.type,
+        occurred_at: incident.createdAt,
         message: incident.message,
         attempt_ref: incident.attemptRef ?? null,
         device_id: incident.deviceId ?? null,

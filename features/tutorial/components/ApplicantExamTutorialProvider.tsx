@@ -120,8 +120,8 @@ export function ApplicantExamTutorialProvider({ children }: { children: React.Re
     finish,
     pause: () => undefined,
     remeasure,
-    active: active && ready,
-  }), [targetVersion, stepIndex, registerTarget, targetRect, step, runTargetAction, advance, finish, remeasure, active, ready]);
+    active: active && ready && pathname !== '/exam',
+  }), [targetVersion, stepIndex, registerTarget, targetRect, step, runTargetAction, advance, finish, remeasure, active, ready, pathname]);
 
   const backHandler = useCallback(() => {
     if (!active) return false;
@@ -135,10 +135,15 @@ export function ApplicantExamTutorialProvider({ children }: { children: React.Re
 
   return (
     <TutorialContext.Provider value={context}>
-      <View style={{ flex: 1, zIndex: 10000, elevation: 10000 }}>
+      <View style={{ flex: 1, zIndex: 10000 }}>
         {children}
         <CoachMarkHost source="screen" targetVersion={targetVersion} />
-        {active && ready && pathname !== expectedRoute ? (
+        {/* The examination lobby must keep applicants in the required tutorial flow. */}
+        {active &&
+        ready &&
+        pathname !== '/confirmation' &&
+        pathname !== '/lobby' &&
+        pathname !== expectedRoute ? (
           <Pressable onPress={finish} accessibilityRole="button" style={styles.transitionSkip}>
             <Text style={styles.transitionSkipText}>Skip Tutorial</Text>
           </Pressable>
@@ -163,7 +168,6 @@ const styles = StyleSheet.create({
     right: 16,
     bottom: 24,
     zIndex: 10020,
-    elevation: 10020,
     borderRadius: 999,
     paddingHorizontal: 16,
     paddingVertical: 10,

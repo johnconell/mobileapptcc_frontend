@@ -2,7 +2,20 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" id="vp" content="width=768, user-scalable=yes">
+<script>
+  (function () {
+    var isPhone = Math.min(screen.width, screen.height) < 768;
+    if (!isPhone) {
+      document.getElementById('vp')
+        .setAttribute('content', 'width=device-width, initial-scale=1');
+    }
+  })();
+</script>
+<style>
+  html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; max-width: 100%; overflow-x: hidden; }
+  body { max-width: 100%; overflow-x: hidden; }
+</style>
 <title>Proctor lobby</title>
 <style>
 :root{--bg:#FAF7F2;--card:#FFFDF8;--line:#E6DCCB;--maroon:#7B1C2B;--gold:#F3D58A;--ink:#2B1A1A;--mute:#7A6A63;--red:#A32D2D}

@@ -2,7 +2,7 @@ import '../global.css';
 
 import React, { useEffect, useRef, useState } from 'react';
 import { Alert, AppState, Platform, Pressable, Text, View } from 'react-native';
-import { Stack, useSegments } from 'expo-router';
+import { Stack, usePathname, useRouter, useSegments } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import * as SplashScreen from 'expo-splash-screen';
 import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake';
@@ -25,12 +25,17 @@ import { LocalTestingBanner } from '@/features/local-testing/LocalTestingBanner'
 import { ErrorBoundary } from '@/shared/components/ErrorBoundary';
 import * as Network from 'expo-network';
 import { OfflineStore } from '@/features/synchronization/services/offlineStore';
+import { PeerExamServer } from '@/features/examinations/services/peerExamServer';
 import {
   isRetryableResultSyncError,
   OfflineExamRepository,
 } from '@/features/synchronization/services/offlineExamRepository';
 import { useProctorStore } from '@/features/proctors/stores/proctorStore';
 import { logAppStart } from '@/shared/utils/debugDiagnostics';
+import { AuthRepository } from '@/features/authentication/repositories/AuthRepository';
+import { resolveProctorDestination } from '@/features/examinations/services/restoreProctorDestination';
+import { setProctorStartupDestination } from '@/features/authentication/services/proctorSessionBootstrap';
+import { StudentExamStartCountdown } from '@/features/examinations/components/StudentExamStartCountdown';
 
 SplashScreen.preventAutoHideAsync().catch(() => undefined);
 
@@ -179,18 +184,74 @@ function AutomaticResultSync() {
   return null;
 }
 
+function ProctorResumeRouting() {
+  const profile = useProctorStore((state) => state.profile);
+  const pathname = usePathname();
+  const router = useRouter();
+
+  useEffect(() => {
+    let active = true;
+    let resolving = false;
+    const subscription = AppState.addEventListener('change', (state) => {
+      if (state !== 'active' || !profile || resolving) return;
+      resolving = true;
+      void resolveProctorDestination(profile, 'restore')
+        .then((destination) => {
+          if (!active) return;
+          if (destination.recoveryMessage) {
+            Alert.alert('Room recovery', destination.recoveryMessage);
+          }
+          const targetPath = destination.route.split('?')[0];
+          if (targetPath === '/(proctor)/lobby') {
+            void PeerExamServer.restore().catch((error) => {
+              console.error('[APP RESUME] Peer room restore failed:', {
+                errorName: error instanceof Error ? error.name : 'UnknownError',
+              });
+            });
+          }
+          if (targetPath !== pathname) {
+            router.replace(destination.route as any);
+          }
+        })
+        .catch((error) => {
+          console.error('[APP RESUME] Proctor destination recovery failed:', {
+            errorName: error instanceof Error ? error.name : 'UnknownError',
+          });
+        })
+        .finally(() => {
+          resolving = false;
+        });
+    });
+
+    return () => {
+      active = false;
+      subscription.remove();
+    };
+  }, [pathname, profile, router]);
+
+  return null;
+}
+
 function ThemedAppContent() {
   const { isDark, theme } = useThemeTokens();
+  const [transitionsReady, setTransitionsReady] = useState(false);
+
+  useEffect(() => {
+    setTransitionsReady(true);
+  }, []);
+
   return (
     <>
       <ExamFlowKeepAwake />
       <AutomaticResultSync />
+      <ProctorResumeRouting />
       <StatusBar style={isDark ? 'light' : 'dark'} />
       <Stack
         screenOptions={{
           headerShown: false,
           contentStyle: { backgroundColor: theme.surface0 },
-          animation: 'fade',
+          animation: transitionsReady ? 'fade' : 'none',
+          animationDuration: 200,
         }}
       >
         <Stack.Screen name="index" />
@@ -200,6 +261,7 @@ function ThemedAppContent() {
         <Stack.Screen name="practice" />
       </Stack>
       <LocalTestingBanner />
+      <StudentExamStartCountdown />
     </>
   );
 }
@@ -208,6 +270,8 @@ export default function RootLayout() {
   const hydrate = useSettingsStore((s) => s.hydrate);
   const [startupError, setStartupError] = useState(false);
   const [startupAttempt, setStartupAttempt] = useState(0);
+  const [startupAuthReady, setStartupAuthReady] = useState(false);
+  const proctorStartupAttempted = useRef(false);
   const [fontsLoaded] = useFonts({
     Poppins_400Regular,
     Poppins_500Medium,
@@ -229,12 +293,42 @@ export default function RootLayout() {
         await hydrateApiBaseUrl();
         await hydrate();
         await recoverOrphanedStudentKioskAtStartup();
+
+        // Restore the proctor session at the app root, before any route can
+        // show the landing page. This is storage-only; server verification is
+        // deliberately detached from first-screen navigation.
+        if (fontsLoaded && !proctorStartupAttempted.current) {
+          proctorStartupAttempted.current = true;
+          const cachedSession = await AuthRepository.getCachedSessionFast();
+          if (active && cachedSession) {
+            useProctorStore.getState().setProfile(cachedSession);
+          }
+          const destination = await resolveProctorDestination(cachedSession);
+          if (active) {
+            setProctorStartupDestination(destination);
+          }
+          if (active && cachedSession) {
+            void AuthRepository.verifyRestoredSessionInBackground(cachedSession).then((result) => {
+              const current = useProctorStore.getState().profile;
+              if (current?.token !== cachedSession.token) return;
+              if (result.status === 'verified') {
+                useProctorStore.getState().setProfile(result.profile);
+              } else if (result.status === 'rejected') {
+                useProctorStore.getState().setProfile(null);
+                setProctorStartupDestination(null);
+              }
+            });
+          }
+          if (active) setStartupAuthReady(true);
+        }
       } catch (error) {
+        proctorStartupAttempted.current = false;
         console.error('[APP STARTUP] Initialization failed:', {
           errorName: error instanceof Error ? error.name : 'UnknownError',
         });
         if (active) setStartupError(true);
       } finally {
+        if (active && fontsLoaded) setStartupAuthReady(true);
         if (fontsLoaded) {
           await SplashScreen.hideAsync().catch((error) => {
             console.warn('[APP STARTUP] Could not dismiss splash screen:', {
@@ -264,8 +358,8 @@ export default function RootLayout() {
     return () => subscription.remove();
   }, []);
 
-  if (!fontsLoaded) {
-    return null;
+  if (!fontsLoaded || !startupAuthReady) {
+    return <View style={{ flex: 1, backgroundColor: colors.background }} />;
   }
 
   if (startupError) {

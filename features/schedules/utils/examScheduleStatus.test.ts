@@ -6,8 +6,24 @@ import {
   matchOpenedRoom,
   summarizeScheduleStatus,
 } from './examScheduleStatus';
+import { selectDashboardPrimarySchedule } from './selectDashboardPrimarySchedule';
 
 describe('exam schedule status', () => {
+  it('selects the dashboard date from the sorted canonical list, not the first raw pack row', () => {
+    const canonical = [
+      { id: 'date-2026-12-03-Entrance-Examination', name: 'Entrance Examination', schoolYear: '2026', examinationDate: 'Dec 3, 2026', examinationDateIso: '2026-12-03', batchCount: 1 },
+      { id: 'date-2026-11-19-Entrance-Examination', name: 'Entrance Examination', schoolYear: '2026', examinationDate: 'Nov 19, 2026', examinationDateIso: '2026-11-19', batchCount: 1 },
+    ];
+    const packed = [
+      { id: 4, title: 'Entrance Examination', exam_date: '2026-11-19' },
+      { id: 5, title: 'Entrance Examination', exam_date: '2026-12-03' },
+    ];
+
+    const selected = selectDashboardPrimarySchedule(canonical, packed);
+    assert.equal(selected.schedule?.examinationDateIso, '2026-12-03');
+    assert.equal(selected.packedSchedule?.id, 5);
+  });
+
   it('does not mark unopened rooms ended just because the clock passed', () => {
     assert.equal(
       deriveExamSlotStatus({

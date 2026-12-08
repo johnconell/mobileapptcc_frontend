@@ -50,10 +50,16 @@ export default function ProctorAccountScreen() {
 
   useEffect(() => {
     void (async () => {
-      const session = await AuthRepository.getCachedSessionFast();
-      if (session) {
-        setName(session.displayName || '');
-        setUsername(session.username || '');
+      try {
+        const session = await AuthRepository.getCachedSessionFast();
+        if (session) {
+          setName(session.displayName || '');
+          setUsername(session.username || '');
+        }
+      } catch (error) {
+        console.warn('[PROCTOR ACCOUNT] Cached session read failed:', {
+          errorName: error instanceof Error ? error.name : 'StorageError',
+        });
       }
       try {
         const storedAvatar = await appStorage.getItem('tcc.proctor.avatar_color');

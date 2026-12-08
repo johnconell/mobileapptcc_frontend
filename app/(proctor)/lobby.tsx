@@ -1,8 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AppState, BackHandler, ScrollView, Modal, Pressable as RNPressable, Text, TextInput, View, StyleSheet, Alert, Share, useWindowDimensions, Platform, type PressableProps, type StyleProp, type ViewStyle } from 'react-native';
-import { useLocalSearchParams, useNavigation, useRouter } from 'expo-router';
+import { useLocalSearchParams, useRouter } from 'expo-router';
 import { usePreventRemove } from '@react-navigation/native';
-import type { NavigationAction } from '@react-navigation/routers';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useQueryClient } from '@tanstack/react-query';
 import * as Clipboard from 'expo-clipboard';
@@ -38,6 +37,7 @@ import type { LobbyStudent } from '@/shared/types';
 import { safeBack } from '@/shared/utils';
 import { userFacingError } from '@/shared/utils/userFacingError';
 import { sortStudentsAlphabetical } from '@/features/synchronization/utils/studentNameOrder';
+import { resolveProctorDestination } from '@/features/examinations/services/restoreProctorDestination';
 import {
   // keep existing imports below — do not break the rest of this file
   Copy,
@@ -209,7 +209,6 @@ function initialsOf(student: { avatarInitials?: string | null; fullName?: string
 function ProctorLobbyContent() {
   useKeepAwake();
   const router = useRouter();
-  const navigation = useNavigation();
   const insets = useSafeAreaInsets();
   const { width: windowWidth } = useWindowDimensions();
   const queryClient = useQueryClient();
@@ -222,6 +221,7 @@ function ProctorLobbyContent() {
   }>();
   const setSnapshot = useLobbyStore((s) => s.setSnapshot);
   const storeLobby = useLobbyStore((s) => s.snapshot);
+  const profile = useProctorStore((s) => s.profile);
   const selectedSchedule = useProctorStore((s) => s.selectedSchedule);
   const [busy, setBusy] = useState(false);
   const [startOpen, setStartOpen] = useState(false);
@@ -241,7 +241,6 @@ function ProctorLobbyContent() {
   const knownStudentMeta = useRef<Map<string, LobbyStudent>>(new Map());
   const knownStudentStatus = useRef<Map<string, LobbyStudent['status']>>(new Map());
   const checkInReady = useRef(false);
-  const pendingLeaveActionRef = useRef<NavigationAction | null>(null);
   const pendingLeaveContinuationRef = useRef<(() => void) | null>(null);
   const [notifications, setNotifications] = useState<
     Array<{ id: string; title: string; body: string; at: string; kind: 'connect' | 'disconnect' }>
@@ -781,12 +780,14 @@ function ProctorLobbyContent() {
           }
           if (
             prevStatus === 'disconnected' &&
-            s.status === 'taking_exam'
+            (s.status === 'waiting' || s.status === 'taking_exam')
           ) {
             pushNotification(
               'connect',
               'Student Reconnected',
-              `${s.fullName} reconnected and is taking the examination again.`,
+              s.status === 'taking_exam'
+                ? `${s.fullName} reconnected and is taking the examination again.`
+                : `${s.fullName} reconnected to the waiting lobby.`,
             );
           }
           knownStudentIds.current.add(s.id);
@@ -891,28 +892,39 @@ function ProctorLobbyContent() {
     };
   }, [lobby?.status, lobby?.session?.examSessionId, lobby?.finishedCount]);
 
-  const goBack = () => {
-    if (router.canGoBack()) {
-      router.back();
-      return;
+  const navigateToProctorDestination = async () => {
+    try {
+      const destination = await resolveProctorDestination(profile, 'leave');
+      pendingLeaveContinuationRef.current = () => router.replace(destination.route as any);
+      setAllowLeave(true);
+    } catch (error) {
+      Alert.alert(
+        'Unable to leave lobby',
+        userFacingError(error, 'Unable to open Examination Schedules. The lobby and student connections remain active.'),
+      );
     }
-    router.replace('/(proctor)/(tabs)/examination');
+  };
+
+  const goBack = () => {
+    void navigateToProctorDestination();
   };
 
   const requestLeave = () => {
     if (!ready || openError || !lobby || lobby.status === 'ended') {
-      goBack();
+      void navigateToProctorDestination();
       return;
     }
-    pendingLeaveActionRef.current = null;
     setLeaveOpen(true);
   };
 
   usePreventRemove(
-    ready && !openError && Boolean(lobby) && lobby?.status !== 'ended' && !allowLeave,
-    ({ data }) => {
-      pendingLeaveActionRef.current = data.action;
-      setLeaveOpen(true);
+    !allowLeave,
+    () => {
+      if (ready && !openError && Boolean(lobby) && lobby?.status !== 'ended') {
+        setLeaveOpen(true);
+      } else {
+        void navigateToProctorDestination();
+      }
     },
   );
 
@@ -925,24 +937,24 @@ function ProctorLobbyContent() {
 
   useEffect(() => {
     const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
-      if (!ready || !lobby || lobby.status === 'ended') return false;
       if (leaveOpen) {
         setLeaveOpen(false);
-        pendingLeaveActionRef.current = null;
         return true;
       }
-      pendingLeaveActionRef.current = null;
+      if (!ready || !lobby || lobby.status === 'ended') {
+        void navigateToProctorDestination();
+        return true;
+      }
       setLeaveOpen(true);
       return true;
     });
     return () => subscription.remove();
-  }, [ready, lobby?.status, leaveOpen]);
+  }, [ready, lobby?.status, leaveOpen, profile]);
 
   useEffect(() => {
     if (lobby?.status === 'ended') {
       setLeaveOpen(false);
       setEndOpen(false);
-      pendingLeaveActionRef.current = null;
     }
   }, [lobby?.status]);
 
@@ -2323,17 +2335,11 @@ function ProctorLobbyContent() {
         confirmLabel="Yes, leave"
         cancelLabel="Stay"
         onCancel={() => {
-          pendingLeaveActionRef.current = null;
           setLeaveOpen(false);
         }}
         onConfirm={() => {
           setLeaveOpen(false);
-          const action = pendingLeaveActionRef.current;
-          pendingLeaveActionRef.current = null;
-          pendingLeaveContinuationRef.current = action
-            ? () => navigation.dispatch(action)
-            : goBack;
-          setAllowLeave(true);
+          void navigateToProctorDestination();
         }}
       />
 
@@ -2488,7 +2494,12 @@ function ProctorLobbyContent() {
                   <>
                     <DetailRow label="Violations" value={`${count}/${limit}`} />
                     {termination ? (
-                      <DetailRow label="Termination" value={termination.replace(/_/g, ' ')} />
+                      <DetailRow
+                        label="Submission reason"
+                        value={termination === 'policy_violation'
+                          ? 'Auto-submitted: maximum violations reached'
+                          : termination.replace(/_/g, ' ')}
+                      />
                     ) : null}
                   </>
                 );
@@ -3108,16 +3119,15 @@ function ProctorLobbyContent() {
 export default function ProctorLobbyScreen() {
   const { useRouter } = require('expo-router');
   const router = useRouter();
+  const profile = useProctorStore((state) => state.profile);
   return (
     <ErrorBoundary
       fallbackTitle="Examination Lobby Error"
-      fallbackMessage="Could not load the examination lobby. Tap 'Try Again' to reload, or go back to the dashboard."
-      onReset={() => {
-        if (router.canGoBack()) {
-          router.back();
-        } else {
-          router.replace('/(proctor)/(tabs)/examination');
-        }
+      fallbackMessage="The examination lobby could not render. Review the error details, then try again or go back to the dashboard."
+      showErrorDetails
+      onReset={async () => {
+        const destination = await resolveProctorDestination(profile, 'leave');
+        router.replace(destination.route as any);
       }}
     >
       <ProctorLobbyContent />

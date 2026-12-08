@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  getProctorRoomAccess,
+  resolveOnlineProctorRoomAccess,
   validateOfflineHostRoom,
   validateOfflineProctorRoom,
   validateOfflineRoomAssignment,
@@ -64,22 +66,21 @@ test('ROOM-002: Proctor A opens Room 102 assigned to Proctor B (Denied with clea
 });
 
 // ROOM-003: Proctor C cannot claim unassigned Room 103.
-test('ROOM-003: Proctor C cannot claim unassigned Room 103', () => {
+test('ROOM-003: Any authorized proctor can open unassigned Room 103', () => {
   const result = validateOfflineProctorRoom({
     authorization: proctorCAuth,
     schedule: testSchedule,
     authority: { scheduleId: 10, roomId: 103 },
     claimConfirmed: true,
   });
-  assert.equal(result.ok, false);
-  if (!result.ok) {
-    assert.equal(result.code, 'unassigned_room');
-    assert.match(result.message, /only rooms assigned to you/i);
-  }
+  assert.deepEqual(result, { ok: true });
+  assert.deepEqual(getProctorRoomAccess({ actorId: 3, assignedProctorId: null }), {
+    kind: 'open', canOpen: true, claimRequired: true, reason: null,
+  });
 });
 
-// ROOM-004: Existing local sessions remain recoverable, but a new claim is denied.
-test('ROOM-004: Existing unassigned-room session is recoverable', () => {
+// ROOM-004: Unassigned rooms remain open even when this proctor has a scheduled room.
+test('ROOM-004: Unassigned-room policy does not depend on the proctor having another assignment', () => {
   const existingSession = validateOfflineProctorRoom({
     authorization: proctorCAuth,
     schedule: testSchedule,
@@ -88,21 +89,56 @@ test('ROOM-004: Existing unassigned-room session is recoverable', () => {
   });
   assert.deepEqual(existingSession, { ok: true });
 
-  // A proctor with an assigned duty cannot open the unassigned room.
+  // An assigned room does not make an unassigned room unavailable.
   const proctorAConflict = validateOfflineProctorRoom({
     authorization: proctorAAuth,
     schedule: testSchedule,
     authority: { scheduleId: 10, roomId: 103 },
     claimConfirmed: true,
   });
-  assert.equal(proctorAConflict.ok, false);
-  if (!proctorAConflict.ok) {
-    assert.equal(proctorAConflict.code, 'active_room_conflict');
-    assert.equal(
-      proctorAConflict.message,
-      'You already have an assigned room for this examination schedule. Please open your assigned room.',
-    );
-  }
+  assert.deepEqual(proctorAConflict, { ok: true });
+});
+
+test('room assignment access matches online and offline: another proctor is locked', () => {
+  const offline = validateOfflineProctorRoom({
+    authorization: proctorAAuth,
+    schedule: testSchedule,
+    authority: { scheduleId: 10, roomId: 102 },
+  });
+  const online = resolveOnlineProctorRoomAccess({ actorId: 1, assignedProctorId: 2, studentCount: 1, apiCanOpen: true });
+  assert.equal(offline.ok, false);
+  assert.equal(online.kind, 'locked');
+  assert.equal(online.canOpen, false);
+});
+
+test('room assignment access matches online and offline: my scheduled room is mine', () => {
+  const offline = validateOfflineProctorRoom({
+    authorization: proctorAAuth,
+    schedule: testSchedule,
+    authority: { scheduleId: 10, roomId: 101 },
+  });
+  const online = resolveOnlineProctorRoomAccess({ actorId: 1, assignedProctorId: 1, studentCount: 1, apiCanOpen: true });
+  assert.deepEqual(offline, { ok: true });
+  assert.equal(online.kind, 'mine');
+  assert.equal(online.canOpen, true);
+});
+
+test('room assignment access matches online and offline: unassigned room is open', () => {
+  const offline = validateOfflineProctorRoom({
+    authorization: proctorAAuth,
+    schedule: testSchedule,
+    authority: { scheduleId: 10, roomId: 103 },
+  });
+  const online = resolveOnlineProctorRoomAccess({
+    actorId: 1,
+    assignedProctorId: null,
+    studentCount: 2,
+    apiCanOpen: false,
+    authorizationReason: 'This room is not available for your current assignment.',
+  });
+  assert.deepEqual(offline, { ok: true });
+  assert.equal(online.kind, 'open');
+  assert.equal(online.canOpen, true);
 });
 
 // ROOM-005: Proctor opens room without internet -> Successful with valid offline data

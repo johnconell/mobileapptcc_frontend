@@ -20,11 +20,44 @@ async function getSecureStore() {
 
 const memoryStore = new Map<string, string>();
 
+async function deleteStoredItem(key: string): Promise<void> {
+  key = storageKey(key);
+  if (isWeb) {
+    if (typeof globalThis.localStorage !== 'undefined' && globalThis.localStorage) {
+      globalThis.localStorage.removeItem(key);
+      return;
+    }
+    memoryStore.delete(key);
+    return;
+  }
+  const ss = await getSecureStore();
+  if (ss) {
+    await ss.deleteItemAsync(key);
+    return;
+  }
+  memoryStore.delete(key);
+}
+
 /**
  * Cross-platform key/value storage.
  * SecureStore is unavailable on web and test runners; uses localStorage or memory fallback there.
  */
 export const appStorage = {
+  async getItemStrict(key: string): Promise<string | null> {
+    key = storageKey(key);
+    if (isWeb) {
+      if (typeof globalThis.localStorage !== 'undefined' && globalThis.localStorage) {
+        return globalThis.localStorage.getItem(key) ?? null;
+      }
+      return memoryStore.get(key) ?? null;
+    }
+    const ss = await getSecureStore();
+    if (ss) {
+      return await ss.getItemAsync(key);
+    }
+    return memoryStore.get(key) ?? null;
+  },
+
   async getItem(key: string): Promise<string | null> {
     key = storageKey(key);
     try {
@@ -63,24 +96,14 @@ export const appStorage = {
   },
 
   async deleteItem(key: string): Promise<void> {
-    key = storageKey(key);
     try {
-      if (isWeb) {
-        if (typeof globalThis.localStorage !== 'undefined' && globalThis.localStorage) {
-          globalThis.localStorage.removeItem(key);
-          return;
-        }
-        memoryStore.delete(key);
-        return;
-      }
-      const ss = await getSecureStore();
-      if (ss) {
-        await ss.deleteItemAsync(key);
-        return;
-      }
-      memoryStore.delete(key);
+      await deleteStoredItem(key);
     } catch {
       // no-op on delete failures
     }
+  },
+
+  async deleteItemStrict(key: string): Promise<void> {
+    await deleteStoredItem(key);
   },
 };

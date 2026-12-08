@@ -182,25 +182,27 @@ export function MyExaminationSchedule({
         })}
       </View>
 
-      <View style={[styles.summaryCard, { backgroundColor: colors.card, borderColor: colors.cardBorder }]}>
-        <View style={styles.summaryTitleRow}>
-          <CalendarDays size={17} color={colors.accent} />
-          <Text style={[styles.summaryTitle, { color: colors.textPrimary }]}>Assignment overview</Text>
+      {!(loading && !entries.length) ? (
+        <View style={[styles.summaryCard, { backgroundColor: colors.card, borderColor: colors.cardBorder }]}>
+          <View style={styles.summaryTitleRow}>
+            <CalendarDays size={17} color={colors.accent} />
+            <Text style={[styles.summaryTitle, { color: colors.textPrimary }]}>Assignment overview</Text>
+          </View>
+          <View style={styles.summaryGrid}>
+            {[
+              [summary.totalDays, 'Exam days'],
+              [summary.assignedDays, 'Assigned days'],
+              [summary.assignedBatches, 'Batches'],
+              [summary.uniqueRooms, 'Rooms'],
+            ].map(([value, label]) => (
+              <View key={label} style={styles.summaryItem}>
+                <Text style={[styles.summaryValue, { color: colors.textPrimary }]}>{value}</Text>
+                <Text style={[styles.summaryLabel, { color: colors.textSecondary }]}>{label}</Text>
+              </View>
+            ))}
+          </View>
         </View>
-        <View style={styles.summaryGrid}>
-          {[
-            [summary.totalDays, 'Exam days'],
-            [summary.assignedDays, 'Assigned days'],
-            [summary.assignedBatches, 'Batches'],
-            [summary.uniqueRooms, 'Rooms'],
-          ].map(([value, label]) => (
-            <View key={label} style={styles.summaryItem}>
-              <Text style={[styles.summaryValue, { color: colors.textPrimary }]}>{value}</Text>
-              <Text style={[styles.summaryLabel, { color: colors.textSecondary }]}>{label}</Text>
-            </View>
-          ))}
-        </View>
-      </View>
+      ) : null}
 
       {tab === 'full' ? (
         <ScrollView
@@ -840,11 +842,13 @@ function TodayScheduleRedesign({
         </Pressable>
       </View>
 
-      <View style={todayStyles.statsRow}>
-        <TodayStat value={entries.length} label="Batches today" theme={theme} />
-        <TodayStat value={roomCount} label="Rooms" theme={theme} />
-        <TodayStat value={`${activeEntry ? 1 : 0} of ${entries.length}`} label="In progress" theme={theme} />
-      </View>
+      {!(loading && !entries.length) ? (
+        <View style={todayStyles.statsRow}>
+          <TodayStat value={entries.length} label="Batches today" theme={theme} />
+          <TodayStat value={roomCount} label="Rooms" theme={theme} />
+          <TodayStat value={`${activeEntry ? 1 : 0} of ${entries.length}`} label="In progress" theme={theme} />
+        </View>
+      ) : null}
 
       {loading ? (
         <ScheduleStateCard title="Loading today’s schedule…" theme={theme} />

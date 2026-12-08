@@ -21,6 +21,7 @@ import {
 import { parsePeerQr, PeerExamServer, resolveNumericScheduleId } from '@/features/examinations/services/peerExamServer';
 import { appStorage } from '@/shared/services/storage';
 import { DeviceService } from '@/shared/services/DeviceService';
+import { traceEvent } from '@/shared/utils/debugDiagnostics';
 import {
   formatScheduleOpeningTime,
   getProctorScheduleAvailability,
@@ -48,6 +49,7 @@ export type StudentHeartbeat = {
   roomStatus?: string;
   authorityStatus?: string;
   startSeq?: number;
+  startAt?: string;
   remainingSeconds?: number;
   emergencySuspended?: boolean;
   emergencySuspendedAt?: string | null;
@@ -255,16 +257,23 @@ export const LobbyRepository = {
     roomId?: string,
     options: OpenLobbyOptions = {},
   ): Promise<LobbySnapshot> {
+    const startedAt = Date.now();
+    traceEvent('lobby.open.start', { sessionId, roomId: roomId ?? null });
+    traceEvent('lobby.pack-read.start');
     const preparedOfflineLobby = options.claimUnassignedOnline
       ? null
       : await getPreparedOfflineLobby(sessionId, roomId, { claimConfirmed: options.claimConfirmed });
+    traceEvent('lobby.pack-read.end', { prepared: Boolean(preparedOfflineLobby), elapsedMs: Date.now() - startedAt });
 
     const { assertProctorWifiForRoomOpen } = await import(
       '@/features/monitoring/services/proctorWifiLock'
     );
+    traceEvent('lobby.wifi-identity.start');
     const wifiIdentity = await assertProctorWifiForRoomOpen();
+    traceEvent('lobby.wifi-identity.end', { hasLocalIp: Boolean(wifiIdentity.localIp), elapsedMs: Date.now() - startedAt });
 
     const startPeerHost = async (): Promise<LobbySnapshot> => {
+      traceEvent('lobby.peer-host.start', { roomSelected: Boolean(roomId) });
       if (!roomId) {
         throw new Error('Select a room first. Each room has its own examination code and QR.');
       }
@@ -283,7 +292,9 @@ export const LobbyRepository = {
       // Idempotent: keep the current code/QR only while this room's lobby is
       // already live. After close/end (or any non-lobby state), mint a fresh code.
       const info = PeerExamServer.info();
+      traceEvent('lobby.peer-session-read.start', { alreadyRunning: info.running });
       const hostedNow = await PeerExamServer.snapshot();
+      traceEvent('lobby.peer-session-read.end', { found: Boolean(hostedNow), elapsedMs: Date.now() - startedAt });
       if (
         info.running &&
         hostedNow &&
@@ -297,21 +308,25 @@ export const LobbyRepository = {
         await setStoredCode(hostedNow.examinationCode);
         // Refresh host IP in case Wi‑Fi changed while the lobby stayed open.
         await PeerExamServer.refreshHostIp();
+        traceEvent('lobby.peer-host.resumed', { elapsedMs: Date.now() - startedAt });
         return (await PeerExamServer.snapshot()) ?? hostedNow;
       }
 
       const opened = await OfflineStore.getOpenedRooms();
       const usedCodes = new Set(Object.values(opened).map((r) => r.code));
       const examCode = OfflineExamRepository.generateExamCode(usedCodes);
+      traceEvent('lobby.qr-data.generated', { codePresent: Boolean(examCode) });
 
       await OfflineStore.setOpenedRoom(sid, roomId, examCode, 'lobby_open', actorId, proctorName);
       await appStorage.setItem(STORAGE_KEYS.offlineScheduleId, sid);
       await appStorage.setItem(STORAGE_KEYS.offlineExamCode, examCode);
       await setStoredCode(examCode);
 
+      traceEvent('lobby.lan-server.start', { scheduleId: sid, roomId });
       await PeerExamServer.start({ scheduleId: sid, roomId, examCode });
       const hosted = await PeerExamServer.snapshot();
       if (!hosted) throw new Error('Unable to start the local examination server on this phone.');
+      traceEvent('lobby.lan-server.end', { running: PeerExamServer.info().running, hasHostIp: Boolean(PeerExamServer.info().host), elapsedMs: Date.now() - startedAt });
       return hosted;
     };
 
@@ -362,10 +377,12 @@ export const LobbyRepository = {
       if (questionBankId) body.question_bank_id = questionBankId;
       if (roomId) body.examination_room_id = Number(roomId);
 
+      traceEvent('lobby.cloud-create.start');
       const json = await apiRequest<LobbyResponse>('/proctor/sessions', {
         method: 'POST',
         body,
       });
+      traceEvent('lobby.cloud-create.end', { hasData: Boolean(json.data), elapsedMs: Date.now() - startedAt });
       if (!json.data) throw new Error(json.message || 'Unable to open lobby.');
       await setStoredCode(json.data.examinationCode);
       // Host peer LAN so QR embeds the current IP for examinee entry.
@@ -388,6 +405,7 @@ export const LobbyRepository = {
       }
       return json.data;
     } catch (error) {
+      traceEvent('lobby.open.error', { message: error instanceof Error ? error.message : String(error), elapsedMs: Date.now() - startedAt });
       // A pack may finish downloading while the cloud request is in flight.
       // Re-enter through the same account, integrity, schedule, and room checks.
       if (!options.claimUnassignedOnline && await OfflineStore.hasPack()) {
@@ -406,23 +424,29 @@ export const LobbyRepository = {
     roomId?: string,
     options: OpenLobbyOptions = {},
   ): Promise<LobbySnapshot> {
+    const startedAt = Date.now();
+    traceEvent('lobby.ensure.start', { sessionId, roomId: roomId ?? null });
     const { assertProctorWifiForRoomOpen } = await import(
       '@/features/monitoring/services/proctorWifiLock'
     );
     await assertProctorWifiForRoomOpen();
 
     const hasPack = await OfflineStore.hasPack();
+    traceEvent('lobby.ensure.pack-check', { hasPack, elapsedMs: Date.now() - startedAt });
 
     // A valid account-bound pack is sufficient to host the prepared LAN room.
     // Internet reachability can be null on isolated examination Wi-Fi and must
     // not turn opening a local peer lobby into a cloud dependency.
     if (hasPack && !options.claimUnassignedOnline) {
+      traceEvent('lobby.ensure.decision', { source: 'offline-pack' });
       await OfflineStore.setOfflineMode(true);
       return this.openLobby(sessionId, questionBankId, roomId, options);
     }
 
     try {
+      traceEvent('lobby.ensure.remote-existing-check.start');
       const existing = await this.fetchProctorLobby(sessionId, roomId);
+      traceEvent('lobby.ensure.remote-existing-check.end', { found: Boolean(existing), elapsedMs: Date.now() - startedAt });
       if (existing && existing.status !== 'ended') {
         // Keep existing session; NetInfo sync will push the current IP if Wi‑Fi changed.
         if (PeerExamServer.info().running) {
@@ -1662,6 +1686,23 @@ export const LobbyRepository = {
     }
   },
 
+  async leavePeerLobby(): Promise<void> {
+    try {
+      if (!(await PeerExamClient.isActive())) return;
+      const token = await appStorage.getItem(STORAGE_KEYS.participationToken);
+      if (!token) return;
+      await PeerExamClient.request('/leave', {
+        method: 'POST',
+        body: { participation_token: token },
+        timeoutMs: 3000,
+      });
+    } catch (error) {
+      // The server marks missed heartbeats disconnected if the explicit leave
+      // signal cannot get through.
+      console.warn('[STUDENT] Leave lobby signal failed:', error);
+    }
+  },
+
   async sendHeartbeat(): Promise<StudentHeartbeat> {
     // Peer LAN is the exam network. Never skip it because cloud is offline.
     if (await PeerExamClient.isActive()) {
@@ -1699,6 +1740,7 @@ export const LobbyRepository = {
           submittedAt?: string | null;
           serverTime?: string;
           startedAt?: string;
+          startAt?: string;
           endsAt?: string;
           durationMinutes?: number;
           approvalStatus?: 'pending' | 'approved' | 'declined';
@@ -1735,6 +1777,7 @@ export const LobbyRepository = {
           submittedAt: pulse?.submittedAt,
           serverTime: pulse?.serverTime,
           startedAt: pulse?.startedAt,
+          startAt: pulse?.startAt,
           endsAt: pulse?.endsAt,
           durationMinutes: pulse?.durationMinutes,
           approvalStatus: pulse?.approvalStatus,

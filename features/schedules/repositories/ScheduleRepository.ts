@@ -1,4 +1,3 @@
-import * as Network from 'expo-network';
 import { ApiError, apiRequest } from '@/shared/services/api';
 import { LobbyRepository } from '@/features/lobby/repositories/LobbyRepository';
 import { OfflineExamRepository } from '@/features/synchronization/services/offlineExamRepository';
@@ -11,7 +10,10 @@ import {
 } from '@/features/schedules/utils/proctorScheduleWindow';
 import {
   countOfflineAssignedStudents,
+  getProctorRoomAccess,
+  resolveOnlineProctorRoomAccess,
 } from '@/features/examinations/services/offlineRoomAssignment';
+import { useProctorStore } from '@/features/proctors/stores/proctorStore';
 
 type BackendSchedule = {
   id: number;
@@ -227,7 +229,9 @@ export const ScheduleRepository = {
       this.getSavedScheduleCatalog(),
     ]);
     const local = mergeSchedules(catalog, cachedPackSchedules);
-    if (await OfflineStore.isOfflineMode()) return local;
+    if (await OfflineStore.hasPack() || await OfflineStore.isOfflineMode()) {
+      return this.getLocalSchedules();
+    }
     try {
       return await this.refreshSchedulesFromCloud();
     } catch {
@@ -240,8 +244,12 @@ export const ScheduleRepository = {
       OfflineExamRepository.getCachedSchedules(),
       this.getSavedScheduleCatalog(),
     ]);
+    const hasPack = await OfflineStore.hasPack();
+    const packScheduleIds = new Set(cachedPackSchedules.map((schedule) => schedule.id));
     return mergeSchedules(
-      catalog.filter((schedule) => schedule.offlineReady),
+      hasPack
+        ? catalog.filter((schedule) => schedule.offlineReady && packScheduleIds.has(schedule.id))
+        : catalog,
       cachedPackSchedules,
     );
   },
@@ -256,6 +264,18 @@ export const ScheduleRepository = {
   },
 
   async getOfficialExaminationDays(): Promise<OfficialExaminationDay[]> {
+    if (await OfflineStore.hasPack()) {
+      const byDate = new Map<string, OfficialExaminationDay>();
+      for (const schedule of await this.getLocalSchedules()) {
+        const date = String(schedule.examinationDateIso ?? '').slice(0, 10);
+        if (!date || byDate.has(date)) continue;
+        byDate.set(date, { date, dayLabel: schedule.dayLabel || '' });
+      }
+      return Array.from(byDate.values())
+        .sort((a, b) => a.date.localeCompare(b.date))
+        .map((day, index) => ({ ...day, dayLabel: day.dayLabel || `Day ${index + 1}` }));
+    }
+
     try {
       const raw = await appStorage.getItem(EXAMINATION_DAYS_KEY);
       if (raw) {
@@ -291,6 +311,7 @@ export const ScheduleRepository = {
       };
     }>(
       '/proctor/schedules?per_page=200&include_history=1',
+      { timeoutMs: 3_500 },
     );
     const serverNow = json.meta?.server_now;
     const serverMs = serverNow ? Date.parse(serverNow) : NaN;
@@ -311,7 +332,7 @@ export const ScheduleRepository = {
     // current-academic-year filter changes), and must not prune their local data.
     const merged = mergeSchedules(cloud, cachedPackSchedules);
     await appStorage.setItem(SCHEDULE_CATALOG_KEY, JSON.stringify(merged));
-    return merged;
+    return await OfflineStore.hasPack() ? this.getLocalSchedules() : merged;
   },
 
   async getScheduleById(id: string): Promise<ExamSchedule | null> {
@@ -383,22 +404,7 @@ export const ScheduleRepository = {
     };
 
     const hasPack = await OfflineStore.hasPack();
-    let localError: unknown = null;
-    if (hasPack) {
-      try {
-        // The downloaded pack is the fast path even when the phone reports
-        // internet access. Avoid one cloud request per cached schedule.
-        return await fromPack();
-      } catch (error) {
-        localError = error;
-      }
-    }
-    const networkState = await Network.getNetworkStateAsync().catch(() => null);
-    if (hasPack && networkState?.isInternetReachable !== true) {
-      throw localError instanceof Error
-        ? localError
-        : new Error('Cached examination times are unavailable. Reconnect and refresh the exam pack.');
-    }
+    if (hasPack) return fromPack();
 
     try {
       let date = scheduleId;
@@ -423,11 +429,6 @@ export const ScheduleRepository = {
     } catch (error) {
       if (error instanceof ApiError && error.status === 403) {
         throw new Error(error.message || 'This schedule is not in the current academic year and cannot be downloaded.');
-      }
-      if (hasPack) {
-        await OfflineStore.setOfflineMode(true);
-        if (localError) throw localError;
-        return fromPack();
       }
       throw new Error('Unable to load examination times. Download the offline pack while online first.');
     }
@@ -526,13 +527,19 @@ export const ScheduleRepository = {
           return otherLive?.ownerId == null || Number(otherLive.ownerId) === actorId;
         });
 
+        const access = getProctorRoomAccess({
+          actorId,
+          assignedProctorId,
+          ownerId: liveOwnerId,
+          hasOtherActiveRoom,
+          ended: status === 'ended',
+        });
+
         const canOpen =
           authorizationKnown &&
           roomMetadataKnown &&
           studentCount > 0 &&
-          !assignedToOther &&
-          !hasOtherActiveRoom &&
-          status !== 'ended' &&
+          access.canOpen &&
           getProctorScheduleAvailability(
             {
               date: schedule.exam_date || '',
@@ -541,8 +548,7 @@ export const ScheduleRepository = {
               timeLabel: schedule.time_slot,
             },
             nowMs,
-          ) === 'available' &&
-          (assignedToCurrent || locallyClaimed);
+          ) === 'available';
 
         const assignedProctor = pack.proctors?.find((p) => Number(p.id) === assignedProctorId);
         const assignedProctorName = assignedProctor?.name ?? (assignedToCurrent ? 'You' : assignedProctorId != null ? `Proctor #${assignedProctorId}` : null);
@@ -561,11 +567,7 @@ export const ScheduleRepository = {
             ? 'This room is assigned to another proctor. Please select your assigned room or an available unassigned room.'
             : hasOtherActiveRoom
               ? 'You already manage another active examination room.'
-              : assignedProctorId == null && assignedRoomIds.length > 0
-                ? 'You already have an assigned room for this examination schedule.'
-                : assignedProctorId == null && !locallyClaimed
-                  ? 'This room is unassigned. Only rooms assigned to you may be opened.'
-                  : null;
+              : null;
 
         if (__DEV__) {
           console.info('[ROOMS][OFFLINE_ROOM_AUTHORIZATION]', {
@@ -598,7 +600,7 @@ export const ScheduleRepository = {
             owner_name: ownerName,
             can_open: canOpen,
             can_control: ownedByCurrent,
-            claim_required: false,
+            claim_required: access.claimRequired && canOpen,
             authorization_reason: authorizationReason,
             // Match Laravel ExamSessionService::roomsForSchedule —
             // idle/active rooms can open; ended rooms cannot reopen.
@@ -610,10 +612,7 @@ export const ScheduleRepository = {
     };
 
     const hasPack = await OfflineStore.hasPack();
-    const networkState = await Network.getNetworkStateAsync().catch(() => null);
-    if (hasPack && networkState?.isInternetReachable !== true) {
-      return fromPack();
-    }
+    if (hasPack) return fromPack();
 
     try {
       const json = await apiRequest<{ success: boolean; data: BackendRoom[] }>(
@@ -621,7 +620,32 @@ export const ScheduleRepository = {
       );
       // The room list is a schedule preview. Keep empty and other-proctor
       // rooms visible; canOpen/canControl are the authoritative access flags.
-      const rooms = (json.data || []).map((row) => toMobileRoom(row, sessionId));
+      const actorId = Number(useProctorStore.getState().profile?.id) || null;
+      const rooms = (json.data || []).map((row) => {
+        const room = toMobileRoom(row, sessionId);
+        const assignedProctorId = row.assigned_proctor_id ?? row.proctor_id ?? null;
+        const access = resolveOnlineProctorRoomAccess({
+          actorId,
+          assignedProctorId,
+          ownerId: row.owner_id ?? null,
+          status: room.status,
+          studentCount: Number(row.student_count ?? 0),
+          apiCanOpen: row.can_open,
+          authorizationReason: row.authorization_reason,
+        });
+        const reason = row.authorization_reason ?? null;
+        return {
+          ...room,
+          canOpen: access.canOpen,
+          claimRequired: access.claimRequired,
+          canControl: Boolean(row.can_control || (access.kind === 'mine' && row.owner_id != null && Number(row.owner_id) === actorId)),
+          authorizationReason: access.canOpen ? null : reason ?? (
+            access.reason === 'assigned_to_another' || access.reason === 'owned_by_another'
+              ? 'This room is assigned to another proctor.'
+              : null
+          ),
+        };
+      });
 
       // If we are online, also check for locally opened rooms (opened while offline)
       // and merge them so the proctor can "Enter Lobby" and resume synchronization.
@@ -644,10 +668,6 @@ export const ScheduleRepository = {
     } catch (error) {
       if (error instanceof ApiError && error.status === 403) {
         throw new Error(error.message || 'This schedule is not in the current academic year and cannot be downloaded.');
-      }
-      if (hasPack) {
-        await OfflineStore.setOfflineMode(true);
-        return fromPack();
       }
       throw new Error('Unable to load rooms. Download the offline pack while online first.');
     }

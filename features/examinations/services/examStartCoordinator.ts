@@ -4,6 +4,9 @@ export type StartPulse = {
   roomStatus: string;
   authorityStatus?: string;
   startSeq?: number;
+  startedAt?: string;
+  startAt?: string;
+  serverTime?: string;
 };
 
 export function parseStartPulse(raw: unknown): StartPulse | null {
@@ -18,6 +21,9 @@ export function parseStartPulse(raw: unknown): StartPulse | null {
     roomStatus,
     authorityStatus: authority,
     startSeq: data.startSeq != null ? Number(data.startSeq) : undefined,
+    ...(data.startedAt != null ? { startedAt: String(data.startedAt) } : {}),
+    ...(data.startAt != null ? { startAt: String(data.startAt) } : {}),
+    ...(data.serverTime != null ? { serverTime: String(data.serverTime) } : {}),
   };
 }
 
@@ -27,10 +33,18 @@ export function shouldNavigateToExam(input: {
   hashVerified: boolean;
   percent: number;
   alreadyEntered: boolean;
+  connected?: boolean;
+  startAt?: string | null;
+  clockOffsetMs?: number;
+  clockOffsetReady?: boolean;
+  now?: number;
 }): boolean {
   if (input.alreadyEntered) return false;
   if (input.authority === 'ENDED') return false;
   if (input.authority !== 'ACTIVE') return false;
+  if (input.connected === false) return false;
+  if (input.startAt && !input.clockOffsetReady) return false;
+  if (input.startAt && Date.parse(input.startAt) > (input.now ?? Date.now()) + (input.clockOffsetMs ?? 0)) return false;
   return input.moduleReady && input.hashVerified && input.percent >= 100;
 }
 

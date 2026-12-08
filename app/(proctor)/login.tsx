@@ -11,7 +11,7 @@ import {
   Pressable,
   Alert,
 } from 'react-native';
-import { useFocusEffect, useRouter } from 'expo-router';
+import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import { useForm, Controller } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { ArrowLeft, Eye, EyeOff } from 'lucide-react-native';
@@ -33,6 +33,7 @@ export default function ProctorLoginScreen() {
   const { colors: themeColors, isDark } = useAppTheme();
   const insets = useSafeAreaInsets();
   const router = useRouter();
+  const params = useLocalSearchParams<{ from?: string }>();
   const profile = useProctorStore((s) => s.profile);
   const setProfile = useProctorStore((s) => s.setProfile);
   const usernameInput = useRef<TextInput>(null);
@@ -45,10 +46,10 @@ export default function ProctorLoginScreen() {
     if (profile) {
       void (async () => {
         try {
-          const { restoreProctorDestination } = await import(
+          const { resolveProctorDestination } = await import(
             '@/features/examinations/services/restoreProctorDestination'
           );
-          const destination = await restoreProctorDestination();
+          const destination = await resolveProctorDestination(profile);
           if (destination.recoveryMessage) {
             Alert.alert('Room recovery', destination.recoveryMessage);
           }
@@ -61,7 +62,7 @@ export default function ProctorLoginScreen() {
             'Room recovery',
             userFacingError(error, 'Unable to restore the previous room. Your saved room data was not cleared. Open the dashboard and retry.'),
           );
-          router.replace('/(proctor)/(tabs)/dashboard');
+          router.replace('/(proctor)/(tabs)/examination');
         }
       })();
     }
@@ -74,10 +75,16 @@ export default function ProctorLoginScreen() {
   );
 
   const goToLanding = useCallback(() => {
-    // Replace the nested proctor route instead of popping history. A previous
-    // schedule screen can still be underneath the login screen after logout.
+    // Home -> Login is the normal path. Pop the nested proctor stack to reveal
+    // the already-mounted landing screen instead of replacing across navigators.
+    if (params.from === 'landing' && router.canGoBack()) {
+      router.back();
+      return;
+    }
+
+    // Support a direct link to Login where there is no landing screen to pop to.
     router.replace({ pathname: '/', params: { stay: '1', from: 'login' } });
-  }, [router]);
+  }, [params.from, router]);
 
   useHardwareBack(() => {
     goToLanding();

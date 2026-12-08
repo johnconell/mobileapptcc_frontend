@@ -252,6 +252,19 @@ export function JoinExaminationScreen({ practiceMode = false }: { practiceMode?:
     await ExamProgressStore.clear();
   };
 
+  const hasSavedParticipationForPeer = async (target: PeerQrTarget) => {
+    const token = await appStorage.getItem(STORAGE_KEYS.participationToken);
+    const savedTarget = await PeerExamClient.getTarget();
+    return Boolean(
+      token &&
+      savedTarget &&
+      target.code.trim().toUpperCase() === savedTarget.code.trim().toUpperCase() &&
+      target.peerPublicKey.toLowerCase() === savedTarget.peerPublicKey.toLowerCase() &&
+      (target.scheduleId == null || savedTarget.scheduleId == null || target.scheduleId === savedTarget.scheduleId) &&
+      (target.roomId == null || savedTarget.roomId == null || target.roomId === savedTarget.roomId),
+    );
+  };
+
   const resolveAndJoin = async (input: string, type: 'qr' | 'code') => {
     if (busy) return;
     const startedAt = Date.now();
@@ -335,7 +348,19 @@ export function JoinExaminationScreen({ practiceMode = false }: { practiceMode?:
           if (!(await PeerExamClient.ensureReachable(peerTarget))) {
             throw new Error(PROCTOR_UNREACHABLE);
           }
-          const pulse = await LobbyRepository.sendHeartbeat();
+          const reconnect = await LobbyRepository.rejoinPeerStudent();
+          const pulse = reconnect.pulse;
+          if (reconnect.terminal === 'removed' || reconnect.terminal === 'ended') {
+            router.back();
+            return;
+          }
+          if (reconnect.terminal === 'declined' || reconnect.terminal === 'transferred') {
+            throw new Error(reconnect.message || 'Unable to reconnect to this examination.');
+          }
+          if (!reconnect.ok) {
+            throw new Error(classifyPeerReconnectError(reconnect.message || 'Cannot reach the proctor with this QR code.'));
+          }
+          if (!pulse) throw new Error('The proctor did not confirm the reconnect. Please try again.');
           if (pulse.removed || pulse.myStatus === 'terminated') {
             router.back();
             return;
@@ -367,7 +392,7 @@ export function JoinExaminationScreen({ practiceMode = false }: { practiceMode?:
         if (resolved.examinationCode) examCode = resolved.examinationCode;
 
         await LobbyRepository.persistExaminationCode(examCode || trimmed.toUpperCase());
-        await clearPriorSession();
+        if (!(await hasSavedParticipationForPeer(peerTarget))) await clearPriorSession();
         setScannedSession(
           String(scheduleId ?? '1'),
           String(roomId ?? '1'),
@@ -453,7 +478,7 @@ export function JoinExaminationScreen({ practiceMode = false }: { practiceMode?:
           resolved.examinationCode || cloudResolved.session_code || code,
         );
 
-        await clearPriorSession();
+        if (!(await hasSavedParticipationForPeer(cloudTarget))) await clearPriorSession();
         setScannedSession(
           String(cloudResolved.schedule_id ?? cloudResolved.session_id),
           String(cloudResolved.session_id),
@@ -478,7 +503,7 @@ export function JoinExaminationScreen({ practiceMode = false }: { practiceMode?:
 
           await LobbyRepository.persistExaminationCode(examCode || code);
 
-          await clearPriorSession();
+          if (!(await hasSavedParticipationForPeer(discovered))) await clearPriorSession();
           setScannedSession(
             String(scheduleId ?? '1'),
             String(roomId ?? '1'),

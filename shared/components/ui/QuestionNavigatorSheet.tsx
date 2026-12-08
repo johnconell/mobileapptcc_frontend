@@ -398,7 +398,14 @@ function QuestionNavigatorSheetComponent({
   };
 
   return (
-    <Modal visible={visible} transparent animationType="none" onRequestClose={() => closeWithAnimation()}>
+    <Modal
+      visible={visible}
+      transparent
+      animationType="none"
+      statusBarTranslucent
+      navigationBarTranslucent
+      onRequestClose={() => closeWithAnimation()}
+    >
       <View style={[styles.overlay, { backgroundColor: isDark ? 'rgba(0,0,0,0.70)' : 'rgba(26,29,46,0.50)' }]}>
         <Pressable
           style={StyleSheet.absoluteFill}

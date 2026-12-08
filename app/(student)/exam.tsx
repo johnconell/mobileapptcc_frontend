@@ -6,6 +6,7 @@ import {
   FlatList,
   Keyboard,
   Linking,
+  Modal,
   Platform,
   Pressable,
   ScrollView,
@@ -16,6 +17,7 @@ import {
 import type { ViewToken } from 'react-native';
 import { useNavigation, useRouter } from 'expo-router';
 import { useKeepAwake } from 'expo-keep-awake';
+import NetInfo from '@react-native-community/netinfo';
 import { StatusBar } from 'expo-status-bar';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
@@ -44,9 +46,10 @@ import {
   Row,
   type CategoryItem,
 } from '@/shared/components/ui';
-import { ExamWifiDisconnectOverlay } from '@/features/examinations/components/ExamWifiDisconnectOverlay';
+import { ReconnectingOverlay } from '@/features/examinations/components/ReconnectingOverlay';
 import { ExamSecurityOverlay } from '@/features/examinations/components/ExamSecurityOverlay';
 import { UnpinnedViolationOverlay } from '@/features/examinations/components/UnpinnedViolationOverlay';
+import { computeReconnectState } from '@/features/examinations/services/reconnectState';
 import { ExamQuestionWorkspace, type ExamQuestionWorkspaceHandle } from '@/features/examinations/components/ExamQuestionWorkspace';
 import { buildCategoryProgress } from '@/features/examinations/components/ExamCategoryNav';
 import { useStudentStore } from '@/features/applicants/stores/studentStore';
@@ -192,6 +195,8 @@ function ExamScreenInner() {
 
   // Network & Lifecycle state
   const [reconnectLoading, setReconnectLoading] = useState(false);
+  const [changingWifi, setChangingWifi] = useState(false);
+  const changingWifiRef = useRef(false);
   const [reconnectScannerOpen, setReconnectScannerOpen] = useState(false);
   const [reconnectError, setReconnectError] = useState<string | null>(null);
   const [reconnectSuccess, setReconnectSuccess] = useState(false);
@@ -210,6 +215,8 @@ function ExamScreenInner() {
   const [recoveryReleaseAuthorized, setRecoveryReleaseAuthorized] = useState(false);
   const [kioskRecoveryPending, setKioskRecoveryPending] = useState(false);
   const [kioskReleaseError, setKioskReleaseError] = useState<string | null>(null);
+  const [consecutiveHeartbeatFailures, setConsecutiveHeartbeatFailures] = useState(0);
+  const [isOnline, setIsOnline] = useState<boolean | null>(null);
 
   // Store state & selectors
   const questions = useExamStore((s) => s.questions);
@@ -465,51 +472,63 @@ function ExamScreenInner() {
   );
 
   const handleChangeWifiNetwork = useCallback(async () => {
-    // Flush the current answer/flag/timer checkpoint before releasing Android
-    // Lock Task so network settings can be opened safely.
-    const saved = await persistLocalCheckpoint();
-    if (!saved) return;
-    setRecoveryReleaseAuthorized(true);
-    setKioskReleaseError(null);
-    if (Platform.OS === 'android') {
-      try {
-        await appStorage.setItem(WIFI_RECOVERY_STARTED_AT_KEY, String(Date.now()));
-      } catch {
-        setRecoveryReleaseAuthorized(false);
-        setKioskReleaseError('Wi-Fi recovery could not be safely recorded. Stay in the examination and ask your proctor for help.');
+    if (changingWifiRef.current) return;
+    changingWifiRef.current = true;
+    setChangingWifi(true);
+    try {
+      // Flush the current answer/flag/timer checkpoint before releasing Android
+      // Lock Task so network settings can be opened safely.
+      setKioskReleaseError(null);
+      const saved = await persistLocalCheckpoint();
+      if (!saved) {
+        setKioskReleaseError('Your exam progress could not be saved yet. Try Change Connection again in a moment.');
         return;
       }
-      const opened = await openWifiSettings();
-      if (opened) return;
-      await appStorage.deleteItem(WIFI_RECOVERY_STARTED_AT_KEY).catch(() => undefined);
-      setRecoveryReleaseAuthorized(false);
-      setKioskReleaseError(
-        'Android Wi-Fi settings could not be opened. Use the system unpin gesture and reconnect; your saved attempt is still on this phone.',
-      );
-      return;
-    }
-    if (Platform.OS === 'ios') {
-      try {
-        const released = await releaseKioskForNetworkRecovery();
-        if (!released) {
-          setKioskReleaseError(
-            'Guided Access cannot be stopped automatically on this device. Use the iOS accessibility shortcut to open Settings > Wi-Fi; your saved attempt is still on this phone.',
-          );
+      setRecoveryReleaseAuthorized(true);
+      setKioskReleaseError(null);
+      if (Platform.OS === 'android') {
+        try {
+          await appStorage.setItem(WIFI_RECOVERY_STARTED_AT_KEY, String(Date.now()));
+        } catch {
+          setRecoveryReleaseAuthorized(false);
+          setKioskReleaseError('Wi-Fi recovery could not be safely recorded. Stay in the examination and ask your proctor for help.');
           return;
         }
-      } catch (error) {
+        const opened = await openWifiSettings();
+        if (opened) return;
+        await appStorage.deleteItem(WIFI_RECOVERY_STARTED_AT_KEY).catch(() => undefined);
+        setRecoveryReleaseAuthorized(false);
         setKioskReleaseError(
-          'Guided Access could not be released. Use the iOS accessibility shortcut to open Settings > Wi-Fi.',
+          'Android Wi-Fi settings could not be opened. Use the system unpin gesture and reconnect; your saved attempt is still on this phone.',
         );
-        console.warn('[EXAM RECOVERY] Guided Access release failed:', {
-          errorName: error instanceof Error ? error.name : 'UnknownError',
-        });
         return;
       }
+      if (Platform.OS === 'ios') {
+        try {
+          const released = await releaseKioskForNetworkRecovery();
+          if (!released) {
+            setKioskReleaseError(
+              'Guided Access cannot be stopped automatically on this device. Use the iOS accessibility shortcut to open Settings > Wi-Fi; your saved attempt is still on this phone.',
+            );
+            return;
+          }
+        } catch (error) {
+          setKioskReleaseError(
+            'Guided Access could not be released. Use the iOS accessibility shortcut to open Settings > Wi-Fi.',
+          );
+          console.warn('[EXAM RECOVERY] Guided Access release failed:', {
+            errorName: error instanceof Error ? error.name : 'UnknownError',
+          });
+          return;
+        }
+      }
+      // iOS does not expose a supported public Wi-Fi settings intent. Open the
+      // app settings as the supported fallback and keep the attempt intact.
+      await Linking.openSettings().catch(() => undefined);
+    } finally {
+      changingWifiRef.current = false;
+      setChangingWifi(false);
     }
-    // iOS does not expose a supported public Wi-Fi settings intent. Open the
-    // app settings as the supported fallback and keep the attempt intact.
-    await Linking.openSettings().catch(() => undefined);
   }, [persistLocalCheckpoint]);
 
   const [gracePeriodSeconds, setGracePeriodSeconds] = useState(120);
@@ -571,8 +590,8 @@ function ExamScreenInner() {
     }
   }, []);
 
-  const { networkBanner, reconnecting } = usePeerAutoReconnect({
-    enabled: securityEnabled && !isLeavingExam,
+  const { networkBanner, reconnecting, recoveryPending, showQrFallback, retryNow } = usePeerAutoReconnect({
+    enabled: securityEnabled && !isLeavingExam && !isSubmitting && !roomEnded,
     onReconnected: async (pulse) => {
       if (exitStartedRef.current) return;
       const roomEnded =
@@ -591,8 +610,110 @@ function ExamScreenInner() {
       void SecurityRepository.flushPending().catch(() => undefined);
       await violationPulseHandlerRef.current?.(pulse, true);
       if (isEndingExamRef.current || exitStartedRef.current) return;
+
+      const checkpoint = await ExamProgressStore.load().catch((error) => {
+        console.warn('[EXAM RECOVERY] Could not read the local checkpoint after reconnect:', {
+          errorName: error instanceof Error ? error.name : 'StorageError',
+        });
+        return null;
+      });
+      if (sessionId) {
+        let remote: Awaited<ReturnType<typeof QuestionRepository.getPeerCheckpoint>> = null;
+        try {
+          remote = await QuestionRepository.getPeerCheckpoint();
+        } catch (error) {
+          console.warn('[EXAM RECOVERY] Could not read the proctor checkpoint after reconnect:', {
+            errorName: error instanceof Error ? error.name : 'UnknownError',
+          });
+        }
+
+        const exam = useExamStore.getState();
+        const localRevision = Math.max(
+          exam.checkpointRevision,
+          checkpoint?.sessionId === sessionId ? Number(checkpoint.revision ?? 0) : 0,
+        );
+        if (remote && remote.revision > localRevision) {
+          const remoteAnswers: Record<string, ExamAnswer> = Object.fromEntries(
+            exam.questions.map((question) => [
+              question.id,
+              {
+                questionId: question.id,
+                selectedAnswer: (remote!.answers[question.id] ?? null) as ChoiceKey | null,
+                answeredAt: remote!.savedAt,
+              },
+            ]),
+          );
+          exam.restoreProgress({
+            answers: remoteAnswers,
+            flags: remote.flags,
+            navMode: remote.navMode,
+            currentIndex: remote.currentIndex,
+            remainingSeconds: pulse.remainingSeconds ?? checkpoint?.remainingSeconds,
+            totalDurationSeconds: exam.totalDurationSeconds,
+            startedAt: remote.startedAt ?? pulse.startedAt ?? checkpoint?.startedAt ?? exam.startedAt,
+            deadline: remote.endsAt ?? remote.deadline ?? pulse.endsAt ?? checkpoint?.deadline ?? exam.deadline,
+            scheduleClosingTime: checkpoint?.scheduleClosingTime,
+            attemptId: exam.attemptId ?? checkpoint?.attemptId ?? undefined,
+            timeSync: exam.timeSync ?? checkpoint?.timeSync,
+            revision: remote.revision,
+            choiceMaps: exam.choiceMaps,
+          });
+          await ExamProgressStore.save({
+            sessionId,
+            studentId: String(verifiedStudent?.id ?? ''),
+            attemptId: exam.attemptId ?? checkpoint?.attemptId,
+            answers: remoteAnswers,
+            flags: remote.flags,
+            navMode: remote.navMode,
+            currentIndex: remote.currentIndex,
+            remainingSeconds: pulse.remainingSeconds ?? checkpoint?.remainingSeconds ?? exam.remainingSeconds,
+            totalDurationSeconds: exam.totalDurationSeconds,
+            startedAt: remote.startedAt ?? pulse.startedAt ?? checkpoint?.startedAt ?? exam.startedAt,
+            deadline: remote.endsAt ?? remote.deadline ?? pulse.endsAt ?? checkpoint?.deadline ?? exam.deadline,
+            scheduleClosingTime: checkpoint?.scheduleClosingTime,
+            timeSync: exam.timeSync ?? checkpoint?.timeSync ?? undefined,
+            questionOrder: checkpoint?.questionOrder ?? exam.questions.map((question) => question.id),
+            choiceMaps: exam.choiceMaps,
+            revision: remote.revision,
+          }).catch((error) => {
+            console.warn('[EXAM RECOVERY] Could not persist the restored proctor checkpoint:', {
+              errorName: error instanceof Error ? error.name : 'StorageError',
+            });
+          });
+        } else {
+          const latest = useExamStore.getState();
+          const saved = await QuestionRepository.saveProgress(
+            ExamProgressStore.answersPayload(latest.answers),
+            {
+              revision: localRevision > 0 ? localRevision : undefined,
+              flags: latest.flags,
+              currentIndex: latest.currentIndex,
+              navMode: latest.navMode,
+              startedAt: latest.startedAt,
+              deadline: latest.deadline,
+              scheduleClosingTime: checkpoint?.scheduleClosingTime,
+              timeSync: latest.timeSync ?? checkpoint?.timeSync,
+              choiceMaps: latest.choiceMaps,
+            },
+          );
+          if (!saved.saved) {
+            console.warn('[EXAM RECOVERY] Local answers remain saved but could not yet sync to the proctor.');
+          }
+        }
+      }
+
+      if (pulse.serverTime || typeof pulse.remainingSeconds === 'number') {
+        useExamStore.getState().reconcileWithServerTime({
+          serverTime: pulse.serverTime,
+          startedAt: pulse.startedAt,
+          endsAt: pulse.endsAt,
+          remainingSeconds: pulse.remainingSeconds,
+          durationMinutes: pulse.durationMinutes,
+        });
+      }
+
       const unlocked = await unlockAfterReconnect();
-      if (unlocked) {
+      if (unlocked || requiresPin) {
         setReconnectError(null);
         setManualReconnectFailed(false);
         setReconnectSuccess(true);
@@ -602,6 +723,8 @@ function ExamScreenInner() {
         setPinVerifiedAfterReconnect(false);
         setPinPromptError(null);
         setReconnectCountdown(3);
+      } else {
+        throw new Error('The proctor is still unreachable. Continuing recovery.');
       }
     },
     onDeviceTransferred: async () => {
@@ -620,7 +743,33 @@ function ExamScreenInner() {
       );
     },
   });
-  const connectionInterrupted = wifiLocked || reconnecting || kioskRecoveryPending;
+  const connectionInterrupted = wifiLocked || reconnecting || recoveryPending || kioskRecoveryPending;
+
+  // Unified reconnect state machine — single source of truth for variant/state.
+  const { variant: reconnectVariant, state: reconnectState } = computeReconnectState({
+    connectionInterrupted,
+    disconnectReason,
+    proctorDisconnectConfirmed,
+    proctorConnectedState,
+    pinVerifiedAfterReconnect,
+    reconnectSuccess,
+    requiresPin,
+    reconnectFailed,
+    manualReconnectFailed,
+    isOnline,
+    consecutiveHeartbeatFailures,
+    error: reconnectError,
+    maxOfflineExceeded: false,
+    roomEnded,
+    isLeavingExam,
+  });
+
+  useEffect(() => {
+    if (reconnectState === null) return;
+    setNavigatorOpen(false);
+    setSubmitConfirmOpen(false);
+  }, [reconnectState]);
+
   const releaseKioskForRecovery = useCallback(async () => {
     setRecoveryReleaseAuthorized(true);
     setKioskReleaseError(null);
@@ -651,11 +800,15 @@ function ExamScreenInner() {
       return;
     }
 
+    // Auto-unpin on ANY proctor disconnect so the student is not left stuck
+    // pinned inside kiosk mode while the proctor is unreachable. On reconnect,
+    // handleContinueAfterProctorReconnect will require re-pinning before the
+    // exam can resume. Wrong-network (student's fault) is excluded — the
+    // student must fix their own Wi-Fi.
     if (
       (Platform.OS !== 'android' && Platform.OS !== 'ios') ||
       !wifiLocked ||
-      disconnectReason !== 'proctor_network_change' ||
-      !proctorDisconnectConfirmed ||
+      disconnectReason === 'wrong_network' ||
       isLeavingExam ||
       isSubmitting
     ) {
@@ -684,7 +837,6 @@ function ExamScreenInner() {
     isLeavingExam,
     isSubmitting,
     persistLocalCheckpoint,
-    proctorDisconnectConfirmed,
     releaseKioskForRecovery,
     sessionId,
     wifiLocked,
@@ -1054,7 +1206,11 @@ function ExamScreenInner() {
           durationMinutes: pulse.durationMinutes,
         });
       }
+      if (pulse.ok) {
+        setConsecutiveHeartbeatFailures(0);
+      }
       if (!pulse.ok) {
+        setConsecutiveHeartbeatFailures((c) => c + 1);
         const global = await PeerExamClient.getGlobalStatus();
         if (!cancelled && global?.roomStatus === 'ended') {
           await ExamLifecycle.applyFromServer('ended');
@@ -1089,6 +1245,17 @@ function ExamScreenInner() {
       appStateSubscription.remove();
     };
   }, [securityEnabled, exitToLanding]);
+
+  // Track online status for the reconnect state machine.
+  useEffect(() => {
+    const unsubscribe = NetInfo.addEventListener((state) => {
+      setIsOnline(state.isConnected ?? null);
+    });
+    void NetInfo.fetch().then((state) => {
+      setIsOnline(state.isConnected ?? null);
+    });
+    return () => unsubscribe();
+  }, []);
 
   const finalizeSubmission = useCallback(
     async (reason: SubmitReason) => {
@@ -1489,82 +1656,14 @@ function ExamScreenInner() {
     [exitToLanding, restoreKioskForRecovery, unlockAfterReconnect],
   );
 
-  const handleProctorNetworkRetry = useCallback(async () => {
-    const releaseReconnectLock = PeerExamClient.acquireReconnectLock();
-    if (!releaseReconnectLock) return;
-    setReconnectLoading(true);
+  const handleProctorNetworkRetry = useCallback(() => {
     setReconnectError(null);
     setManualReconnectFailed(false);
-    try {
-      if (await PeerExamClient.isActive()) {
-        await PeerExamClient.refreshHostOnLan();
-      }
-      const pulse = await LobbyRepository.sendHeartbeat();
-      await violationPulseHandlerRef.current?.(pulse, true);
-      if (isEndingExamRef.current || exitStartedRef.current) return;
-      if (
-        pulse.isDeclined ||
-        pulse.approvalStatus === 'declined' ||
-        pulse.myStatus === 'declined' ||
-        pulse.removed ||
-        pulse.myStatus === 'terminated'
-      ) {
-        await exitToLanding(
-          'proctor_removed',
-          pulse.isDeclined || pulse.approvalStatus === 'declined' || pulse.myStatus === 'declined'
-            ? 'The proctor declined your admission to this examination.'
-            : 'The proctor removed you from this examination.',
-        );
-        return;
-      }
-      if (pulse.sessionNotFound) {
-        await exitToLanding(
-          'session_ended',
-          'This examination session has ended or is no longer available. The app has been unlocked.',
-        );
-        return;
-      }
-      if (!pulse.ok) {
-        const message = classifyPeerReconnectError(pulse.message || 'Cannot reach the proctor');
-        throw new Error(
-          message === 'Cannot reach the proctor'
-            ? "Cannot connect to the proctor's device. Check your local Wi-Fi connection."
-            : message,
-        );
-      }
-
-      if (!(await restoreKioskForRecovery())) {
-        setManualReconnectFailed(true);
-        return;
-      }
-      const unlocked = await unlockAfterReconnect();
-      if (exitStartedRef.current) return;
-      if (!unlocked) {
-        throw new Error('Cannot reach the proctor. Scan the room QR code to try another host address.');
-      }
-
-      setReconnectError(null);
-      setManualReconnectFailed(false);
-      setReconnectSuccess(true);
-      setRecoveryReleaseAuthorized(false);
-      setKioskRecoveryPending(false);
-      setKioskReleaseError(null);
-    } catch (error) {
-      if (exitStartedRef.current) return;
-      const rawMessage = error instanceof Error ? error.message : '';
-      const peerMessage = classifyPeerReconnectError(rawMessage);
-      setReconnectError(
-        peerMessage === 'Cannot reach the proctor'
-          ? "Cannot connect to the proctor's device. Check your local Wi-Fi connection and retry."
-          : userFacingError(error, 'Unable to reconnect to the proctor. Check your local Wi-Fi and retry.'),
-      );
-      setManualReconnectFailed(true);
-      router.push({ pathname: '/(student)/scan', params: { mode: 'reconnect' } } as any);
-    } finally {
-      if (!exitStartedRef.current) setReconnectLoading(false);
-      releaseReconnectLock();
-    }
-  }, [exitToLanding, restoreKioskForRecovery, router, unlockAfterReconnect]);
+    retryNow();
+  }, [retryNow]);
+  const handleScanQrInstead = useCallback(() => {
+    router.push({ pathname: '/(student)/scan', params: { mode: 'reconnect' } } as any);
+  }, [router]);
   useEffect(() => {
     navigation.setOptions({
       gestureEnabled: false,
@@ -1718,6 +1817,38 @@ function ExamScreenInner() {
     void persistLocalCheckpoint();
   }, [persistLocalCheckpoint]);
 
+  const reconnectModal = reconnectState !== null && !reconnectScannerOpen ? (
+    <Modal
+      visible
+      transparent={false}
+      animationType="fade"
+      presentationStyle="fullScreen"
+      onRequestClose={() => undefined}
+      hardwareAccelerated
+    >
+      <ReconnectingOverlay
+        visible
+        variant={reconnectVariant}
+        state={reconnectState}
+        loading={reconnectLoading || reconnecting}
+        waitingForProctor={recoveryPending && !reconnecting && !reconnectLoading}
+        showQrFallback={showQrFallback && recoveryPending}
+        changingWifi={changingWifi}
+        error={reconnectError}
+        actionError={kioskReleaseError}
+        wifiNetworkName={wifiNetworkName}
+        lastSavedAt={autoSavedAt}
+        reconnectCountdownSeconds={reconnectCountdown}
+        onTryReconnect={handleProctorNetworkRetry}
+        onScanQrInstead={handleScanQrInstead}
+        onChangeWifi={handleChangeWifiNetwork}
+        onContinueExam={handleContinueAfterProctorReconnect}
+        onContactProctor={leaveEndedExam}
+        onErrorAction={handleProctorNetworkRetry}
+      />
+    </Modal>
+  ) : null;
+
   if (!questions.length) {
     return (
       <ErrorBoundary
@@ -1736,6 +1867,7 @@ function ExamScreenInner() {
             Your session is still active. The examination interface is loading from the verified offline pack.
           </Text>
         </View>
+        {reconnectModal}
       </ErrorBoundary>
     );
   }
@@ -1756,7 +1888,7 @@ function ExamScreenInner() {
       ) : null}
 
       {/* iOS Privacy Blackout Shield */}
-      {Platform.OS === 'ios' && isInactiveOrBackground ? (
+      {Platform.OS === 'ios' && isInactiveOrBackground && reconnectState === null ? (
         <View
           style={[
             styles.iosPrivacyBlackoutShield,
@@ -1995,7 +2127,7 @@ function ExamScreenInner() {
 
       {/* Question Navigator Sheet ("Jump to question") */}
       <QuestionNavigatorSheet
-        visible={navigatorOpen}
+        visible={navigatorOpen && reconnectState === null}
         onClose={closeNavigator}
         questions={questions}
         answers={answers}
@@ -2008,39 +2140,8 @@ function ExamScreenInner() {
         tutorialOnScroll={liveQuestionNumberTutorial.remeasure}
       />
 
-      {/* WiFi Disconnect Overlay */}
-      <ExamWifiDisconnectOverlay
-        visible={(connectionInterrupted || proctorConnectedState) && !roomEnded && !isLeavingExam && !reconnectScannerOpen}
-        requiresPin={requiresPin}
-        reconnectFailed={reconnectFailed || manualReconnectFailed}
-        loading={reconnectLoading || reconnecting}
-        error={reconnectError}
-        examinationEnded={false}
-        wrongNetwork={disconnectReason === 'wrong_network'}
-        proctorNetworkChanged={disconnectReason === 'proctor_network_change'}
-        proctorConnected={proctorConnectedState}
-        pinVerified={pinVerifiedAfterReconnect}
-        pinError={pinPromptError}
-        autoUnpinned={autoUnpinnedByGrace}
-        reconnectCountdownSeconds={reconnectCountdown}
-        graceSecondsRemaining={graceSecondsRemaining ?? undefined}
-        wifiNetworkName={wifiNetworkName}
-        lastSavedAt={autoSavedAt}
-        checkpointError={checkpointError}
-        kioskReleaseError={kioskReleaseError}
-        onSubmitCode={handleReconnect}
-        onRetry={handleProctorNetworkRetry}
-        onRetrySave={retryRecoveryCheckpoint}
-        onScanUpdatedQr={async () => {
-          const saved = await persistLocalCheckpoint();
-          if (!saved) return;
-          setReconnectScannerOpen(true);
-          router.push({ pathname: '/(student)/scan', params: { mode: 'reconnect' } } as any);
-        }}
-        onChangeWifiNetwork={handleChangeWifiNetwork}
-        onContinueExam={handleContinueAfterProctorReconnect}
-        onExitEnded={leaveEndedExam}
-      />
+      {/* Unified Reconnecting Overlay — full-screen Modal so it covers the exam behind it */}
+      {reconnectModal}
 
       <ExamSecurityOverlay
         visible={
@@ -2060,6 +2161,7 @@ function ExamScreenInner() {
         visible={
           unpinnedMonitor.warningOpen &&
           unpinnedMonitor.warningCount < unpinnedMonitor.warningMax &&
+          reconnectState === null &&
           !roomEnded &&
           !isLeavingExam &&
           !isSubmitting
@@ -2074,7 +2176,7 @@ function ExamScreenInner() {
 
       {/* Submit confirmation must be last so it covers the footer and exam overlays. */}
       <SubmitExamSheet
-        visible={submitConfirmOpen && !connectionInterrupted && !roomEnded}
+        visible={submitConfirmOpen && reconnectState === null && !roomEnded}
         totalQuestions={total}
         answeredCount={answered}
         markedNotSureCount={flaggedCount}

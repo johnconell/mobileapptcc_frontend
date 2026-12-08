@@ -6,6 +6,9 @@ import { bytesToHex, hexToBytes } from '@noble/ciphers/utils.js';
 import { appStorage } from '@/shared/services/storage';
 import { STORAGE_KEYS } from '@/shared/constants';
 import { authStorageKeys } from '@/features/local-testing/localMode';
+import { getPassingPercentage } from '@/features/examinations/utils/grading';
+import { traceEvent } from '@/shared/utils/debugDiagnostics';
+import { DEFAULT_MAX_VIOLATIONS } from '@/shared/utils/violationLimit';
 
 import {
   writeEncryptedFile,
@@ -161,6 +164,7 @@ export type OfflinePack = {
     shuffle_answers?: boolean;
     exam_set_definitions?: string[];
   };
+  grading_settings?: Array<{ passing_percentage?: number | string | null }>;
   /** Present only when pack downloaded with include_auth=1; stripped before disk save. */
   proctors?: Array<{
     id: number;
@@ -394,7 +398,7 @@ export function normalizePackForHashing(pack: OfflinePack | null): string {
 
   const settings = pack.examination_settings;
   const settingsSig = settings
-    ? `${settings.duration_minutes ?? 60}:${settings.max_violations ?? 3}:${Math.min(30, settings.room_student_limit ?? 30)}:${Boolean(settings.shuffle_questions)}:${Boolean(settings.shuffle_categories)}:${Boolean(settings.shuffle_both)}`
+    ? `${settings.duration_minutes ?? 60}:${settings.max_violations ?? DEFAULT_MAX_VIOLATIONS}:${Math.min(30, settings.room_student_limit ?? 30)}:${Boolean(settings.shuffle_questions)}:${Boolean(settings.shuffle_categories)}:${Boolean(settings.shuffle_both)}`
     : 'default-settings';
 
   const scheduleSig = (pack.schedules ?? [])
@@ -511,11 +515,6 @@ function buildDashboardSnapshot(
     }
   }
 
-  const gradingSettings = (pack as OfflinePack & {
-    grading_settings?: Array<{ passing_percentage?: number }>;
-  }).grading_settings;
-  const rawPassingPercentage = Number(gradingSettings?.[0]?.passing_percentage ?? 50);
-
   return {
     actorId: Number(pack.authorization?.actor_id ?? 0),
     downloadedAt,
@@ -546,7 +545,7 @@ function buildDashboardSnapshot(
     }, 0) || (pack.applicants?.length ?? 0),
     questions,
     durationMinutes: pack.examination_settings?.duration_minutes ?? 60,
-    passingPercentage: Number.isFinite(rawPassingPercentage) ? rawPassingPercentage : 75,
+    passingPercentage: getPassingPercentage(pack),
   };
 }
 
@@ -597,6 +596,7 @@ export const OfflineStore = {
       openedRoomsChanged = true;
     }
     if (openedRoomsChanged) {
+      traceEvent('room.state.clear', { reason: 'room-removed-from-saved-pack', remaining: Object.keys(openedRooms).length });
       if (Object.keys(openedRooms).length) {
         await appStorage.setItem(STORAGE_KEYS.offlineOpenedRooms, JSON.stringify(openedRooms));
       } else {
@@ -652,6 +652,7 @@ export const OfflineStore = {
       roomsChanged = true;
     }
     if (roomsChanged) {
+      traceEvent('room.state.clear', { reason: 'schedule-removed-from-pack', remaining: Object.keys(openedRooms).length });
       if (Object.keys(openedRooms).length) {
         await appStorage.setItem(STORAGE_KEYS.offlineOpenedRooms, JSON.stringify(openedRooms));
       } else {
@@ -886,6 +887,7 @@ export const OfflineStore = {
     const key = `${sid}:${rid}`;
     const all = await this.getOpenedRooms();
     if (!all[key]) return;
+    traceEvent('room.state.clear', { scheduleId: sid, roomId: rid });
     delete all[key];
     await appStorage.setItem(STORAGE_KEYS.offlineOpenedRooms, JSON.stringify(all));
   },
@@ -1052,6 +1054,7 @@ export const OfflineStore = {
   },
 
   async clearPeerSession(): Promise<void> {
+    traceEvent('room.session.clear', { reason: 'peer-session-clear' });
     await deleteIfExists(PEER_FILE, WEB_PEER_KEY);
   },
 
@@ -1308,6 +1311,9 @@ export const OfflineStore = {
     displayName: string;
     roleLabel: string;
     token?: string;
+    exp?: number | string;
+    expires_at?: string | number | null;
+    expiresAt?: string | number | null;
   }): Promise<void> {
     if (!profile?.token) return;
     await appStorage.setItem(
@@ -1323,6 +1329,9 @@ export const OfflineStore = {
     roleLabel: string;
     token: string;
     offlineSession: true;
+    exp?: number | string;
+    expires_at?: string | number | null;
+    expiresAt?: string | number | null;
   } | null> {
     try {
       const raw = await appStorage.getItem(STORAGE_KEYS.bundledProctorSession);
@@ -1333,6 +1342,9 @@ export const OfflineStore = {
         displayName?: string;
         roleLabel?: string;
         token?: string;
+        exp?: number | string;
+        expires_at?: string | number | null;
+        expiresAt?: string | number | null;
       };
       if (!parsed?.token || !parsed.id) return null;
       return {
@@ -1342,6 +1354,9 @@ export const OfflineStore = {
         roleLabel: String(parsed.roleLabel || 'Proctor'),
         token: String(parsed.token),
         offlineSession: true,
+        ...(parsed.exp != null ? { exp: parsed.exp } : {}),
+        ...(parsed.expires_at != null ? { expires_at: parsed.expires_at } : {}),
+        ...(parsed.expiresAt != null ? { expiresAt: parsed.expiresAt } : {}),
       };
     } catch {
       return null;

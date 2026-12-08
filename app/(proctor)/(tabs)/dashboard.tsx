@@ -35,6 +35,8 @@ import { useProctorStore } from '@/features/proctors/stores/proctorStore';
 import { useAppTheme } from '@/shared/hooks/useAppTheme';
 import { OfflineStore } from '@/features/synchronization/services/offlineStore';
 import { confirmProctorLogout } from '@/features/authentication/utils/confirmProctorLogout';
+import { ScheduleRepository } from '@/features/schedules/repositories/ScheduleRepository';
+import { selectDashboardPrimarySchedule } from '@/features/schedules/utils/selectDashboardPrimarySchedule';
 
 function formatTime12(timeStr?: string): string {
   if (!timeStr) return '';
@@ -90,13 +92,15 @@ export default function ProctorDashboardScreen() {
     try {
       setRefreshing(true);
       setLoadError(null);
-      const [packSummary, queued] = await Promise.all([
+      const [packSummary, queued, localSchedules] = await Promise.all([
         OfflineStore.getPackDashboardSnapshot(),
         OfflineStore.getResults(),
+        ScheduleRepository.getLocalSchedules(),
       ]);
 
-      const primarySchedule = packSummary?.schedules?.[0];
-      const examTitle = primarySchedule?.title || 'Entrance Examination';
+      const { schedule: canonicalSchedule, packedSchedule: primarySchedule } =
+        selectDashboardPrimarySchedule(localSchedules, packSummary?.schedules ?? []);
+      const examTitle = canonicalSchedule?.name || primarySchedule?.title || 'Entrance Examination';
       // Registered applicants for today's examination
       const todayRegistered =
         (primarySchedule &&
@@ -133,7 +137,7 @@ export default function ProctorDashboardScreen() {
         passingGrade: `${Number(passingPercentage).toFixed(1)}%`,
         duration: `${durationMins} mins`,
         todayExamDate:
-          primarySchedule?.exam_date ||
+          canonicalSchedule?.examinationDateIso || primarySchedule?.exam_date ||
           new Date().toLocaleDateString(undefined, {
             weekday: 'long',
             month: 'short',

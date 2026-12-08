@@ -33,6 +33,8 @@ export type PracticeTutorialStepId =
   | 'done';
 
 export interface PracticeState {
+  returnRoute: '/' | '/(student)/lobby';
+
   // Session details
   sessionCode: string;
   passkey: string;
@@ -77,6 +79,7 @@ export interface PracticeState {
   submitPractice: () => void;
   restartPractice: () => void;
   resetPractice: () => void;
+  setReturnRoute: (route: '/' | '/(student)/lobby') => void;
 
   // Tutorial actions
   setTutorialActive: (active: boolean) => void;

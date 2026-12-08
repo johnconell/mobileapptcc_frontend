@@ -4,6 +4,7 @@ import {
   Text,
   StyleSheet,
   TouchableOpacity,
+  ScrollView,
 } from 'react-native';
 import { colors } from '@/shared/theme';
 
@@ -14,19 +15,26 @@ interface Props {
   fallbackActionLabel?: string;
   onError?: (error: Error, errorInfo: ErrorInfo) => void;
   onReset?: () => void;
+  showErrorDetails?: boolean;
 }
 
 interface State {
   hasError: boolean;
+  error?: Error | null;
+  componentStack?: string | null;
+  showDetails?: boolean;
 }
 
 export class ErrorBoundary extends Component<Props, State> {
   public state: State = {
     hasError: false,
+    error: null,
+    componentStack: null,
+    showDetails: false,
   };
 
   public static getDerivedStateFromError(error: Error): Partial<State> {
-    return { hasError: true };
+    return { hasError: true, error };
   }
 
   public componentDidCatch(error: Error, errorInfo: ErrorInfo) {
@@ -36,11 +44,12 @@ export class ErrorBoundary extends Component<Props, State> {
       stack: error?.stack,
       componentStack: errorInfo?.componentStack,
     });
+    this.setState({ componentStack: errorInfo?.componentStack ?? null });
     this.props.onError?.(error, errorInfo);
   }
 
   private handleReset = () => {
-    this.setState({ hasError: false });
+    this.setState({ hasError: false, error: null, componentStack: null, showDetails: false });
     this.props.onReset?.();
   };
 
@@ -62,9 +71,26 @@ export class ErrorBoundary extends Component<Props, State> {
             {this.props.fallbackTitle ?? 'Unable to display this screen'}
           </Text>
           <Text style={styles.message}>
-            {this.props.fallbackMessage ??
+            {this.state.error?.message || this.props.fallbackMessage ||
               'The app encountered an unexpected error. Try again or return to the previous screen.'}
           </Text>
+
+          {this.props.showErrorDetails && (
+            <>
+              <TouchableOpacity
+                style={styles.detailsToggle}
+                onPress={() => this.setState((state) => ({ showDetails: !state.showDetails }))}
+                accessibilityRole="button"
+              >
+                <Text style={styles.detailsToggleText}>{this.state.showDetails ? 'Hide Details' : 'Details'}</Text>
+              </TouchableOpacity>
+              {this.state.showDetails && (
+                <ScrollView style={styles.details}>
+                  <Text selectable style={styles.detailsText}>{`Step: React render\nError: ${this.state.error?.message ?? 'Unknown error'}\n\nStack:\n${this.state.error?.stack ?? 'Unavailable'}\n\nComponent stack:\n${this.state.componentStack ?? 'Unavailable'}`}</Text>
+                </ScrollView>
+              )}
+            </>
+          )}
 
           <View style={styles.buttonRow}>
             <TouchableOpacity style={styles.secondaryButton} onPress={this.handleGoHome}>
@@ -134,6 +160,10 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     fontSize: 14,
   },
+  detailsToggle: { paddingVertical: 8, marginBottom: 8 },
+  detailsToggleText: { color: colors.primary, fontWeight: '700' },
+  details: { width: '100%', maxHeight: 220, marginBottom: 12, padding: 10, backgroundColor: colors.surface, borderRadius: 8 },
+  detailsText: { color: colors.inkSecondary, fontSize: 11, lineHeight: 16 },
 });
 
 export default ErrorBoundary;

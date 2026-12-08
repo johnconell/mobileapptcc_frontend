@@ -6,6 +6,7 @@
 import * as Network from 'expo-network';
 import { Platform } from 'react-native';
 import { getPreferredAndroidLanIp } from '@/features/examinations/services/ExamSecurityService';
+import { traceEvent } from '@/shared/utils/debugDiagnostics';
 
 /** RFC1918 private ranges (typical campus / hotspot Wi‑Fi). */
 export function isPrivateLanIp(ip: string | null | undefined): boolean {
@@ -71,6 +72,7 @@ export async function resolveWifiLanIp(): Promise<{
 }> {
   try {
     const net = await Network.getNetworkStateAsync();
+    traceEvent('network.wifi-state', { isConnected: net.isConnected ?? null, isInternetReachable: net.isInternetReachable ?? null, type: net.type ?? null, ipAddress: (net as { details?: { ipAddress?: string | null } }).details?.ipAddress ?? null });
     const type = net.type ?? null;
     const isWifi = net.isConnected === true && type === Network.NetworkStateType.WIFI;
     const isCellular = type === Network.NetworkStateType.CELLULAR;
@@ -92,6 +94,7 @@ export async function resolveWifiLanIp(): Promise<{
       isAndroid: Platform.OS === 'android',
     });
     const hasLanInterface = Boolean(preferred);
+    traceEvent('network.wifi-ip-selection', { preferredIp: preferred, isWifi, isCellular, hasLanInterface });
 
     const cellularLikely =
       isCellular ||
@@ -106,6 +109,7 @@ export async function resolveWifiLanIp(): Promise<{
       isInternetReachable: net.isInternetReachable ?? null,
     };
   } catch {
+    traceEvent('network.wifi-state.error');
     return {
       ip: null,
       isWifi: false,

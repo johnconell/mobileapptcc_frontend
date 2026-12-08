@@ -92,6 +92,7 @@ export interface ExamSession {
   durationMinutes: number;
   remainingSeconds?: number | null;
   startedAt?: string | null;
+  startAt?: string | null;
   endsAt?: string | null;
   totalQuestions: number;
   historyStatus?: 'completed' | 'missed';

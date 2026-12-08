@@ -3,6 +3,11 @@ import { ApiError, apiRequest, getAuthApiBaseUrl } from '@/shared/services/api';
 import { OfflineStore } from '@/features/synchronization/services/offlineStore';
 import { PeerExamClient } from '@/features/examinations/services/peerExamClient';
 import { PeerExamServer } from '@/features/examinations/services/peerExamServer';
+import {
+  ExamSecurityService,
+  isPinned,
+  stopExamLock,
+} from '@/features/examinations/services/ExamSecurityService';
 import { appStorage } from '@/shared/services/storage';
 import { useProctorStore } from '@/features/proctors/stores/proctorStore';
 import { useStudentStore } from '@/features/applicants/stores/studentStore';
@@ -11,6 +16,19 @@ import { useLobbyStore } from '@/features/lobby/stores/lobbyStore';
 import type { AuthResult, ProctorProfile } from '@/shared/types';
 import { authStorageKeys, isLocalApiMode } from '@/features/local-testing/localMode';
 import { userFacingError } from '@/shared/utils/userFacingError';
+import { traceEvent } from '@/shared/utils/debugDiagnostics';
+import {
+  beginProctorLogout,
+  canRestoreProctorSession,
+  completeProctorLogout,
+  getProctorSessionRevision,
+  releaseProctorLogoutFlagAfter,
+  isLocallyValidProctorSession,
+  markProctorLoginSucceeded,
+  runSingleFlightProctorLogout,
+  withProctorLogoutTimeout,
+} from '@/features/authentication/services/proctorSessionBootstrap';
+import * as Network from 'expo-network';
 
 type LoginResponse = {
   success: boolean;
@@ -69,7 +87,9 @@ export const AuthRepository = {
       }
 
       await OfflineStore.setOfflineMode(false);
-      return persistSession({ ...profile, offlineSession: false }, token);
+      const result = await persistSession({ ...profile, offlineSession: false }, token);
+      if (result.success) markProctorLoginSucceeded();
+      return result;
     } catch (error) {
       if (error instanceof ApiError) {
         const unreachable = error.status === 0;
@@ -98,22 +118,42 @@ export const AuthRepository = {
    * Returns immediately without attempting any network requests (/proctor/me).
    */
   async getCachedSessionFast(): Promise<ProctorProfile | null> {
+    const revision = getProctorSessionRevision();
+    if (!canRestoreProctorSession(revision)) return null;
     try {
       const authKeys = authStorageKeys();
-      const token = await appStorage.getItem(authKeys.token);
-      const raw = await appStorage.getItem(authKeys.session);
+      const token = await appStorage.getItemStrict(authKeys.token);
+      const raw = await appStorage.getItemStrict(authKeys.session);
       if (token && raw && token.trim() && raw.trim()) {
-        return { ...(JSON.parse(raw) as ProctorProfile), token };
+        const stored = { ...(JSON.parse(raw) as ProctorProfile), token };
+        if (isLocallyValidProctorSession(stored) && canRestoreProctorSession(revision)) {
+          return stored;
+        }
       }
       const bundled = await OfflineStore.getBundledProctorSession();
-      if (bundled) {
+      if (
+        bundled &&
+        isLocallyValidProctorSession(bundled) &&
+        canRestoreProctorSession(revision)
+      ) {
         await persistSession(bundled, bundled.token);
         await OfflineStore.setOfflineMode(true);
+        if (!canRestoreProctorSession(revision)) {
+          const authKeys = authStorageKeys();
+          await Promise.allSettled([
+            appStorage.deleteItem(authKeys.session),
+            appStorage.deleteItem(authKeys.token),
+          ]);
+          return null;
+        }
         return bundled;
       }
       return null;
-    } catch {
-      return null;
+    } catch (error) {
+      console.error('[PROCTOR AUTH] Cached session storage read failed:', {
+        errorName: error instanceof Error ? error.name : 'StorageError',
+      });
+      throw error;
     }
   },
 
@@ -124,7 +164,7 @@ export const AuthRepository = {
       const raw = await appStorage.getItem(authKeys.session);
       if (!token || !raw || !token.trim() || !raw.trim()) {
         const bundled = await OfflineStore.getBundledProctorSession();
-        if (bundled) {
+        if (bundled && isLocallyValidProctorSession(bundled)) {
           await persistSession(bundled, bundled.token);
           await OfflineStore.setOfflineMode(true);
           return bundled;
@@ -133,10 +173,16 @@ export const AuthRepository = {
       }
 
       const cached = { ...(JSON.parse(raw) as ProctorProfile), token };
+      if (!isLocallyValidProctorSession(cached)) return null;
 
       // Local offline session — never call /proctor/me.
       if (cached.offlineSession || token.startsWith('offline-local-')) {
         return { ...cached, offlineSession: true };
+      }
+
+      const network = await Network.getNetworkStateAsync().catch(() => null);
+      if (network?.isConnected !== true || network.isInternetReachable !== true) {
+        return cached;
       }
 
       try {
@@ -151,6 +197,7 @@ export const AuthRepository = {
         }
       } catch (error) {
         if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+          traceEvent('auth.session.clear', { reason: 'online-server-rejection', status: error.status });
           await Promise.allSettled([
             appStorage.deleteItem(authKeys.session),
             appStorage.deleteItem(authKeys.token),
@@ -166,83 +213,164 @@ export const AuthRepository = {
     }
   },
 
+  /** Verify a restored credential without delaying first-screen navigation. */
+  async verifyRestoredSessionInBackground(profile: ProctorProfile): Promise<
+    | { status: 'verified'; profile: ProctorProfile }
+    | { status: 'rejected' }
+    | { status: 'skipped' | 'unavailable' }
+  > {
+    const token = profile.token;
+    if (!token || token.startsWith('offline-local-')) return { status: 'skipped' };
+
+    const authKeys = authStorageKeys();
+    const [storedToken, network] = await Promise.all([
+      appStorage.getItem(authKeys.token),
+      Network.getNetworkStateAsync().catch(() => null),
+    ]);
+    if (storedToken !== token) return { status: 'skipped' };
+    if (network?.isConnected !== true || network.isInternetReachable !== true) {
+      return { status: 'unavailable' };
+    }
+
+    try {
+      const me = await apiRequest<{ success: boolean; data?: { profile: ProctorProfile } }>(
+        '/proctor/me',
+        { token, baseUrl: getAuthApiBaseUrl() },
+      );
+      if (!me.data?.profile) return { status: 'unavailable' };
+
+      const currentToken = await appStorage.getItem(authKeys.token);
+      if (currentToken !== token) return { status: 'skipped' };
+      const verified = { ...me.data.profile, token, offlineSession: false };
+      await appStorage.setItem(authKeys.session, JSON.stringify(verified));
+      return { status: 'verified', profile: verified };
+    } catch (error) {
+      if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+        const currentToken = await appStorage.getItem(authKeys.token);
+        if (currentToken === token) {
+          traceEvent('auth.session.clear', { reason: 'online-server-rejection', status: error.status });
+          await Promise.allSettled([
+            appStorage.deleteItem(authKeys.session),
+            appStorage.deleteItem(authKeys.token),
+            OfflineStore.clearBundledProctorSession(),
+          ]);
+          return { status: 'rejected' };
+        }
+        return { status: 'skipped' };
+      }
+      return { status: 'unavailable' };
+    }
+  },
+
   async hasToken(): Promise<boolean> {
     const token = await appStorage.getItem(authStorageKeys().token);
     return Boolean(token);
   },
 
-  async logout(): Promise<void> {
-    console.info('[PROCTOR LOGOUT] repository start');
-    const peerInfo = PeerExamServer.info();
-    const lobbyStatus = useLobbyStore.getState().snapshot?.status;
-    if (
-      (peerInfo.code && peerInfo.status !== 'ended') ||
-      (lobbyStatus && lobbyStatus !== 'ended')
-    ) {
-      throw new Error('Close or end the active examination room before logging out.');
-    }
-    try {
-      // Stop only the native listener. Ended session snapshots and queued
-      // results remain in their protected offline stores for later recovery/sync.
-      await Promise.race([
-        PeerExamServer.stop().catch(() => undefined),
-        new Promise<void>((resolve) => setTimeout(resolve, 1500)),
-      ]);
-      console.info('[PROCTOR LOGOUT] peer server stop finished');
-      const authKeys = authStorageKeys();
-      const token = await appStorage.getItem(authKeys.token);
-      console.info('[PROCTOR LOGOUT] token read');
+  logout(onSessionCleared?: () => void): Promise<void> {
+    return runSingleFlightProctorLogout(
+      (notifySessionCleared) => releaseProctorLogoutFlagAfter(async () => {
+        traceEvent('auth.session.clear', { reason: 'explicit-logout' });
+        console.info('[PROCTOR LOGOUT] repository start');
+        const profile = useProctorStore.getState().profile;
+        if (!profile) {
+          notifySessionCleared();
+          return;
+        }
 
-      // 1. Immediately delete all local credentials from storage FIRST
-      await Promise.allSettled([
-        appStorage.setItem(authKeys.session, ''),
-        appStorage.setItem(authKeys.token, ''),
-        appStorage.deleteItem(authKeys.session),
-        appStorage.deleteItem(authKeys.token),
-        appStorage.deleteItem('tcc.proctor.login_logs'),
-        appStorage.deleteItem(STORAGE_KEYS.participationToken),
-        appStorage.deleteItem(STORAGE_KEYS.examinationCode),
-        appStorage.deleteItem(STORAGE_KEYS.studentProgress),
-        appStorage.deleteItem(STORAGE_KEYS.examCheckpoint),
-        appStorage.deleteItem('tcc.student.preload.ready'),
-        OfflineStore.clearBundledProctorSession(),
-        PeerExamClient.clear(),
-      ]);
-      console.info('[PROCTOR LOGOUT] local session storage cleared');
+        const peerInfo = PeerExamServer.info();
+        const lobbyStatus = useLobbyStore.getState().snapshot?.status;
+        if (
+          (peerInfo.code && peerInfo.status !== 'ended') ||
+          (lobbyStatus && lobbyStatus !== 'ended')
+        ) {
+          throw new Error('Close or end the active examination room before logging out.');
+        }
 
-      // 2. Wipe all in-memory stores immediately
-      useProctorStore.getState().reset();
-      useStudentStore.getState().reset();
-      useExamStore.getState().reset();
-      useLobbyStore.getState().reset();
-      console.info('[PROCTOR LOGOUT] in-memory session cleared');
+        beginProctorLogout();
+        const authKeys = authStorageKeys();
+        const token = profile.token ?? null;
+        let cleanupWarning = false;
+        const cleanupStep = async <T,>(label: string, operation: () => Promise<T>) => {
+          try {
+            return { succeeded: true as const, value: await withProctorLogoutTimeout(label, operation) };
+          } catch (error) {
+            cleanupWarning = true;
+            console.warn(`[PROCTOR LOGOUT] Cleanup step failed: ${label}`, {
+              errorName: error instanceof Error ? error.name : 'UnknownError',
+            });
+            return { succeeded: false as const, error };
+          }
+        };
 
-      // 3. Best-effort server invalidate with a 1000ms max race timeout (never hangs offline/LAN)
-      if (token && !token.startsWith('offline-local-') && !isLocalApiMode()) {
         try {
-          const timer = new Promise((resolve) => setTimeout(resolve, 1000));
-          await Promise.race([
-            apiRequest('/proctor/logout', {
+          useProctorStore.getState().reset();
+          useStudentStore.getState().reset();
+          useExamStore.getState().reset();
+          useLobbyStore.getState().reset();
+          console.info('[PROCTOR LOGOUT] in-memory session cleared');
+          notifySessionCleared();
+
+          const credentialWrites = await Promise.all([
+            cleanupStep('blank saved session', () => appStorage.setItem(authKeys.session, '')),
+            cleanupStep('blank saved token', () => appStorage.setItem(authKeys.token, '')),
+            cleanupStep('blank bundled session', () => appStorage.setItem(STORAGE_KEYS.bundledProctorSession, '')),
+          ]);
+          const credentialDeletes = await Promise.all([
+            cleanupStep('delete saved session', () => appStorage.deleteItemStrict(authKeys.session)),
+            cleanupStep('delete saved token', () => appStorage.deleteItemStrict(authKeys.token)),
+            cleanupStep('delete bundled session', () => appStorage.deleteItemStrict(STORAGE_KEYS.bundledProctorSession)),
+          ]);
+          const credentialReads = await Promise.all([
+            cleanupStep('verify saved session clear', () => appStorage.getItemStrict(authKeys.session)),
+            cleanupStep('verify saved token clear', () => appStorage.getItemStrict(authKeys.token)),
+            cleanupStep('verify bundled session clear', () => appStorage.getItemStrict(STORAGE_KEYS.bundledProctorSession)),
+          ]);
+          if (credentialReads.some((result) => !result.succeeded || Boolean(result.value?.trim()))) {
+            cleanupWarning = true;
+            console.warn('[PROCTOR LOGOUT] Could not verify all saved credentials were cleared.');
+          }
+          if (credentialWrites.some((result) => !result.succeeded) || credentialDeletes.some((result) => !result.succeeded)) {
+            cleanupWarning = true;
+          }
+
+          await cleanupStep('stop peer server', () => PeerExamServer.stop());
+          const pinState = await cleanupStep('check app pin state', () => isPinned());
+          if (pinState.succeeded && pinState.value) {
+            await cleanupStep('release app pin', () => stopExamLock('proctor_ended'));
+          }
+          await cleanupStep('disable exam security', () => ExamSecurityService.disableExamMode());
+          await Promise.all([
+            cleanupStep('delete proctor login logs', () => appStorage.deleteItem('tcc.proctor.login_logs')),
+            cleanupStep('delete student preload marker', () => appStorage.deleteItem('tcc.student.preload.ready')),
+            cleanupStep('clear peer client state', () => PeerExamClient.clear()),
+          ]);
+
+          console.info('[PROCTOR LOGOUT] local cleanup finished');
+          if (cleanupWarning) throw new Error('You are signed out, but some background cleanup could not finish.');
+        } catch (error) {
+          traceEvent('auth.session.clear', { reason: 'logout-cleanup-failure' });
+          console.error('[PROCTOR LOGOUT] local cleanup failed:', error instanceof Error ? { message: error.message, stack: error.stack } : error);
+          throw error;
+        } finally {
+          completeProctorLogout();
+          if (token && !token.startsWith('offline-local-') && !isLocalApiMode()) {
+            void apiRequest('/proctor/logout', {
               method: 'POST',
               token,
               baseUrl: getAuthApiBaseUrl(),
-            }).catch(() => undefined),
-            timer,
-          ]);
-          console.info('[PROCTOR LOGOUT] server invalidation finished');
-        } catch {
-          // ignore network failure
+              timeoutMs: 1000,
+            }).then(() => {
+              console.info('[PROCTOR LOGOUT] server invalidation finished');
+            }).catch((error) => {
+              console.warn('[PROCTOR LOGOUT] server invalidation did not complete:', {
+                errorName: error instanceof Error ? error.name : 'UnknownError',
+              });
+            });
+          }
         }
-      }
-    } catch (error) {
-      console.error('[PROCTOR LOGOUT] local cleanup failed; clearing session credentials', error instanceof Error ? { message: error.message, stack: error.stack } : error);
-      const authKeys = authStorageKeys();
-      await appStorage.deleteItem(authKeys.session).catch(() => undefined);
-      await appStorage.deleteItem(authKeys.token).catch(() => undefined);
-      useProctorStore.getState().reset();
-      useStudentStore.getState().reset();
-      useExamStore.getState().reset();
-      useLobbyStore.getState().reset();
-    }
+      }),
+      onSessionCleared,
+    );
   },
 };
