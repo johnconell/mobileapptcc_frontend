@@ -1,11 +1,15 @@
+// @ts-ignore Expo handles this stylesheet import at runtime.
 import '../global.css';
 
 import React, { useEffect, useRef, useState } from 'react';
 import { Alert, AppState, Platform, Pressable, Text, View } from 'react-native';
-import { Stack, usePathname, useRouter, useSegments } from 'expo-router';
+import { Stack, usePathname, useRouter, useRootNavigation, useSegments } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import * as SplashScreen from 'expo-splash-screen';
-import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake';
+import {
+  ExamKeepAwakeService,
+  shouldKeepAwakeForSegments,
+} from '@/features/examinations/services/examKeepAwake';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import {
   useFonts,
@@ -14,18 +18,30 @@ import {
   Poppins_600SemiBold,
 } from '@expo-google-fonts/poppins';
 import { AppProviders } from '@/shared/providers/AppProviders';
+import NetInfo, { type NetInfoState } from '@react-native-community/netinfo';
 import { ThemeProvider, useThemeTokens } from '@/shared/contexts/ThemeContext';
 import { hydrateApiBaseUrl } from '@/shared/services/api';
 import { useSettingsStore } from '@/features/settings/stores/settingsStore';
 import { colors } from '@/shared/theme';
 import { startNetworkMonitoring } from '@/features/monitoring/services/networkMonitor';
 import { ExamSecurityService } from '@/features/examinations/services/ExamSecurityService';
+import {
+  isExpectedBackground,
+  scheduleClearExpectedBackground,
+} from '@/features/examinations/services/expectedBackground';
 import { recoverOrphanedStudentKioskAtStartup } from '@/features/examinations/services/resumeExamSession';
 import { LocalTestingBanner } from '@/features/local-testing/LocalTestingBanner';
 import { ErrorBoundary } from '@/shared/components/ErrorBoundary';
 import * as Network from 'expo-network';
 import { OfflineStore } from '@/features/synchronization/services/offlineStore';
 import { PeerExamServer } from '@/features/examinations/services/peerExamServer';
+import { PeerExamClient } from '@/features/examinations/services/peerExamClient';
+import { releaseKioskForProctorLoss } from '@/features/examinations/services/examSessionRestrictions';
+import {
+  normalizePeerWifiSsid,
+  shouldRecoverForNetworkChange,
+  type PeerNetworkSnapshot,
+} from '@/features/monitoring/services/peerAutoReconnectPolicy';
 import {
   isRetryableResultSyncError,
   OfflineExamRepository,
@@ -36,67 +52,63 @@ import { AuthRepository } from '@/features/authentication/repositories/AuthRepos
 import { resolveProctorDestination } from '@/features/examinations/services/restoreProctorDestination';
 import { setProctorStartupDestination } from '@/features/authentication/services/proctorSessionBootstrap';
 import { StudentExamStartCountdown } from '@/features/examinations/components/StudentExamStartCountdown';
+import { setRootNavigation } from '@/shared/utils/rootNavigation';
 
 SplashScreen.preventAutoHideAsync().catch(() => undefined);
 
-const EXAM_FLOW_KEEP_AWAKE_TAG = 'tcc-exam-flow-root';
-
 /** Keep the display awake across navigation for the complete live exam flow. */
 function ExamFlowKeepAwake() {
-  const batteryPromptShown = useRef(false);
   const segments = useSegments() as readonly string[];
   const group = segments[0];
   const screen = segments[1];
+  const isProctorRoute = group === '(proctor)';
   const isStudentExamFlow =
     group === '(student)' &&
-    ['lobby', 'exam', 'submitting', 'completed'].includes(String(screen));
+    ['lobby', 'exam', 'submitting'].includes(String(screen));
   const isProctorMonitoring = group === '(proctor)' && screen === 'lobby';
-  const enabled = isStudentExamFlow || isProctorMonitoring;
+  const keepAwakeEnabled = shouldKeepAwakeForSegments(segments);
+
+  // Driven solely by the boolean `keepAwakeEnabled` so transitions like
+  // lobby -> practice -> exam -> submitting never release and re-acquire the lock.
+  useEffect(() => {
+    if (!keepAwakeEnabled) {
+      void ExamKeepAwakeService.release();
+      return;
+    }
+
+    void ExamKeepAwakeService.activate();
+
+    const appStateSub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') {
+        void ExamKeepAwakeService.reactivateIfActive();
+      }
+    });
+
+    return () => {
+      appStateSub.remove();
+      void ExamKeepAwakeService.release();
+    };
+  }, [keepAwakeEnabled]);
 
   useEffect(() => {
-    let disposed = false;
-    const activate = async () => {
-      try {
-        await activateKeepAwakeAsync(EXAM_FLOW_KEEP_AWAKE_TAG);
-        if (disposed) deactivateKeepAwake(EXAM_FLOW_KEEP_AWAKE_TAG);
-      } catch {
-        // Expo Go/web may not support a native keep-awake lock.
-      }
-    };
-
-    if (enabled) {
-      void activate();
-    } else {
-      deactivateKeepAwake(EXAM_FLOW_KEEP_AWAKE_TAG);
-      batteryPromptShown.current = false;
-    }
-    if (isStudentExamFlow && screen === 'exam' && Platform.OS === 'android' && !batteryPromptShown.current) {
-      batteryPromptShown.current = true;
-      void ExamSecurityService.isIgnoringBatteryOptimizations().then((isExempt) => {
-        if (disposed || isExempt) return;
-        Alert.alert(
-          'Allow reliable exam sessions',
-          'Android battery optimization can stop the exam connection in the background. Allow unrestricted battery use for this app so the proctor room or your exam can reconnect reliably.',
-          [
-            { text: 'Not now', style: 'cancel' },
-            {
-              text: 'Open battery settings',
-              onPress: () => void ExamSecurityService.requestBatteryOptimizationExemption(),
-            },
-          ],
-        );
-      });
-    }
     if (isStudentExamFlow && Platform.OS === 'android') {
       void ExamSecurityService.startStudentExamKeepAlive();
     }
     if (isProctorMonitoring && Platform.OS === 'android') {
       void ExamSecurityService.startExamHostKeepAlive();
     }
+    if (isProctorRoute) {
+      PeerExamServer.setProctorForeground(AppState.currentState === 'active');
+    }
 
     const subscription = AppState.addEventListener('change', (state) => {
-      if (state === 'active' && enabled) {
-        void activate();
+      if (isProctorRoute) {
+        PeerExamServer.setProctorForeground(state === 'active');
+      }
+      if (state === 'active') {
+        scheduleClearExpectedBackground();
+      }
+      if (state === 'active' && keepAwakeEnabled) {
         if (isStudentExamFlow && Platform.OS === 'android') {
           void ExamSecurityService.startStudentExamKeepAlive();
         }
@@ -107,14 +119,70 @@ function ExamFlowKeepAwake() {
     });
 
     return () => {
-      disposed = true;
       subscription.remove();
-      deactivateKeepAwake(EXAM_FLOW_KEEP_AWAKE_TAG);
+      if (isProctorRoute) PeerExamServer.setProctorForeground(false);
       if (isStudentExamFlow && Platform.OS === 'android') {
         void ExamSecurityService.stopStudentExamKeepAlive();
       }
     };
-  }, [enabled, isStudentExamFlow, isProctorMonitoring, screen]);
+  }, [keepAwakeEnabled, isStudentExamFlow, isProctorMonitoring, isProctorRoute]);
+
+  return null;
+}
+
+function ProctorKioskLossMonitor() {
+  useEffect(() => {
+    let previous: PeerNetworkSnapshot | null = null;
+    const release = (
+      signal: 'network_offline' | 'network_changed' | 'peer_transport_failure' | 'proctor_backgrounded',
+    ) => {
+      void releaseKioskForProctorLoss(signal).catch((error) => {
+        console.warn('[EXAM RECOVERY] Proctor-loss kiosk release failed:', {
+          errorName: error instanceof Error ? error.name : 'UnknownError',
+        });
+      });
+    };
+    const snapshot = (state: NetInfoState): PeerNetworkSnapshot => {
+      const details = state.details as { ssid?: string | null; ipAddress?: string | null } | null;
+      return {
+        type: state.type ?? null,
+        isConnected: state.isConnected ?? null,
+        ssid: normalizePeerWifiSsid(details?.ssid),
+        ipAddress: String(details?.ipAddress ?? '').trim() || null,
+      };
+    };
+    const networkSubscription = NetInfo.addEventListener((state) => {
+      const next = snapshot(state);
+      const changed = shouldRecoverForNetworkChange(previous, next);
+      previous = next;
+      if (state.isConnected === false || state.type !== 'wifi') {
+        release('network_offline');
+      } else if (changed) {
+        release('network_changed');
+      }
+    });
+    const peerSubscription = PeerExamClient.subscribeConnection((event) => {
+      if (event === 'drop') release('peer_transport_failure');
+    });
+    const appStateSubscription = AppState.addEventListener('change', (state) => {
+      // Never release Lock Task on sleep / screen-off / inactive transitions.
+      if (state !== 'active' || isExpectedBackground()) return;
+      void PeerExamClient.isActive().then(async (peerActive) => {
+        if (!peerActive || (await PeerExamClient.ping())) return;
+        release('peer_transport_failure');
+      }).catch((error) => {
+        console.warn('[PEER RECONNECT] App-state reachability check failed:', {
+          errorName: error instanceof Error ? error.name : 'UnknownError',
+        });
+      });
+    });
+
+    return () => {
+      networkSubscription();
+      peerSubscription();
+      appStateSubscription.remove();
+    };
+  }, []);
 
   return null;
 }
@@ -243,6 +311,7 @@ function ThemedAppContent() {
   return (
     <>
       <ExamFlowKeepAwake />
+      <ProctorKioskLossMonitor />
       <AutomaticResultSync />
       <ProctorResumeRouting />
       <StatusBar style={isDark ? 'light' : 'dark'} />
@@ -267,6 +336,7 @@ function ThemedAppContent() {
 }
 
 export default function RootLayout() {
+  const rootNavigation = useRootNavigation();
   const hydrate = useSettingsStore((s) => s.hydrate);
   const [startupError, setStartupError] = useState(false);
   const [startupAttempt, setStartupAttempt] = useState(0);
@@ -277,6 +347,11 @@ export default function RootLayout() {
     Poppins_500Medium,
     Poppins_600SemiBold,
   });
+
+  useEffect(() => {
+    setRootNavigation(rootNavigation);
+    return () => setRootNavigation(null);
+  }, [rootNavigation]);
 
   useEffect(() => {
     void logAppStart();

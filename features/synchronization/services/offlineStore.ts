@@ -207,14 +207,18 @@ export type OfflinePackDashboardSnapshot = {
 
 export type OfflineQueuedResult = {
   local_id: string;
+  registration_id?: number | null;
+  proctor_id?: number | null;
   applicant_code: string;
   examination_schedule_id: number;
   examination_room_id?: number | null;
   question_bank_id?: number | null;
   applicant_name?: string;
+  course_applied?: string | null;
   attendance_status: string;
   result_status: string;
   exam_set?: string | null;
+  violation_count?: number;
   score: number;
   items_correct: number;
   items_total: number;
@@ -229,6 +233,8 @@ export type OfflineQueuedResult = {
   sync_status?: 'pending' | 'syncing' | 'synced' | 'failed';
   sync_error?: string | null;
   synced_at?: string | null;
+  score_source?: 'local' | 'cloud' | 'cloud_pack';
+  has_authoritative_score?: boolean;
 };
 
 let resultsWriteQueue: Promise<void> = Promise.resolve();
@@ -512,12 +518,26 @@ export function sanitizePackToActiveBanks(pack: OfflinePack): OfflinePack {
   };
 }
 
+async function getStoredProctorId(): Promise<number | null> {
+  try {
+    const raw = await appStorage.getItem(authStorageKeys().session);
+    if (!raw) return null;
+    const session = JSON.parse(raw) as { id?: string | number };
+    const id = Number(session.id);
+    return Number.isInteger(id) && id > 0 ? id : null;
+  } catch {
+    return null;
+  }
+}
+
 async function packBelongsToCurrentAccount(pack: OfflinePack): Promise<boolean> {
   const actorId = Number(pack.authorization?.actor_id ?? 0);
   if (!Number.isInteger(actorId) || actorId <= 0) return false;
   try {
     const raw = await appStorage.getItem(authStorageKeys().session);
-    if (!raw) return false;
+    // Sign-out and server expiry clear credentials, not the downloaded pack.
+    // With no active account the pack remains available for offline sign-in.
+    if (!raw) return true;
     const session = JSON.parse(raw) as { id?: string | number };
     return Number(session.id) === actorId;
   } catch {
@@ -1228,9 +1248,11 @@ export const OfflineStore = {
         );
       }
 
+      const proctorId = row.proctor_id ?? (await getStoredProctorId());
       const next = [...rows];
       next.push({
         ...row,
+        proctor_id: proctorId,
         synced: false,
         sync_status: 'pending',
         sync_error: null,

@@ -1,11 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AppState, BackHandler, ScrollView, Modal, Pressable as RNPressable, Text, TextInput, View, StyleSheet, Alert, Share, useWindowDimensions, Platform, type PressableProps, type StyleProp, type ViewStyle } from 'react-native';
-import { useLocalSearchParams, useRouter } from 'expo-router';
-import { usePreventRemove } from '@react-navigation/native';
+import { useLocalSearchParams, useRootNavigation, useRouter } from 'expo-router';
+import { useNavigation } from '@react-navigation/native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useQueryClient } from '@tanstack/react-query';
 import * as Clipboard from 'expo-clipboard';
-import { useKeepAwake } from 'expo-keep-awake';
 import { Button } from '@/shared/components/ui/Button';
 import { ErrorBoundary } from '@/shared/components/ErrorBoundary';
 import { Card } from '@/shared/components/ui/Card';
@@ -38,6 +37,13 @@ import { safeBack } from '@/shared/utils';
 import { userFacingError } from '@/shared/utils/userFacingError';
 import { sortStudentsAlphabetical } from '@/features/synchronization/utils/studentNameOrder';
 import { resolveProctorDestination } from '@/features/examinations/services/restoreProctorDestination';
+import { resolveProctorBeforeRemoveAction, resolveProctorExitAction } from '@/features/lobby/utils/proctorExitAction';
+import {
+  classifyStudentLobbyTransition,
+  dedupePendingRequests,
+  getMoreWaitingLabel,
+} from '@/features/lobby/utils/proctorAdmissionQueue';
+import { confirmProctorLogout, resetProctorNavigationToLogin } from '@/features/authentication/utils/confirmProctorLogout';
 import {
   // keep existing imports below — do not break the rest of this file
   Copy,
@@ -65,6 +71,7 @@ import {
   MapPin,
   DoorOpen,
   ShieldAlert,
+  LogOut,
 } from 'lucide-react-native';
 
 type PressableBoxProps = Omit<PressableProps, 'style'> & { style?: StyleProp<ViewStyle> };
@@ -81,6 +88,21 @@ function PressableBox({ android_ripple, ...props }: PressableBoxProps) {
 function formatTime(iso: string | null | undefined) {
   if (!iso) return '—';
   return new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
+function securityIncidentLabel(type: string): string {
+  const labels: Record<string, string> = {
+    UNPINNED: 'App unpinned',
+    EXIT_EXAMINATION: 'Exit attempt',
+    APP_BACKGROUND: 'App backgrounded',
+    SCREENSHOT_ATTEMPT: 'Screenshot attempt',
+    SCREEN_RECORDING_ATTEMPT: 'Screen recording attempt',
+    APP_SWITCH: 'App switch',
+    WIFI_DISCONNECT: 'Wi-Fi interruption',
+    MULTI_WINDOW: 'Multi-window detected',
+    ANOMALY: 'Security anomaly',
+  };
+  return labels[type] ?? 'Security event';
 }
 
 function formatScheduleDate(value: string | null | undefined) {
@@ -207,8 +229,9 @@ function initialsOf(student: { avatarInitials?: string | null; fullName?: string
 }
 
 function ProctorLobbyContent() {
-  useKeepAwake();
   const router = useRouter();
+  const rootNavigation = useRootNavigation();
+  const navigation = useNavigation();
   const insets = useSafeAreaInsets();
   const { width: windowWidth } = useWindowDimensions();
   const queryClient = useQueryClient();
@@ -226,6 +249,7 @@ function ProctorLobbyContent() {
   const [busy, setBusy] = useState(false);
   const [startOpen, setStartOpen] = useState(false);
   const [endOpen, setEndOpen] = useState(false);
+  const [endExamOpen, setEndExamOpen] = useState(false);
   const [leaveOpen, setLeaveOpen] = useState(false);
   const [allowLeave, setAllowLeave] = useState(false);
   const [ready, setReady] = useState(false);
@@ -264,13 +288,28 @@ function ProctorLobbyContent() {
   const [cloudSessionId, setCloudSessionId] = useState<number | null>(null);
   const [admissionRequest, setAdmissionRequest] = useState<LobbyStudent | null>(null);
   const [pendingRequests, setPendingRequests] = useState<LobbyStudent[]>([]);
+  const [reconnectToast, setReconnectToast] = useState<string | null>(null);
+  const reconnectToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingRequestsRef = useRef<LobbyStudent[]>([]);
   const admissionRequestRef = useRef<LobbyStudent | null>(null);
 
+  const showReconnectToast = (message: string) => {
+    setReconnectToast(message);
+    if (reconnectToastTimerRef.current) clearTimeout(reconnectToastTimerRef.current);
+    reconnectToastTimerRef.current = setTimeout(() => {
+      reconnectToastTimerRef.current = null;
+      setReconnectToast(null);
+    }, 3000);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (reconnectToastTimerRef.current) clearTimeout(reconnectToastTimerRef.current);
+    };
+  }, []);
+
   const replacePendingRequests = (requests: LobbyStudent[]) => {
-    const unique = requests.filter(
-      (request, index, list) => list.findIndex((candidate) => candidate.id === request.id) === index,
-    );
+    const unique = dedupePendingRequests(requests);
     const previous = pendingRequestsRef.current;
     const unchanged =
       previous.length === unique.length &&
@@ -465,7 +504,9 @@ function ProctorLobbyContent() {
       roomName: targetRoom.name,
       scheduleId: String(scheduleId || ''),
     };
-    router.replace(`/(proctor)/lobby?${new URLSearchParams(queryParams).toString()}` as any);
+    pendingLeaveContinuationRef.current = () =>
+      router.replace(`/(proctor)/lobby?${new URLSearchParams(queryParams).toString()}` as any);
+    setAllowLeave(true);
   };
 
   const handleShareCode = async () => {
@@ -497,7 +538,6 @@ function ProctorLobbyContent() {
         40,
       ),
     );
-    Alert.alert(title, body);
   };
 
   useEffect(() => {
@@ -529,6 +569,17 @@ function ProctorLobbyContent() {
             return;
           }
           const { OfflineStore } = await import('@/features/synchronization/services/offlineStore');
+          if (roomId) {
+            const opened = await OfflineStore.getOpenedRooms();
+            const sid = await OfflineStore.resolveOpenedScheduleId(sessionId);
+            const savedRoom = opened[`${sid}:${Number(roomId)}`] ?? opened[`${sessionId}:${roomId}`];
+            if (savedRoom?.status === 'ended') {
+              setOpenError(
+                'This examination has already ended and is locked. Return to the dashboard or results tab; the room cannot be reopened.',
+              );
+              return;
+            }
+          }
           if (await OfflineStore.hasPack()) {
             try {
               snapshot = await LobbyRepository.ensureLobby(sessionId, undefined, roomId);
@@ -700,18 +751,9 @@ function ProctorLobbyContent() {
         // missed, and keep the queue deduplicated for repeated polling.
         eligibleRequests.forEach((student) => {
           const previous = knownStudentMeta.current.get(student.id);
-          const becameEligible =
-            !previous ||
-            previous.status === 'not_arrived' ||
-            previous.isConnected === false ||
-            previous.approvalRequestedAt !== student.approvalRequestedAt;
-          if (becameEligible) {
+          const transition = classifyStudentLobbyTransition(previous, student);
+          if (transition.type === 'join_request') {
             queueAdmissionRequest(student);
-            pushNotification(
-              'connect',
-              'Student Joining Request',
-              `${student.fullName} is requesting to join the examination lobby. Review the request and approve or decline it.`,
-            );
           }
         });
         replacePendingRequests(
@@ -765,6 +807,7 @@ function ProctorLobbyContent() {
         });
 
         currentStudents.forEach((s) => {
+          const prev = knownStudentMeta.current.get(s.id);
           const prevStatus = knownStudentStatus.current.get(s.id);
           if (
             prevStatus &&
@@ -778,17 +821,10 @@ function ProctorLobbyContent() {
               `${s.fullName} lost Wi‑Fi or stopped heartbeating at ${timeLabel}. Issue a reconnect code if the reason is valid.`,
             );
           }
-          if (
-            prevStatus === 'disconnected' &&
-            (s.status === 'waiting' || s.status === 'taking_exam')
-          ) {
-            pushNotification(
-              'connect',
-              'Student Reconnected',
-              s.status === 'taking_exam'
-                ? `${s.fullName} reconnected and is taking the examination again.`
-                : `${s.fullName} reconnected to the waiting lobby.`,
-            );
+          const transition = classifyStudentLobbyTransition(prev, s);
+          if (transition.type === 'reconnected_toast') {
+            showReconnectToast(transition.message);
+            pushNotification('connect', 'Student Reconnected', transition.message);
           }
           knownStudentIds.current.add(s.id);
           knownStudentMeta.current.set(s.id, s);
@@ -906,27 +942,62 @@ function ProctorLobbyContent() {
   };
 
   const goBack = () => {
-    void navigateToProctorDestination();
+    requestLeave();
+  };
+
+  const handleLogout = () => {
+    confirmProctorLogout(() => setAllowLeave(true), undefined, undefined, () =>
+      resetProctorNavigationToLogin(rootNavigation, () =>
+        router.replace('/(proctor)/login'),
+      ),
+    );
   };
 
   const requestLeave = () => {
-    if (!ready || openError || !lobby || lobby.status === 'ended') {
+    const action = resolveProctorExitAction(lobby?.status, !ready || Boolean(openError) || !lobby);
+    if (action === 'navigate') {
       void navigateToProctorDestination();
+      return;
+    }
+    if (action === 'end_exam') {
+      setEndExamOpen(true);
       return;
     }
     setLeaveOpen(true);
   };
 
-  usePreventRemove(
-    !allowLeave,
-    () => {
-      if (ready && !openError && Boolean(lobby) && lobby?.status !== 'ended') {
-        setLeaveOpen(true);
-      } else {
-        void navigateToProctorDestination();
+  useEffect(() => {
+    const unsubscribe = navigation.addListener('beforeRemove', (event) => {
+      const actionType = event.data?.action?.type;
+      if (actionType && actionType !== 'GO_BACK' && actionType !== 'POP' && actionType !== 'POP_TO_TOP') {
+        return;
       }
-    },
-  );
+      const authenticated = Boolean(useProctorStore.getState().profile);
+      const action = resolveProctorBeforeRemoveAction(
+        lobby?.status,
+        !ready || Boolean(openError) || !lobby,
+        authenticated,
+        allowLeave,
+      );
+      if (!action) {
+        if (!authenticated && typeof __DEV__ !== 'undefined' && __DEV__) {
+          console.info('[PROCTOR LOGOUT TRACE] lobby-before-remove:allow-signed-out-reset');
+        }
+        return;
+      }
+
+      event.preventDefault();
+      if (typeof __DEV__ !== 'undefined' && __DEV__) {
+        console.info('[PROCTOR LOGOUT TRACE] lobby-before-remove:blocked', action);
+      }
+      if (action === 'end_exam') {
+        setEndExamOpen(true);
+      } else {
+        setLeaveOpen(true);
+      }
+    });
+    return unsubscribe;
+  }, [allowLeave, lobby?.status, navigation, openError, ready]);
 
   useEffect(() => {
     if (!allowLeave) return;
@@ -941,20 +1012,29 @@ function ProctorLobbyContent() {
         setLeaveOpen(false);
         return true;
       }
+      if (endOpen) {
+        setEndOpen(false);
+        return true;
+      }
+      if (endExamOpen) {
+        setEndExamOpen(false);
+        return true;
+      }
       if (!ready || !lobby || lobby.status === 'ended') {
         void navigateToProctorDestination();
         return true;
       }
-      setLeaveOpen(true);
+      requestLeave();
       return true;
     });
     return () => subscription.remove();
-  }, [ready, lobby?.status, leaveOpen, profile]);
+  }, [ready, lobby?.status, leaveOpen, endOpen, endExamOpen, openError, profile]);
 
   useEffect(() => {
     if (lobby?.status === 'ended') {
       setLeaveOpen(false);
       setEndOpen(false);
+      setEndExamOpen(false);
     }
   }, [lobby?.status]);
 
@@ -1007,7 +1087,9 @@ function ProctorLobbyContent() {
     () =>
       studentsList.filter(
         (s) =>
-          s.status === 'finished' &&
+          (s.status === 'finished' ||
+            (s.status === 'terminated' &&
+              (Boolean(s.submittedAt) || s.terminationReason === 'policy_violation'))) &&
           s.approvalStatus !== 'declined',
       ),
     [studentsList],
@@ -1397,7 +1479,12 @@ function ProctorLobbyContent() {
       students: completedStudents,
       icon: (color: string) => <CheckCircle2 size={20} color={color} strokeWidth={2.2} />,
       tone: LOBBY_STATUS_TONES.submitted,
-      pillOf: (student) => formatTime(student.submittedAt),
+      pillOf: (student) =>
+        student.submittedAt
+          ? formatTime(student.submittedAt)
+          : student.status === 'terminated'
+            ? 'Auto-submitted'
+            : 'Submitted',
     },
     {
       key: 'disconnected',
@@ -1458,7 +1545,15 @@ function ProctorLobbyContent() {
           </Text>
         </View>
 
-        <View style={styles.navActionSpacer} />
+        <PressableBox
+          accessibilityRole="button"
+          accessibilityLabel="Log out"
+          style={styles.navCircleBtn}
+          onPress={handleLogout}
+          hitSlop={6}
+        >
+          <LogOut size={19} color={LOBBY.ink} strokeWidth={2.2} />
+        </PressableBox>
       </View>
 
       {Platform.OS === 'android' && !batteryOptimizationExempt ? (
@@ -1476,6 +1571,15 @@ function ProctorLobbyContent() {
           >
             <Text style={styles.batteryWarningButtonText}>Allow</Text>
           </PressableBox>
+        </View>
+      ) : null}
+
+      {reconnectToast ? (
+        <View style={styles.reconnectToastBanner} accessibilityLiveRegion="polite">
+          <CheckCircle2 size={16} color="#16A34A" strokeWidth={2.2} />
+          <Text style={styles.reconnectToastText} numberOfLines={1}>
+            {reconnectToast}
+          </Text>
         </View>
       ) : null}
 
@@ -1976,7 +2080,10 @@ function ProctorLobbyContent() {
                   <View key={incident.id} style={styles.incidentRow}>
                     <View style={styles.incidentText}>
                       <Text style={styles.incidentStudent} maxFontSizeMultiplier={1.15}>
-                        {incident.studentName}: {incident.type === 'UNPINNED' ? 'Unpinned' : 'Exit examination'} ({incident.violationCount}/{lobby.violationLimit ?? DEFAULT_MAX_VIOLATIONS})
+                        {incident.studentName}: {securityIncidentLabel(incident.type)}
+                        {incident.countsAsViolation === false || incident.type !== 'UNPINNED'
+                          ? ' · Monitoring only'
+                          : ` (${incident.violationCount}/${lobby.violationLimit ?? DEFAULT_MAX_VIOLATIONS})`}
                       </Text>
                       {incident.message ? (
                         <Text style={styles.incidentMessage} maxFontSizeMultiplier={1.15}>
@@ -2279,31 +2386,8 @@ function ProctorLobbyContent() {
           setBusy(true);
           try {
             const wasLobbyOnly = lobby?.status === 'lobby_open';
-            if (wasLobbyOnly) {
-              await LobbyRepository.closeLobby(sessionId, roomId);
-              setSnapshot(null);
-            } else {
-              const snapshot = await LobbyRepository.endExamination(sessionId, roomId);
-              setSnapshot(snapshot);
-              // Ensure this session is marked ended in offline store (numeric schedule id).
-              if (roomId) {
-                const pack = await OfflineStore.getPack();
-                const { resolveNumericScheduleId } = await import(
-                  '@/features/examinations/services/peerExamServer'
-                );
-                const sid =
-                  resolveNumericScheduleId(String(sessionId).replace(/^offline-/, ''), pack) ||
-                  resolveNumericScheduleId(String(lobby?.session?.scheduleId ?? ''), pack);
-                if (sid > 0) {
-                  await OfflineStore.setOpenedRoom(
-                    sid,
-                    roomId,
-                    lobby?.examinationCode || 'ENDED',
-                    'ended',
-                  );
-                }
-              }
-            }
+            await LobbyRepository.closeLobby(sessionId, roomId);
+            setSnapshot(null);
             await refresh();
             await queryClient.invalidateQueries({ queryKey: QUERY_KEYS.rooms(sessionId) });
             await queryClient.invalidateQueries({ queryKey: QUERY_KEYS.schedules });
@@ -2321,6 +2405,38 @@ function ProctorLobbyContent() {
             Alert.alert(
               'Unable to close',
               userFacingError(error, 'Unable to close the room. The saved room session was left unchanged; retry.'),
+            );
+          } finally {
+            setBusy(false);
+          }
+        }}
+      />
+
+      <ConfirmationModal
+        visible={endExamOpen}
+        title="End examination?"
+        description="Leaving now will end the examination for all students."
+        confirmLabel="End examination"
+        cancelLabel="Cancel"
+        danger
+        loading={busy}
+        onCancel={() => setEndExamOpen(false)}
+        onConfirm={async () => {
+          if (!sessionId) return;
+          setBusy(true);
+          try {
+            const snapshot = await LobbyRepository.endExamination(sessionId, roomId);
+            setSnapshot(snapshot);
+            await refresh();
+            await queryClient.invalidateQueries({ queryKey: QUERY_KEYS.schedules });
+            setEndExamOpen(false);
+            pendingLeaveContinuationRef.current = () =>
+              router.replace('/(proctor)/(tabs)/examination');
+            setAllowLeave(true);
+          } catch (error) {
+            Alert.alert(
+              'Unable to end examination',
+              userFacingError(error, 'Unable to end the examination. Students remain connected; retry.'),
             );
           } finally {
             setBusy(false);
@@ -2365,6 +2481,11 @@ function ProctorLobbyContent() {
                         ? 'Student switched devices and is waiting for your approval to resume.'
                         : 'A new applicant is waiting for your decision.'}
                     </Text>
+                    {getMoreWaitingLabel(pendingRequests.length) ? (
+                      <Text style={[styles.moreWaitingText, { color: themeColors.accent }]}>
+                        {getMoreWaitingLabel(pendingRequests.length)}
+                      </Text>
+                    ) : null}
                   </View>
                 </View>
                 {admissionRequest.deviceTransferred ? (
@@ -2480,7 +2601,9 @@ function ProctorLobbyContent() {
                       ? 'Disconnected'
                       : liveSelectedStatus === 'finished'
                         ? 'Submitted'
-                        : (liveSelectedStatus ?? selected.status).replace('_', ' ')
+                        : liveSelectedStatus === 'terminated'
+                          ? 'Auto-submitted'
+                          : (liveSelectedStatus ?? selected.status).replace('_', ' ')
                 }
               />
               <DetailRow label="Time Connected" value={formatTime(selected.joinedAt)} />
@@ -2833,15 +2956,17 @@ function ProctorLobbyContent() {
                   ? 'Answering'
                   : student.status === 'finished'
                     ? 'Submitted'
-                    : student.status === 'disconnected'
-                      ? 'Disconnected'
-                      : student.attendanceStatus === 'absent'
-                        ? 'Absent'
-                        : student.status === 'not_arrived'
-                          ? 'Not Arrived'
-                          : student.status === 'waiting'
-                            ? 'Waiting'
-                            : student.status.replace(/_/g, ' ');
+                    : student.status === 'terminated'
+                      ? 'Auto-submitted'
+                      : student.status === 'disconnected'
+                        ? 'Disconnected'
+                        : student.attendanceStatus === 'absent'
+                          ? 'Absent'
+                          : student.status === 'not_arrived'
+                            ? 'Not Arrived'
+                            : student.status === 'waiting'
+                              ? 'Waiting'
+                              : student.status.replace(/_/g, ' ');
                 return (
                   <PressableBox
                     key={student.id}
@@ -4267,5 +4392,28 @@ const styles = StyleSheet.create({
     color: LOBBY.danger,
     textAlign: 'center',
   },
-
+  reconnectToastBanner: {
+    marginHorizontal: 16,
+    marginBottom: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 10,
+    backgroundColor: '#DCFCE7',
+    borderWidth: 1,
+    borderColor: '#86EFAC',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  reconnectToastText: {
+    flex: 1,
+    fontSize: 13,
+    fontFamily: 'Poppins_600SemiBold',
+    color: '#166534',
+  },
+  moreWaitingText: {
+    marginTop: 4,
+    fontSize: 12,
+    fontFamily: 'Poppins_600SemiBold',
+  },
 });

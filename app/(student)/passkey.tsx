@@ -9,11 +9,12 @@ import {
   StyleSheet,
 } from 'react-native';
 import { useRouter } from 'expo-router';
-import { AlertCircle, Mail, X } from 'lucide-react-native';
+import { AlertCircle, Mail } from 'lucide-react-native';
 import { useForm, Controller } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
 import { ExamineeRedesignChrome } from '@/features/examinations/components/ExamineeRedesignChrome';
+import { GroupedCodeInput } from '@/features/examinations/components/GroupedCodeInput';
 import { LobbyRepository } from '@/features/lobby/repositories/LobbyRepository';
 import { useStudentStore } from '@/features/applicants/stores/studentStore';
 import { OfflineStore } from '@/features/synchronization/services/offlineStore';
@@ -55,7 +56,6 @@ export function StudentPasskeyScreen({ practiceMode = false }: { practiceMode?: 
   const keyChipTutorial = usePracticeTutorialTarget('tutorial-key-chip');
   const storedPracticePasskey = usePracticeStore((s) => s.passkey);
   const [error, setError] = useState<string | null>(null);
-  const [examKeyFocused, setExamKeyFocused] = useState(false);
 
   const inputRef = useRef<TextInput>(null);
   const storedPasskey = useStudentStore((s) => s.examPasskey);
@@ -90,7 +90,6 @@ export function StudentPasskeyScreen({ practiceMode = false }: { practiceMode?: 
       setPracticePasskey('');
     }
     setError(null);
-    setExamKeyFocused(true);
     inputRef.current?.focus();
     setTimeout(() => {
       inputRef.current?.focus();
@@ -249,7 +248,6 @@ export function StudentPasskeyScreen({ practiceMode = false }: { practiceMode?: 
         step={1}
         title="Examination Key"
         stepLabel="Step 2 of 6 · Key"
-        onBack={() => router.replace(practiceMode ? '/practice/scan' as any : '/(student)/scan')}
         footer={
           <View style={styles.actions}>
             <Pressable
@@ -283,70 +281,28 @@ export function StudentPasskeyScreen({ practiceMode = false }: { practiceMode?: 
         <Controller
           control={control}
           name="passkey"
-          render={({ field: { onChange, onBlur, value } }) => {
-            const hasValue = Boolean(value && value.length > 0);
-            return (
-              <View
-                style={[
-                  styles.inputContainer,
-                  {
-                    backgroundColor: theme.card,
-                    borderColor: Boolean(errors.passkey || error) ? theme.error : theme.cardBorder,
-                  },
-                ]}
-              >
-                <TextInput
-                  testID="passkey-input"
-                  ref={inputRef}
-                  style={[
-                    styles.input,
-                    {
-                      color: theme.text,
-                    },
-                  ]}
-                  placeholder={examKeyFocused ? '' : 'e.g. K7M2-P9QX'}
-                  placeholderTextColor={theme.placeholder}
-                  autoCapitalize="characters"
-                  autoCorrect={false}
-                  autoComplete="off"
-                  value={value || ''}
-                  onChangeText={(text) => {
-                    if (error) setError(null);
-                    if (errors.passkey) clearErrors('passkey');
-                    const sanitized = text
-                      .toUpperCase()
-                      .replace(/[^A-Z0-9-]/g, '')
-                      .slice(0, 9);
-                    onChange(sanitized);
-                  }}
-                  onFocus={() => setExamKeyFocused(true)}
-                  onBlur={() => {
-                    onBlur();
-                    setExamKeyFocused(false);
-                  }}
-                  maxLength={9}
-                  onSubmitEditing={onContinue}
-                  returnKeyType="done"
-                />
-                {hasValue ? (
-                  <Pressable
-                    testID="clear-passkey-button"
-                    accessibilityRole="button"
-                    accessibilityLabel="Clear examination key"
-                    onPress={handleClear}
-                    style={({ pressed }) => [
-                      styles.clearButton,
-                      { backgroundColor: theme.secondaryCard },
-                      pressed && { opacity: 0.7 },
-                    ]}
-                    hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
-                  >
-                    <X size={16} color={theme.secondaryText} strokeWidth={2.2} />
-                  </Pressable>
-                ) : null}
-              </View>
-            );
-          }}
+          render={({ field: { onChange, onBlur, value } }) => (
+            <GroupedCodeInput
+              testID="passkey-input"
+              inputRef={inputRef}
+              accessibilityLabel="Examination key"
+              value={value || ''}
+              groups={2}
+              placeholder="XXXX-XXXX"
+              error={Boolean(errors.passkey || error)}
+              onChangeText={(raw) => {
+                if (error) setError(null);
+                if (errors.passkey) clearErrors('passkey');
+                onChange(raw);
+              }}
+              onBlur={onBlur}
+              onSubmitEditing={onContinue}
+              returnKeyType="done"
+              clearButtonTestID="clear-passkey-button"
+              clearButtonAccessibilityLabel="Clear examination key"
+              onClear={handleClear}
+            />
+          )}
         />
         <Text style={[styles.helperText, { color: theme.secondaryText }]}>
           Replacing a phone? Enter the 6-digit PIN from your proctor.
@@ -495,35 +451,44 @@ const styles = StyleSheet.create({
   },
   actions: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     alignItems: 'stretch',
     gap: 12,
     marginTop: examineeRedesignLayout.gap,
   },
   secondaryButton: {
     flex: 0.9,
+    minWidth: 110,
     minHeight: examineeRedesignLayout.buttonHeight,
     borderRadius: examineeRedesignLayout.buttonRadius,
     alignItems: 'center',
     justifyContent: 'center',
+    paddingHorizontal: 14,
+    paddingVertical: 10,
   },
   primaryButton: {
     flex: 1.8,
+    minWidth: 140,
     minHeight: examineeRedesignLayout.buttonHeight,
     borderRadius: examineeRedesignLayout.buttonRadius,
     alignItems: 'center',
     justifyContent: 'center',
+    paddingHorizontal: 16,
+    paddingVertical: 10,
   },
   secondaryButtonText: {
     fontSize: 16,
     fontFamily: 'Poppins_600SemiBold',
+    textAlign: 'center',
   },
   primaryButtonText: {
     fontSize: 16,
     fontFamily: 'Poppins_600SemiBold',
+    textAlign: 'center',
   },
   buttonDisabled: {
     opacity: 0.55,
   },
   demoKeyChip: { alignSelf: 'center', borderWidth: 1, borderRadius: 999, paddingHorizontal: 12, paddingVertical: 7, marginTop: 8 },
-  demoKeyText: { fontSize: 12, fontWeight: '600' },
+  demoKeyText: { fontSize: 12, fontFamily: 'Poppins_600SemiBold', textAlign: 'center' },
 });

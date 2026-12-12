@@ -26,6 +26,20 @@ export function shouldSuppressUnpin(
 }
 
 /**
+ * When the phone's OS auto-unpins Screen Pinning upon power-button lock/unlock,
+ * keep the exam blocked behind the "App Pinning Required" shield until re-pinned
+ * without recording a false UNPINNED violation.
+ */
+export function shouldDeferUnpinViolationForScreenOff(input: {
+  returningFromScreenOff: boolean;
+  awaitingScreenOffRepin: boolean;
+  isPinned: boolean;
+}): boolean {
+  if (input.isPinned) return false;
+  return input.returningFromScreenOff || input.awaitingScreenOffRepin;
+}
+
+/**
  * Arms only after a confirmed pin and reports one event for each pinned to
  * unpinned edge. A warning or an ending exam pauses transition processing.
  */

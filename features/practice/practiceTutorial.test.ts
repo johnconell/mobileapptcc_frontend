@@ -8,10 +8,6 @@ import {
   PRACTICE_TUTORIAL_ROUTES,
   PRACTICE_TUTORIAL_STEPS,
 } from './tutorialEngine';
-import {
-  APPLICANT_EXAM_TUTORIAL_ROUTES,
-  APPLICANT_EXAM_TUTORIAL_STEPS,
-} from '../tutorial/applicantExamTutorial';
 
 const read = (path: string) => readFileSync(join(process.cwd(), path), 'utf8');
 
@@ -63,34 +59,14 @@ test('real student routes do not mount the practice tutorial provider', () => {
   assert.equal(realExam.includes('PracticeTutorialProvider'), false);
 });
 
-test('live tutorial is separate from practice state and targets the real applicant controls', () => {
-  assert.equal(APPLICANT_EXAM_TUTORIAL_STEPS.length, APPLICANT_EXAM_TUTORIAL_ROUTES.length);
-  assert.deepEqual(APPLICANT_EXAM_TUTORIAL_STEPS.map((step) => step.target), [
-    'live-tutorial-agree',
-    'live-tutorial-continue',
-    'live-tutorial-view-mode',
-    'live-tutorial-next',
-    'live-tutorial-open-questions',
-    'live-tutorial-question-number',
-    'live-tutorial-submit',
-  ]);
-  assert.equal(APPLICANT_EXAM_TUTORIAL_ROUTES[0], '/confirmation');
-  assert.equal(APPLICANT_EXAM_TUTORIAL_ROUTES[1], '/confirmation');
-  assert.ok(APPLICANT_EXAM_TUTORIAL_ROUTES.slice(2).every((route) => route === '/exam'));
-
+test('live student routes do not mount or trigger the applicant tutorial', () => {
   const layout = read('app/(student)/_layout.tsx');
-  const liveProvider = read('features/tutorial/components/ApplicantExamTutorialProvider.tsx');
   const confirmation = read('app/(student)/confirmation.tsx');
   const exam = read('app/(student)/exam.tsx');
-  assert.ok(layout.includes('ApplicantExamTutorialProvider'));
-  assert.equal(liveProvider.includes('@/features/practice/practiceStore'), false);
-  assert.ok(confirmation.includes('live-tutorial-agree'));
-  assert.ok(confirmation.includes('live-tutorial-continue'));
-  assert.ok(exam.includes('live-tutorial-view-mode'));
-  assert.ok(exam.includes('live-tutorial-next'));
-  assert.ok(exam.includes('live-tutorial-open-questions'));
-  assert.ok(exam.includes('live-tutorial-question-number'));
-  assert.ok(exam.includes('live-tutorial-submit'));
+  assert.equal(layout.includes('ApplicantExamTutorialProvider'), false);
+  assert.equal(confirmation.includes('useApplicantTutorialTarget'), false);
+  assert.equal(exam.includes('useApplicantTutorialTarget'), false);
+  assert.equal(exam.includes('ApplicantTutorialModalHost'), false);
 });
 
 test('practice Join, Key, Confirm and Lobby routes render the real student-flow components', () => {

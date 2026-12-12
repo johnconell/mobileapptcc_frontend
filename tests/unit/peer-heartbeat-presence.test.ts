@@ -141,7 +141,7 @@ describe('PeerExamServer /heartbeat presence & status recovery (Problem 1)', () 
     assert.equal(persistedLobby?.students?.[1001]?.status, 'waiting');
 
     harness.setSession(makeSession('in_progress', {
-      1001: makeStudent({ status: 'disconnected' }),
+      1001: makeStudent({ status: 'disconnected', startPhase: 'entered' }),
     }));
 
     const examRes = await harness.dispatch('POST', '/heartbeat', {
@@ -236,16 +236,16 @@ describe('PeerExamServer /heartbeat presence & status recovery (Problem 1)', () 
     assert.equal(lobbyRes.body.data.my_status, 'waiting');
     assert.notEqual(harness.getSession()?.students[1001].lastActivityAt, staleAt);
 
-    // 2. GET /questions and POST /questions in in_progress restore disconnected -> taking_exam
+    // 2. GET /questions and POST /questions in in_progress restore disconnected -> taking_exam when already entered
     harness.setSession(makeSession('in_progress', {
-      1001: makeStudent({ status: 'disconnected', lastActivityAt: staleAt }),
+      1001: makeStudent({ status: 'disconnected', startPhase: 'entered', lastActivityAt: staleAt }),
     }));
     const qGetRes = await harness.dispatch('GET', '/questions', undefined, { participation_token: 'token-1001' });
     assert.equal(qGetRes.status, 200);
     assert.equal(harness.getSession()?.students[1001].status, 'taking_exam');
 
     harness.setSession(makeSession('in_progress', {
-      1001: makeStudent({ status: 'disconnected', lastActivityAt: staleAt }),
+      1001: makeStudent({ status: 'disconnected', startPhase: 'entered', lastActivityAt: staleAt }),
     }));
     const qPostRes = await harness.dispatch('POST', '/questions', { participation_token: 'token-1001' });
     assert.equal(qPostRes.status, 200);

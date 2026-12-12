@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Text, View, StyleSheet, Alert, ScrollView } from 'react-native';
-import { useLocalSearchParams, useRouter } from 'expo-router';
+import { useLocalSearchParams, useRootNavigation, useRouter } from 'expo-router';
 import { useQueryClient } from '@tanstack/react-query';
 import { DoorOpen, Users, UserRound, BookCheck } from 'lucide-react-native';
 import { Button } from '@/shared/components/ui/Button';
@@ -11,7 +11,7 @@ import { useSkeletonLoadingTimeout } from '@/components/skeleton';
 import { StatusChip } from '@/shared/components/ui/StatusChip';
 import { useRooms, useSchedules, useSessions } from '@/features/schedules/hooks/useSchedules';
 import { LobbyRepository } from '@/features/lobby/repositories/LobbyRepository';
-import { confirmProctorLogout } from '@/features/authentication/utils/confirmProctorLogout';
+import { confirmProctorLogout, resetProctorNavigationToLogin } from '@/features/authentication/utils/confirmProctorLogout';
 import { QUERY_KEYS, STATUS_LABELS } from '@/shared/constants';
 import { useProctorStore } from '@/features/proctors/stores/proctorStore';
 import { Breadcrumbs } from '@/shared/components/ui/Breadcrumbs';
@@ -45,6 +45,7 @@ function roomAccent(status: string, theme: AppThemeColors) {
 export default function RoomDetailScreen() {
   const { colors: themeColors, isDark } = useAppTheme();
   const router = useRouter();
+  const rootNavigation = useRootNavigation();
   const queryClient = useQueryClient();
   const { sessionId, roomId, scheduleId } = useLocalSearchParams<{
     sessionId: string;
@@ -250,8 +251,16 @@ export default function RoomDetailScreen() {
       targetRoute,
     });
 
-    // Already open or ended: always leave Room Details immediately.
-    if (isOpen || isEnded) {
+    if (isEnded) {
+      Alert.alert(
+        'Examination Room Locked',
+        'This examination room has already ended and is locked. It cannot be opened again.',
+      );
+      return;
+    }
+
+    // Already open: always leave Room Details immediately.
+    if (isOpen) {
       console.log('RoomDetailScreen: navigating to lobby', targetRoute);
       router.replace(targetRoute as any);
       return;
@@ -345,7 +354,11 @@ export default function RoomDetailScreen() {
             title="Logout"
             variant="ghost"
             size="sm"
-            onPress={() => confirmProctorLogout()}
+            onPress={() => confirmProctorLogout(undefined, undefined, undefined, () =>
+              resetProctorNavigationToLogin(rootNavigation, () =>
+                router.replace('/(proctor)/login'),
+              ),
+            )}
           />
         }
         onBack={() =>
@@ -428,10 +441,13 @@ export default function RoomDetailScreen() {
               ? 'View results & sync'
               : isOpen
                 ? 'Enter Lobby'
-                : 'Open Lobby'
+                : isEnded
+                  ? 'Ended — Locked'
+                  : 'Open Lobby'
           }
           size="lg"
           fullWidth
+          disabled={isEnded && !isOpen}
           loading={busy}
           onPress={openOrEnter}
         />

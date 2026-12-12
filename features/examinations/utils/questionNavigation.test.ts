@@ -6,9 +6,12 @@ import {
   findNextUnansweredQuestionIndex,
   measuredQuestionContentY,
   measuredQuestionScrollOffset,
+  MODAL_DISMISS_DELAY_MS,
   questionNumberToIndex,
   resolveClampedJumpIndex,
+  runSafeJumpCallback,
   safeScrollToIndex,
+  scheduleAfterModalDismiss,
 } from './questionNavigation';
 import { resolveMeasuredJumpTarget } from './measuredQuestionJump';
 
@@ -187,3 +190,69 @@ test('onScrollToIndexFailed scrolls to estimated offset then retries scrollToInd
   assert.ok(throwingRetry);
   assert.doesNotThrow(throwingRetry);
 });
+
+test('resolveClampedJumpIndex handles 1, 30, 31, 60, 93, 99, 100, 0, 101, and NaN', () => {
+  assert.equal(resolveClampedJumpIndex(1, 100), 0);
+  assert.equal(resolveClampedJumpIndex(30, 100), 29);
+  assert.equal(resolveClampedJumpIndex(31, 100), 30);
+  assert.equal(resolveClampedJumpIndex(60, 100), 59);
+  assert.equal(resolveClampedJumpIndex(93, 100), 92);
+  assert.equal(resolveClampedJumpIndex(99, 100), 98);
+  assert.equal(resolveClampedJumpIndex(100, 100), 99);
+  assert.equal(resolveClampedJumpIndex(0, 100), 0);
+  assert.equal(resolveClampedJumpIndex(101, 100), 99);
+  assert.equal(resolveClampedJumpIndex(Number.NaN, 100), null);
+});
+
+test('jump sheet callback is not called before the modal dismiss delay', () => {
+  let called = false;
+  let frameCb: (() => void) | null = null;
+  let timeoutCb: (() => void) | null = null;
+  let recordedDelay = -1;
+
+  scheduleAfterModalDismiss(
+    () => {
+      called = true;
+    },
+    MODAL_DISMISS_DELAY_MS,
+    (cb) => {
+      frameCb = cb;
+      return 1;
+    },
+    (cb, ms) => {
+      timeoutCb = cb;
+      recordedDelay = ms;
+      return 1 as unknown as ReturnType<typeof setTimeout>;
+    },
+  );
+
+  // Before frame and delay fire, callback has NOT run
+  assert.equal(called, false);
+  assert.ok(frameCb);
+  (frameCb as () => void)();
+  assert.equal(called, false);
+  assert.equal(recordedDelay, MODAL_DISMISS_DELAY_MS);
+  assert.ok(timeoutCb);
+
+  // Only after the dismiss delay expires does the callback run
+  (timeoutCb as () => void)();
+  assert.equal(called, true);
+});
+
+test('thrown error in jump callback is caught and logged, not rethrown', () => {
+  const logged: string[] = [];
+  let succeeded = true;
+
+  assert.doesNotThrow(() => {
+    succeeded = runSafeJumpCallback(
+      () => {
+        throw new Error('simulated jump failure');
+      },
+      (msg) => logged.push(msg),
+    );
+  });
+
+  assert.equal(succeeded, false);
+  assert.deepEqual(logged, ['simulated jump failure']);
+});
+

@@ -1,5 +1,5 @@
 import { STORAGE_KEYS } from '@/shared/constants';
-import { resolveViolationLimit, persistViolationLimit } from '@/shared/utils/violationLimit';
+import { resolveViolationLimit, persistViolationLimit, shouldAutoSubmitForViolation } from '@/shared/utils/violationLimit';
 import { apiRequest, ApiError } from '@/shared/services/api';
 import {
   extractExaminationCode,
@@ -58,6 +58,7 @@ export type StudentHeartbeat = {
   transferred?: boolean;
   sessionNotFound?: boolean;
   myStatus?: string;
+  terminationReason?: string | null;
   violationCount?: number;
   violationLimit?: number;
   submissionConfirmed?: boolean;
@@ -313,6 +314,20 @@ export const LobbyRepository = {
       }
 
       const opened = await OfflineStore.getOpenedRooms();
+      const numericSid = await OfflineStore.resolveOpenedScheduleId(sid);
+      const existingOpened =
+        opened[`${numericSid}:${Number(roomId)}`] ?? opened[`${sid}:${roomId}`];
+      if (
+        existingOpened?.status === 'ended' ||
+        (hostedNow &&
+          peerMatchesRequest(hostedNow, sessionId, roomId) &&
+          hostedNow.status === 'ended')
+      ) {
+        throw new Error(
+          'This examination room has already ended and is locked. It cannot be reopened.',
+        );
+      }
+
       const usedCodes = new Set(Object.values(opened).map((r) => r.code));
       const examCode = OfflineExamRepository.generateExamCode(usedCodes);
       traceEvent('lobby.qr-data.generated', { codePresent: Boolean(examCode) });
@@ -365,6 +380,17 @@ export const LobbyRepository = {
 
     if (!roomId) {
       throw new Error('Select a room first. Each room has its own examination code and QR.');
+    }
+
+    const sid = String(sessionId).replace(/^offline-/, '');
+    const openedLocal = await OfflineStore.getOpenedRooms();
+    const numericSid = await OfflineStore.resolveOpenedScheduleId(sid);
+    const localRoom =
+      openedLocal[`${numericSid}:${Number(roomId)}`] ?? openedLocal[`${sid}:${roomId}`];
+    if (localRoom?.status === 'ended') {
+      throw new Error(
+        'This examination room has already ended and is locked. It cannot be reopened.',
+      );
     }
 
     try {
@@ -447,6 +473,11 @@ export const LobbyRepository = {
       traceEvent('lobby.ensure.remote-existing-check.start');
       const existing = await this.fetchProctorLobby(sessionId, roomId);
       traceEvent('lobby.ensure.remote-existing-check.end', { found: Boolean(existing), elapsedMs: Date.now() - startedAt });
+      if (existing && existing.status === 'ended') {
+        throw new Error(
+          'This examination room has already ended and is locked. It cannot be reopened.',
+        );
+      }
       if (existing && existing.status !== 'ended') {
         // Keep existing session; NetInfo sync will push the current IP if Wi‑Fi changed.
         if (PeerExamServer.info().running) {
@@ -1398,7 +1429,7 @@ export const LobbyRepository = {
     const peer = await PeerExamServer.snapshot();
     if (peer && peerMatchesRequest(peer, sessionId, roomId)) {
       if (peer.status === 'in_progress') {
-        throw new Error('Examination has started. Use End Examination instead.');
+        await PeerExamServer.endExam();
       }
       await PeerExamServer.closeLobby();
       await OfflineStore.setOfflineMode(true);
@@ -1416,9 +1447,6 @@ export const LobbyRepository = {
         const bySchedule = await apiRequest<LobbyResponse>(`/proctor/schedules/${sessionId}/lobby${qs}`);
         const lobby = bySchedule?.data;
         lobbyStatus = lobby?.status ?? null;
-        if (lobbyStatus === 'in_progress') {
-          throw new Error('Examination has started. Use End Examination instead.');
-        }
         examSessionId = lobby?.session?.examSessionId ?? null;
       } catch (err) {
         if (err instanceof Error && err.message.includes('End Examination')) {
@@ -1429,7 +1457,10 @@ export const LobbyRepository = {
     }
 
     try {
-      if (examSessionId && lobbyStatus === 'lobby_open') {
+      if (examSessionId && lobbyStatus === 'in_progress') {
+        await apiRequest(`/proctor/sessions/${examSessionId}/end`, { method: 'POST' });
+        await apiRequest(`/proctor/sessions/${examSessionId}/close`, { method: 'POST' });
+      } else if (examSessionId && lobbyStatus === 'lobby_open') {
         await apiRequest(`/proctor/sessions/${examSessionId}/close`, { method: 'POST' });
       } else if (!(await OfflineStore.isOfflineMode())) {
         const qs = roomId ? `?examination_room_id=${encodeURIComponent(roomId)}` : '';
@@ -1736,6 +1767,7 @@ export const LobbyRepository = {
           emergencyReason?: string | null;
           removed?: boolean;
           myStatus?: string;
+          terminationReason?: string | null;
           submissionConfirmed?: boolean;
           submittedAt?: string | null;
           serverTime?: string;
@@ -1773,6 +1805,7 @@ export const LobbyRepository = {
           removed: pulse?.removed || isDeclined,
           transferred: (pulse as any)?.transferred || pulse?.myStatus === 'transferred',
           myStatus: isDeclined ? 'declined' : pulse?.myStatus,
+          terminationReason: pulse?.terminationReason ?? null,
           submissionConfirmed: pulse?.submissionConfirmed,
           submittedAt: pulse?.submittedAt,
           serverTime: pulse?.serverTime,
@@ -1835,6 +1868,8 @@ export const LobbyRepository = {
           approval_status?: 'pending' | 'approved' | 'declined';
           status?: string;
           last_heartbeat_at?: string | null;
+          started_at?: string | null;
+          server_time?: string;
           violation_count?: number;
           violation_limit?: number;
         };
@@ -1853,6 +1888,9 @@ export const LobbyRepository = {
         roomStatus: status,
         approvalStatus: pulse.data?.approval_status,
         myStatus: pulse.data?.lobby_status ?? undefined,
+        startAt: pulse.data?.started_at ?? undefined,
+        startedAt: pulse.data?.started_at ?? undefined,
+        serverTime: pulse.data?.server_time,
         violationCount: pulse.data?.violation_count,
         violationLimit: pulse.data?.violation_limit,
       };
@@ -1957,7 +1995,12 @@ export const LobbyRepository = {
       if (pulse.isDeclined || pulse.approvalStatus === 'declined' || pulse.myStatus === 'declined') {
         return { ok: false, pulse, terminal: 'declined', message: 'Admission declined by proctor.' };
       }
-      if (pulse.removed || pulse.myStatus === 'terminated') {
+      const isPolicyViolationTermination =
+        pulse.myStatus === 'terminated' &&
+        (pulse.terminationReason === 'policy_violation' ||
+          (Number.isInteger(pulse.violationCount) &&
+            shouldAutoSubmitForViolation(pulse.violationCount as number, pulse.violationLimit)));
+      if ((pulse.removed || pulse.myStatus === 'terminated') && !isPolicyViolationTermination) {
         return { ok: false, pulse, terminal: 'removed', message: 'Removed by proctor' };
       }
       if (pulse.sessionNotFound) {

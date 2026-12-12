@@ -33,6 +33,7 @@ interface ReconnectingOverlayProps {
   onContinueExam: () => void | Promise<void>;
   onContactProctor: () => void | Promise<void>;
   onErrorAction: () => void | Promise<void>;
+  onGoToLandingPage?: () => void | Promise<void>;
 }
 
 function formatLastSavedAt(lastSavedAt: string | null): string {
@@ -64,6 +65,7 @@ export function ReconnectingOverlay({
   onContinueExam,
   onContactProctor,
   onErrorAction,
+  onGoToLandingPage,
 }: ReconnectingOverlayProps) {
   const { isDark } = useThemeTokens();
   const palette = getProctorReconnectTheme(isDark);
@@ -117,12 +119,12 @@ export function ReconnectingOverlay({
         ? 'Please raise your hand'
         : isRestored
           ? isProctor
-            ? 'Proctor connected'
+            ? 'Reconnected to proctor'
             : 'Connection restored'
             : loading
               ? 'Reconnecting to proctor...'
               : isProctor
-            ? 'Proctor disconnected'
+            ? 'Connection to the proctor was lost.'
               : 'Connection lost. Connect to the proctor’s Wi-Fi.';
 
   const subtext =
@@ -222,7 +224,9 @@ export function ReconnectingOverlay({
         <View style={[styles.note, { backgroundColor: palette.greenBg }]}>
           <Text style={styles.noteIcon}>✓</Text>
           <Text style={[styles.noteText, { color: palette.green }]}>
-            Exam mode resumes automatically.
+            {isProctor
+              ? 'Tap Pin and continue to re-pin and resume your exam.'
+              : 'Your exam will resume automatically.'}
           </Text>
         </View>
       );
@@ -277,7 +281,7 @@ export function ReconnectingOverlay({
           ]}
         >
           <Text style={[styles.btnText, { color: '#ffffff' }]}>
-            {loading ? 'Reconnecting…' : 'Continue exam now'}
+            {loading ? 'Reconnecting…' : isProctor ? 'Pin and continue' : 'Continue exam now'}
           </Text>
         </Pressable>
       );
@@ -285,20 +289,32 @@ export function ReconnectingOverlay({
 
     if (isError || isMaxOffline) {
       return (
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={isMaxOffline ? 'Contact proctor' : 'Try again'}
-          onPress={isMaxOffline ? () => void onContactProctor?.() : () => void onErrorAction?.()}
-          disabled={loading}
-          style={[
-            styles.btnMain,
-            { backgroundColor: palette.indigo, borderColor: palette.indigo, opacity: loading ? 0.6 : 1 },
-          ]}
-        >
-          <Text style={[styles.btnText, { color: '#ffffff' }]}>
-            {loading ? 'Reconnecting…' : isMaxOffline ? 'Raise hand / contact proctor' : 'Try again'}
-          </Text>
-        </Pressable>
+        <>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={isMaxOffline ? 'Contact proctor' : 'Try again'}
+            onPress={isMaxOffline ? () => void onContactProctor?.() : () => void onErrorAction?.()}
+            disabled={loading}
+            style={[
+              styles.btnMain,
+              { backgroundColor: palette.indigo, borderColor: palette.indigo, opacity: loading ? 0.6 : 1 },
+            ]}
+          >
+            <Text style={[styles.btnText, { color: '#ffffff' }]}>
+              {loading ? 'Reconnecting…' : isMaxOffline ? 'Raise hand / contact proctor' : 'Try again'}
+            </Text>
+          </Pressable>
+          {onGoToLandingPage ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Go to Landing Page"
+              onPress={() => void onGoToLandingPage()}
+              style={styles.btnLink}
+            >
+              <Text style={[styles.btnText, { color: palette.indigo }]}>Go to Landing Page</Text>
+            </Pressable>
+          ) : null}
+        </>
       );
     }
 
@@ -345,6 +361,16 @@ export function ReconnectingOverlay({
             style={styles.btnLink}
           >
             <Text style={[styles.btnText, { color: palette.indigo }]}>Scan QR instead</Text>
+          </Pressable>
+        ) : null}
+        {onGoToLandingPage ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Go to Landing Page"
+            onPress={() => void onGoToLandingPage()}
+            style={styles.btnLink}
+          >
+            <Text style={[styles.btnText, { color: palette.indigo }]}>Go to Landing Page</Text>
           </Pressable>
         ) : null}
       </>

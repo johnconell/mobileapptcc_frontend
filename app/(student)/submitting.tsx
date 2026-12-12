@@ -9,7 +9,9 @@ import {
   Modal,
   ScrollView,
   SafeAreaView,
+  useWindowDimensions,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useRouter } from 'expo-router';
 import {
   CheckCircle2,
@@ -20,6 +22,7 @@ import {
   X,
 } from 'lucide-react-native';
 import { ExamProcessChrome } from '@/features/examinations/components/ExamProcessChrome';
+import { ExamineeDoneScreen } from '@/features/examinations/components/ExamineeDoneScreen';
 import {
   ExamSubmissionCoordinator,
   generateSubmissionDigest,
@@ -39,13 +42,19 @@ import { useAppTheme } from '@/shared/hooks/useAppTheme';
 import { userFacingError } from '@/shared/utils/userFacingError';
 import { appStorage } from '@/shared/services/storage';
 import { DEFAULT_MAX_VIOLATIONS, clampViolationLimit } from '@/shared/utils/violationLimit';
+import { usePracticeStore } from '@/features/practice/practiceStore';
+import { useExamStartCountdownStore } from '@/features/examinations/stores/examStartCountdownStore';
 
 export default function SubmittingScreen() {
   const router = useRouter();
+  const insets = useSafeAreaInsets();
+  const { height: windowHeight } = useWindowDimensions();
   const { colors: themeColors, isDark } = useAppTheme();
 
   const [submission, setSubmission] = useState<FinalizedSubmission | null>(null);
   const [isDelivering, setIsDelivering] = useState(false);
+  const [isExiting, setIsExiting] = useState(false);
+  const [isClosingNotice, setIsClosingNotice] = useState(false);
   const [operationError, setOperationError] = useState<string | null>(null);
   const [retryLoad, setRetryLoad] = useState(0);
   const [countdownSeconds, setCountdownSeconds] = useState<number | null>(null);
@@ -54,6 +63,16 @@ export default function SubmittingScreen() {
   const [maxViolationLimit, setMaxViolationLimit] = useState(DEFAULT_MAX_VIOLATIONS);
   const [noticeStateReady, setNoticeStateReady] = useState(false);
   const confirmedEndHandledRef = useRef(false);
+  const isMountedRef = useRef(true);
+  const exitInFlightRef = useRef(false);
+  const manualRetryInFlightRef = useRef(false);
+  const closeNoticeInFlightRef = useRef(false);
+
+  useEffect(() => {
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -299,18 +318,35 @@ export default function SubmittingScreen() {
     };
   }, [noticeStateReady, router, submission?.finalReason, submission?.status]);
 
-  // 6. Auto-redirect upon confirmation
-  useEffect(() => {
-    if (submission?.status === 'confirmed' && submission.finalReason !== 'policy_violation') {
-      const timer = setTimeout(() => {
-        handleExit();
-      }, 3500);
-      return () => clearTimeout(timer);
+  const handleExit = useCallback(async () => {
+    if (exitInFlightRef.current) return;
+    exitInFlightRef.current = true;
+    setIsExiting(true);
+    try {
+      setOperationError(null);
+      ExamSubmissionCoordinator.cancelScheduledRetry();
+      await clearApplicantExamMaterial().catch(() => undefined);
+      if (submission?.status === 'confirmed') {
+        await ExamSubmissionStore.clear().catch(() => undefined);
+      }
+      usePracticeStore.getState().resetPractice();
+      useExamStartCountdownStore.getState().clear();
+      useExamStore.getState().reset();
+      useStudentStore.getState().reset();
+      useLobbyStore.getState().reset();
+      await releaseForExamEnd('submit').catch(() => undefined);
+      router.replace('/');
+    } finally {
+      exitInFlightRef.current = false;
+      if (isMountedRef.current) {
+        setIsExiting(false);
+      }
     }
-  }, [submission?.finalReason, submission?.status]);
+  }, [router, submission?.status]);
 
   const handleManualRetry = useCallback(async () => {
-    if (isDelivering) return;
+    if (manualRetryInFlightRef.current || isDelivering) return;
+    manualRetryInFlightRef.current = true;
     setIsDelivering(true);
     setOperationError(null);
     try {
@@ -323,21 +359,28 @@ export default function SubmittingScreen() {
         ),
       );
     } finally {
-      setIsDelivering(false);
+      manualRetryInFlightRef.current = false;
+      if (isMountedRef.current) {
+        setIsDelivering(false);
+      }
     }
   }, [isDelivering]);
 
-  const handleExit = useCallback(() => {
-    setOperationError(null);
-    useLobbyStore.getState().reset();
-    router.replace('/(student)/completed');
-  }, [router]);
-
   const closeMaxViolationNotice = useCallback(async () => {
-    await appStorage.deleteItem('tcc.student.max_violation_notice_pending').catch(() => undefined);
-    setMaxViolationNoticePending(false);
-    await releaseForExamEnd('max_notice_closed').catch(() => undefined);
-    router.replace('/(student)/completed');
+    if (closeNoticeInFlightRef.current) return;
+    closeNoticeInFlightRef.current = true;
+    setIsClosingNotice(true);
+    try {
+      await appStorage.deleteItem('tcc.student.max_violation_notice_pending').catch(() => undefined);
+      setMaxViolationNoticePending(false);
+      await releaseForExamEnd('max_notice_closed').catch(() => undefined);
+      router.replace('/(student)/completed');
+    } finally {
+      closeNoticeInFlightRef.current = false;
+      if (isMountedRef.current) {
+        setIsClosingNotice(false);
+      }
+    }
   }, [router]);
 
   const verificationDigest = useMemo(() => {
@@ -374,13 +417,28 @@ export default function SubmittingScreen() {
       statusBarTranslucent
       onRequestClose={() => undefined}
     >
-      <SafeAreaView style={noticeStyles.screen}>
+      <SafeAreaView
+        style={[
+          noticeStyles.screen,
+          {
+            paddingTop: Math.max(28, insets.top + 16),
+            paddingBottom: Math.max(28, insets.bottom + 16),
+          },
+        ]}
+      >
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="Close notice"
+          accessibilityState={{ disabled: isClosingNotice, busy: isClosingNotice }}
+          disabled={isClosingNotice}
           hitSlop={8}
           onPress={() => void closeMaxViolationNotice()}
-          style={noticeStyles.closeButton}
+          style={({ pressed }) => [
+            noticeStyles.closeButton,
+            { top: Math.max(16, insets.top + 8) },
+            isClosingNotice && styles.buttonDisabled,
+            pressed && !isClosingNotice && styles.buttonPressed,
+          ]}
         >
           <X color="#FFFFFF" size={26} strokeWidth={3} />
         </Pressable>
@@ -400,9 +458,54 @@ export default function SubmittingScreen() {
         </View>
       </SafeAreaView>
     </Modal>
-    <ExamProcessChrome step={5} title="Submission" stepLabel="Step 6 of 6 · Finalize">
+    {!operationError && submission?.status === 'confirmed' ? (
+      <ExamineeDoneScreen
+        variant="receipt"
+        title="Examination Submitted"
+        subtitle={
+          submission.receipt?.destination === 'proctor_peer'
+            ? 'Your answers were received by the proctor device and will sync to the central system.'
+            : submission.receipt?.destination === 'cloud'
+              ? 'Your answers were received and confirmed by the examination system.'
+              : 'Your answers are saved on this device and will sync when a connection is available.'
+        }
+        buttonLabel="Go to Home Page"
+        buttonAccessibilityLabel="Go to Home Page"
+        onPressButton={() => void handleExit()}
+        disabled={isExiting}
+        loading={isExiting}
+        receiptRows={[
+          {
+            label: 'Status',
+            value: submission.receipt?.alreadySubmitted
+              ? 'Confirmed (Duplicate ACK)'
+              : 'Confirmed',
+            tone: 'green',
+          },
+          {
+            label: 'Destination',
+            value: destinationLabel,
+          },
+          {
+            label: 'Receipt Code',
+            value: verificationDigest,
+            tone: 'maroon',
+            mono: true,
+          },
+          {
+            label: 'Answers Saved',
+            value: `${answeredCount} of ${totalQuestions}`,
+          },
+        ]}
+      />
+    ) : (
+    <ExamProcessChrome
+      step={5}
+      title="Submission"
+      stepLabel="Step 6 of 6 · Finalize"
+    >
       <View style={styles.container}>
-        {/* State 1: Confirmed Success */}
+        {/* State 1: Operation Error */}
         {operationError ? (
           <View
             style={[
@@ -423,85 +526,23 @@ export default function SubmittingScreen() {
               {operationError}
             </Text>
             <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Retry recovery"
+              accessibilityState={{ disabled: isDelivering, busy: isDelivering }}
               onPress={() => setRetryLoad((attempt) => attempt + 1)}
               disabled={isDelivering}
-              style={[styles.primaryButton, { backgroundColor: themeColors.accent, opacity: isDelivering ? 0.6 : 1 }]}
+              style={({ pressed }) => [
+                styles.primaryButton,
+                { backgroundColor: themeColors.accent },
+                isDelivering && styles.buttonDisabled,
+                pressed && !isDelivering && styles.buttonPressed,
+              ]}
             >
               {isDelivering ? (
                 <ActivityIndicator color={isDark ? themeColors.card : '#FFFFFF'} size="small" />
               ) : (
                 <Text style={[styles.buttonText, { color: isDark ? themeColors.card : '#FFFFFF' }]}>Retry recovery</Text>
               )}
-            </Pressable>
-          </View>
-        ) : submission?.status === 'confirmed' ? (
-          <View
-            style={[
-              styles.card,
-              {
-                backgroundColor: isDark ? themeColors.successMuted : '#F0FDF4',
-                borderColor: themeColors.success,
-              },
-            ]}
-          >
-            <View style={styles.iconCircleSuccess}>
-              <CheckCircle2 color={themeColors.success} size={42} strokeWidth={2.5} />
-            </View>
-
-            <Text style={[styles.title, { color: themeColors.textPrimary }]}>
-              Examination Submitted Successfully
-            </Text>
-
-            <Text style={[styles.description, { color: themeColors.textSecondary }]}>
-              {submission.receipt?.destination === 'proctor_peer'
-                ? 'Your answers were received and graded by the proctor phone. They will sync to the central system.'
-                : submission.receipt?.destination === 'cloud'
-                  ? 'Your answers were received and confirmed by the examination system.'
-                  : 'Your answers are saved on this device and will sync when a connection is available.'}
-            </Text>
-
-            <View
-              style={[
-                styles.receiptBox,
-                {
-                  backgroundColor: isDark ? themeColors.cardMuted : '#FFFFFF',
-                  borderColor: isDark ? themeColors.cardBorder : '#E5E7EB',
-                },
-              ]}
-            >
-              <View style={styles.receiptRow}>
-                <Text style={[styles.receiptLabel, { color: themeColors.textSecondary }]}>Status</Text>
-                <Text style={[styles.receiptValue, { color: themeColors.success }]}>
-                  {submission.receipt?.alreadySubmitted ? 'Confirmed (Duplicate ACK)' : 'Confirmed'}
-                </Text>
-              </View>
-              <View style={styles.receiptRow}>
-                <Text style={[styles.receiptLabel, { color: themeColors.textSecondary }]}>Destination</Text>
-                <Text style={[styles.receiptValue, { color: themeColors.textPrimary }]}>
-                  {destinationLabel}
-                </Text>
-              </View>
-              <View style={styles.receiptRow}>
-                <Text style={[styles.receiptLabel, { color: themeColors.textSecondary }]}>Receipt Code</Text>
-                <Text style={[styles.receiptValueMono, { color: themeColors.accent }]}>
-                  {verificationDigest}
-                </Text>
-              </View>
-              <View style={styles.receiptRow}>
-                <Text style={[styles.receiptLabel, { color: themeColors.textSecondary }]}>Answers Saved</Text>
-                <Text style={[styles.receiptValue, { color: themeColors.textPrimary }]}>
-                  {answeredCount} of {totalQuestions}
-                </Text>
-              </View>
-            </View>
-
-            <Pressable
-              onPress={handleExit}
-              style={[styles.primaryButton, { backgroundColor: themeColors.success }]}
-            >
-              <Text style={[styles.buttonText, { color: isDark ? themeColors.card : '#FFFFFF' }]}>
-                Complete & Finish
-              </Text>
             </Pressable>
           </View>
         ) : submission?.status === 'action_required' ? (
@@ -545,14 +586,17 @@ export default function SubmittingScreen() {
 
             <View style={styles.buttonRow}>
               <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Retry Delivery"
+                accessibilityState={{ disabled: isDelivering, busy: isDelivering }}
                 onPress={handleManualRetry}
                 disabled={isDelivering}
-                style={[
+                style={({ pressed }) => [
                   styles.primaryButton,
-                  {
-                    backgroundColor: themeColors.accent,
-                    opacity: isDelivering ? 0.6 : 1,
-                  },
+                  styles.rowButton,
+                  { backgroundColor: themeColors.accent },
+                  isDelivering && styles.buttonDisabled,
+                  pressed && !isDelivering && styles.buttonPressed,
                 ]}
               >
                 {isDelivering ? (
@@ -566,13 +610,17 @@ export default function SubmittingScreen() {
               </Pressable>
 
               <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Proctor Assistance"
                 onPress={() => setShowProofModal(true)}
-                style={[
+                style={({ pressed }) => [
                   styles.secondaryButton,
+                  styles.rowButton,
                   {
                     borderColor: themeColors.cardBorder,
                     backgroundColor: isDark ? themeColors.cardMuted : '#FFFFFF',
                   },
+                  pressed && styles.buttonPressed,
                 ]}
               >
                 <FileText size={16} color={themeColors.textPrimary} style={{ marginRight: 6 }} />
@@ -626,14 +674,17 @@ export default function SubmittingScreen() {
 
             <View style={styles.buttonRow}>
               <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Retry Now"
+                accessibilityState={{ disabled: isDelivering, busy: isDelivering }}
                 onPress={handleManualRetry}
                 disabled={isDelivering}
-                style={[
+                style={({ pressed }) => [
                   styles.primaryButton,
-                  {
-                    backgroundColor: themeColors.accent,
-                    opacity: isDelivering ? 0.6 : 1,
-                  },
+                  styles.rowButton,
+                  { backgroundColor: themeColors.accent },
+                  isDelivering && styles.buttonDisabled,
+                  pressed && !isDelivering && styles.buttonPressed,
                 ]}
               >
                 {isDelivering ? (
@@ -647,13 +698,17 @@ export default function SubmittingScreen() {
               </Pressable>
 
               <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="View Proof"
                 onPress={() => setShowProofModal(true)}
-                style={[
+                style={({ pressed }) => [
                   styles.secondaryButton,
+                  styles.rowButton,
                   {
                     borderColor: themeColors.cardBorder,
                     backgroundColor: isDark ? themeColors.cardMuted : '#FFFFFF',
                   },
+                  pressed && styles.buttonPressed,
                 ]}
               >
                 <FileText size={16} color={themeColors.textPrimary} style={{ marginRight: 6 }} />
@@ -667,30 +722,48 @@ export default function SubmittingScreen() {
       </View>
 
       {/* Proctor Proof & Assistance Modal */}
-      <Modal visible={showProofModal} transparent animationType="fade">
-        <View style={styles.modalBackdrop}>
+      <Modal visible={showProofModal} transparent animationType="fade" onRequestClose={() => setShowProofModal(false)}>
+        <View
+          style={[
+            styles.modalBackdrop,
+            {
+              paddingTop: Math.max(20, insets.top + 12),
+              paddingBottom: Math.max(20, insets.bottom + 12),
+            },
+          ]}
+        >
           <View
             style={[
               styles.modalCard,
               {
                 backgroundColor: isDark ? themeColors.modal : '#FFFFFF',
                 borderColor: themeColors.cardBorder,
+                maxHeight: Math.max(280, windowHeight - insets.top - insets.bottom - 40),
               },
             ]}
           >
             <View style={styles.modalHeader}>
-              <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', flex: 1, minWidth: 0 }}>
                 <ShieldCheck size={20} color={themeColors.accent} style={{ marginRight: 8 }} />
                 <Text style={[styles.modalTitle, { color: themeColors.textPrimary }]}>
                   Submission Proof
                 </Text>
               </View>
-              <Pressable onPress={() => setShowProofModal(false)} hitSlop={12}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Close submission proof"
+                onPress={() => setShowProofModal(false)}
+                hitSlop={8}
+                style={({ pressed }) => [
+                  styles.modalCloseButton,
+                  pressed && styles.buttonPressed,
+                ]}
+              >
                 <X size={20} color={themeColors.textSecondary} />
               </Pressable>
             </View>
 
-            <ScrollView style={{ maxHeight: 320, marginVertical: 8 }}>
+            <ScrollView style={{ flexShrink: 1, marginVertical: 8 }} showsVerticalScrollIndicator>
               <Text style={[styles.modalInstruction, { color: themeColors.textSecondary }]}>
                 Show this screen to your examination proctor to verify your finalized answers and
                 submission receipt code.
@@ -763,8 +836,14 @@ export default function SubmittingScreen() {
             </ScrollView>
 
             <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Dismiss submission proof"
               onPress={() => setShowProofModal(false)}
-              style={[styles.primaryButton, { backgroundColor: themeColors.accent, marginTop: 8 }]}
+              style={({ pressed }) => [
+                styles.primaryButton,
+                { backgroundColor: themeColors.accent, marginTop: 8 },
+                pressed && styles.buttonPressed,
+              ]}
             >
               <Text style={[styles.buttonText, { color: isDark ? themeColors.card : '#FFFFFF' }]}>Dismiss</Text>
             </Pressable>
@@ -772,6 +851,7 @@ export default function SubmittingScreen() {
         </View>
       </Modal>
     </ExamProcessChrome>
+    )}
     </>
   );
 }
@@ -794,55 +874,60 @@ const noticeStyles = StyleSheet.create({
 
 const styles = StyleSheet.create({
   container: {
-    padding: 16,
-    flex: 1,
-    justifyContent: 'center',
+    paddingTop: 4,
+  },
+  confirmedSection: {
+    width: '100%',
+    alignItems: 'center',
+    paddingTop: 4,
   },
   card: {
-    borderRadius: 16,
+    borderRadius: 14,
     borderWidth: 1,
-    padding: 24,
+    padding: 18,
     alignItems: 'center',
   },
   iconCircleSuccess: {
-    width: 68,
-    height: 68,
-    borderRadius: 34,
+    width: 60,
+    height: 60,
+    borderRadius: 30,
     backgroundColor: 'rgba(16, 185, 129, 0.12)',
     alignItems: 'center',
     justifyContent: 'center',
-    marginBottom: 16,
+    marginBottom: 12,
   },
   iconCircleError: {
-    width: 68,
-    height: 68,
-    borderRadius: 34,
+    width: 60,
+    height: 60,
+    borderRadius: 30,
     backgroundColor: 'rgba(239, 68, 68, 0.12)',
     alignItems: 'center',
     justifyContent: 'center',
-    marginBottom: 16,
+    marginBottom: 12,
   },
   spinnerContainer: {
-    marginBottom: 16,
+    marginBottom: 12,
   },
   title: {
-    fontSize: 20,
-    fontWeight: '700',
+    fontSize: 19,
+    fontFamily: 'Poppins_700Bold',
     textAlign: 'center',
-    marginBottom: 8,
+    marginBottom: 6,
   },
   description: {
     fontSize: 14,
+    fontFamily: 'Poppins_400Regular',
     textAlign: 'center',
     lineHeight: 20,
     marginBottom: 16,
   },
   receiptBox: {
     width: '100%',
-    borderRadius: 10,
+    borderRadius: 12,
     borderWidth: 1,
     padding: 14,
-    marginBottom: 20,
+    marginBottom: 16,
+    gap: 2,
   },
   noticeBanner: {
     width: '100%',
@@ -851,65 +936,112 @@ const styles = StyleSheet.create({
     padding: 12,
     flexDirection: 'row',
     alignItems: 'center',
-    marginBottom: 20,
+    marginBottom: 16,
   },
   noticeText: {
     fontSize: 12,
-    lineHeight: 16,
+    lineHeight: 17,
+    fontFamily: 'Poppins_400Regular',
     flex: 1,
   },
   receiptRow: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     justifyContent: 'space-between',
     alignItems: 'center',
-    paddingVertical: 5,
+    gap: 8,
+    paddingVertical: 6,
   },
   receiptLabel: {
     fontSize: 12,
-    color: '#6B7280',
-    fontWeight: '500',
+    fontFamily: 'Poppins_500Medium',
+    flexShrink: 0,
   },
   receiptValue: {
     fontSize: 13,
-    fontWeight: '600',
+    fontFamily: 'Poppins_600SemiBold',
+    flexGrow: 1,
+    flexShrink: 1,
+    textAlign: 'right',
   },
   receiptValueMono: {
     fontSize: 12,
     fontWeight: '700',
     fontFamily: 'monospace',
+    flexGrow: 1,
+    flexShrink: 1,
+    textAlign: 'right',
   },
   buttonRow: {
     width: '100%',
     flexDirection: 'row',
+    flexWrap: 'wrap',
     gap: 10,
   },
   primaryButton: {
-    flex: 1,
-    height: 46,
+    alignSelf: 'stretch',
+    minHeight: 46,
     borderRadius: 8,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     paddingHorizontal: 16,
+    paddingVertical: 10,
+  },
+  confirmedPrimaryButton: {
+    width: '100%',
+    minHeight: 64,
+    borderRadius: 14,
+    borderWidth: 1,
+    elevation: 5,
+    shadowColor: '#2C241C',
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.28,
+    shadowRadius: 7,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 18,
+    paddingVertical: 14,
+  },
+  confirmedButtonText: {
+    color: '#FFFFFF',
+    fontSize: 18,
+    lineHeight: 24,
+    fontFamily: 'Poppins_700Bold',
+    textAlign: 'center',
   },
   secondaryButton: {
     flex: 1,
-    height: 46,
+    minHeight: 46,
     borderRadius: 8,
     borderWidth: 1,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     paddingHorizontal: 12,
+    paddingVertical: 10,
+  },
+  rowButton: {
+    flex: 1,
+    minWidth: 130,
+    alignSelf: 'auto',
+  },
+  buttonDisabled: {
+    opacity: 0.6,
+  },
+  buttonPressed: {
+    opacity: 0.85,
   },
   buttonText: {
     color: '#FFFFFF',
     fontSize: 14,
-    fontWeight: '600',
+    fontFamily: 'Poppins_600SemiBold',
+    textAlign: 'center',
   },
   secondaryButtonText: {
     fontSize: 13,
-    fontWeight: '600',
+    fontFamily: 'Poppins_600SemiBold',
+    textAlign: 'center',
   },
   modalBackdrop: {
     flex: 1,
@@ -928,9 +1060,16 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     marginBottom: 8,
   },
+  modalCloseButton: {
+    minWidth: 44,
+    minHeight: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: 22,
+  },
   modalTitle: {
     fontSize: 17,
-    fontWeight: '700',
+    fontFamily: 'Poppins_700Bold',
   },
   modalInstruction: {
     fontSize: 13,

@@ -7,7 +7,7 @@ import { STORAGE_KEYS } from '@/shared/constants';
 
 const incidentStorageKey = 'tcc.security.incidents.enc';
 const legacyIncidentStorageKey = 'tcc.exam.guidedAccessIncidents';
-const violationCountCacheKey = 'tcc.security.violation-counts.v1';
+const violationCountCacheKey = 'tcc.security.violation-counts.v2';
 
 test.beforeEach(async () => {
   await appStorage.deleteItem(incidentStorageKey);
@@ -54,7 +54,7 @@ test('queued incidents retry after disconnection with the same idempotency key',
   assert.equal('session_id' in (deliveries[1] ?? {}), false);
 
   const incidents = await SecurityRepository.getViolations('local-session-1');
-  assert.equal(incidents.length, 1);
+  assert.equal(incidents.length, 0, 'exit logs do not appear in the official violation counter');
 });
 
 test('an unpin incident is saved locally before delivery and retained until acknowledged', async (context) => {
@@ -92,7 +92,7 @@ test('an unpin incident is saved locally before delivery and retained until ackn
   assert.equal(deliveredIds[0], deliveredIds[1]);
 });
 
-test('different violation types use one shared session and student counter', async () => {
+test('only unpin incidents contribute to the official session and student counter', async () => {
   await appStorage.deleteItem(STORAGE_KEYS.participationToken);
 
   const types = ['EXIT_EXAMINATION', 'UNPINNED'] as const;
@@ -108,9 +108,9 @@ test('different violation types use one shared session and student counter', asy
     counts.push(result.violationCount);
   }
 
-  assert.deepEqual(counts, [1, 2]);
+  assert.deepEqual(counts, [0, 1]);
   const incidents = await SecurityRepository.getViolations('local-session-shared-count');
-  assert.deepEqual(incidents.map((incident) => incident.type), types);
+  assert.deepEqual(incidents.map((incident) => incident.type), ['UNPINNED']);
 });
 
 test('server count sync persists a session and student count across repository reads', async () => {
@@ -118,10 +118,13 @@ test('server count sync persists a session and student count across repository r
     'restored-session',
     'restored-student',
     4,
+    5,
   );
 
   assert.equal(count, 4);
   assert.equal(await SecurityRepository.getViolationCount('restored-session', 'restored-student'), 4);
+  assert.equal(await SecurityRepository.getMaxViolations(), 5);
+  await SecurityRepository.syncViolationCount('restored-session', 'restored-student', 0, 3);
 });
 
 test('a lower proctor count cannot reduce the locally persisted violation count', async () => {
@@ -136,6 +139,8 @@ test('a lower proctor count cannot reduce the locally persisted violation count'
   await SecurityRepository.recordViolation(input);
   await SecurityRepository.recordViolation(input);
   await SecurityRepository.recordViolation(input);
+  const fourth = await SecurityRepository.recordViolation(input);
+  assert.equal(fourth.violationCount, 4);
 
   const merged = await SecurityRepository.syncViolationCount(
     input.sessionId,
@@ -143,8 +148,8 @@ test('a lower proctor count cannot reduce the locally persisted violation count'
     1,
   );
 
-  assert.equal(merged, 3);
-  assert.equal(await SecurityRepository.getViolationCount(input.sessionId, input.studentId), 3);
+  assert.equal(merged, 4);
+  assert.equal(await SecurityRepository.getViolationCount(input.sessionId, input.studentId), 4);
 });
 
 test('an immediate server acknowledgement does not double-count its own incident', async (context) => {
@@ -163,8 +168,8 @@ test('an immediate server acknowledgement does not double-count its own incident
     sessionId: 'online-session',
     studentId: 'online-student',
     studentName: 'Online Student',
-    type: 'EXIT_EXAMINATION' as const,
-    message: 'The examinee left the examination app.',
+    type: 'UNPINNED' as const,
+    message: 'The examinee unpinned the app during the examination.',
   };
   const first = await SecurityRepository.recordViolation(inputs);
   const second = await SecurityRepository.recordViolation(inputs);
@@ -172,4 +177,24 @@ test('an immediate server acknowledgement does not double-count its own incident
 
   assert.deepEqual([first.violationCount, second.violationCount], [1, 2]);
   assert.equal(serverCount, 2);
+});
+
+test('a replayed unpin event id is persisted and counted only once', async () => {
+  await appStorage.deleteItem(STORAGE_KEYS.participationToken);
+  const input = {
+    sessionId: 'dedup-session',
+    studentId: 'dedup-student',
+    studentName: 'Deduplicated Student',
+    type: 'UNPINNED' as const,
+    message: 'The examinee unpinned the app during the examination.',
+    eventId: '7fb8d978-31b6-4cae-9e36-b4f1721dad49',
+  };
+
+  const first = await SecurityRepository.recordViolation(input);
+  const replay = await SecurityRepository.recordViolation(input);
+
+  assert.equal(first.violationCount, 1);
+  assert.equal(replay.violationCount, 1);
+  assert.equal(replay.duplicate, true);
+  assert.equal((await SecurityRepository.getViolations(input.sessionId)).length, 1);
 });

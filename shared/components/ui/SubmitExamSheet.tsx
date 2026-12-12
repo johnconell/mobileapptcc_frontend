@@ -1,10 +1,10 @@
 import React, { memo, useCallback, useEffect, useReducer, useRef, useState } from 'react';
 import {
   AccessibilityInfo,
+  Animated,
   ActivityIndicator,
   findNodeHandle,
   Keyboard,
-  KeyboardAvoidingView,
   Modal,
   Platform,
   Pressable,
@@ -18,7 +18,13 @@ import {
 import { Flag } from 'lucide-react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useFontScale, useThemeTokens } from '@/shared/contexts/ThemeContext';
+import { useReducedMotion } from '@/shared/hooks/useReducedMotion';
 import { CONFIRM_PHRASE } from '@/features/examinations/services/submitGate';
+import { setExamKeyboardInteractionState } from '@/features/examinations/services/ExamSecurityService';
+import {
+  logDiagnostic,
+  setDiagnosticFocusedInput,
+} from '@/features/examinations/utils/examDiagnostics';
 import {
   canSubmitExam,
   confirmationPhraseReducer,
@@ -26,21 +32,6 @@ import {
   formatMarkedNotSure,
   getUnansweredSummary,
 } from './SubmitExamSheet.model';
-
-const palette = {
-  text: '#1B1D2A',
-  secondary: '#4A4D5E',
-  primary: '#2B2F7A',
-  destructive: '#B42318',
-  warning: '#8A5A00',
-  card: '#F3F4F9',
-  track: '#D9DBE8',
-  disabledText: '#5B5E72',
-  inputBorder: '#9A9DB3',
-  grabber: '#C9CAD6',
-  white: '#FFFFFF',
-  scrim: 'rgba(141, 143, 160, 0.58)',
-};
 
 export interface SubmitExamSheetProps {
   visible: boolean;
@@ -64,21 +55,24 @@ function SubmitExamSheetComponent({
   const insets = useSafeAreaInsets();
   const fontScale = useFontScale();
   const { theme } = useThemeTokens();
+  const reducedMotion = useReducedMotion();
   const { height: windowHeight } = useWindowDimensions();
   const [phrase, dispatchPhrase] = useReducer(confirmationPhraseReducer, '');
-  const [keyboardVisible, setKeyboardVisible] = useState(false);
+  const [sheetReady, setSheetReady] = useState(false);
   const titleRef = useRef<Text>(null);
+  const confirmationInputRef = useRef<TextInput>(null);
+  const keyboardOffset = useRef(new Animated.Value(0)).current;
   const submitEnabled = canSubmitExam(phrase, isSubmitting);
   const unansweredCount = Math.max(0, totalQuestions - answeredCount);
   const unansweredSummary = getUnansweredSummary(unansweredCount);
   const answeredProgress = formatAnsweredProgress(answeredCount, totalQuestions);
   const markedNotSureText = formatMarkedNotSure(markedNotSureCount);
-  const compact = keyboardVisible;
-
   useEffect(() => {
     if (visible) {
       dispatchPhrase({ type: 'opened' });
-      setKeyboardVisible(false);
+      setSheetReady(false);
+      keyboardOffset.setValue(0);
+      setExamKeyboardInteractionState({ keyboardVisible: false, inputFocused: false });
       const timer = setTimeout(() => {
         const node = findNodeHandle(titleRef.current);
         if (node !== null) AccessibilityInfo.setAccessibilityFocus(node);
@@ -87,21 +81,47 @@ function SubmitExamSheetComponent({
     }
 
     dispatchPhrase({ type: 'closed' });
-    setKeyboardVisible(false);
+    setSheetReady(false);
+    keyboardOffset.setValue(0);
+    setExamKeyboardInteractionState({ inputFocused: false });
+    setDiagnosticFocusedInput(null);
     Keyboard.dismiss();
-  }, [visible]);
+  }, [keyboardOffset, visible]);
 
   useEffect(() => {
-    const showEvent = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
+    const showEvent = Platform.OS === 'ios' ? 'keyboardWillChangeFrame' : 'keyboardDidShow';
     const hideEvent = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
-    const showSubscription = Keyboard.addListener(showEvent, () => setKeyboardVisible(true));
-    const hideSubscription = Keyboard.addListener(hideEvent, () => setKeyboardVisible(false));
+    const showSubscription = Keyboard.addListener(showEvent, (event) => {
+      const height = Math.max(0, event.endCoordinates?.height ?? 0);
+      setExamKeyboardInteractionState({ keyboardVisible: height > 0 });
+      if (reducedMotion) {
+        keyboardOffset.setValue(height);
+        return;
+      }
+      Animated.timing(keyboardOffset, {
+        toValue: height,
+        duration: Math.max(100, event.duration ?? 220),
+        useNativeDriver: true,
+      }).start();
+    });
+    const hideSubscription = Keyboard.addListener(hideEvent, (event) => {
+      setExamKeyboardInteractionState({ keyboardVisible: false });
+      if (reducedMotion) {
+        keyboardOffset.setValue(0);
+        return;
+      }
+      Animated.timing(keyboardOffset, {
+        toValue: 0,
+        duration: Math.max(100, event.duration ?? 220),
+        useNativeDriver: true,
+      }).start();
+    });
 
     return () => {
       showSubscription.remove();
       hideSubscription.remove();
     };
-  }, []);
+  }, [keyboardOffset, reducedMotion]);
 
   const handleKeepAnswering = useCallback(() => {
     if (isSubmitting) return;
@@ -133,19 +153,17 @@ function SubmitExamSheetComponent({
       onPress={handleConfirm}
       style={[
         styles.submitButton,
-        compact && styles.compactButton,
-        { backgroundColor: submitEnabled ? palette.destructive : palette.track },
+        { backgroundColor: submitEnabled ? theme.danger : theme.divider },
       ]}
     >
       {isSubmitting ? (
-        <ActivityIndicator size="small" color={palette.disabledText} />
+        <ActivityIndicator size="small" color={theme.textSecondary} />
       ) : null}
       <Text
         style={[
           styles.buttonText,
-          compact && styles.compactButtonText,
-          { color: submitEnabled ? palette.white : palette.disabledText },
-          { fontSize: (compact ? 15 : 16) * fontScale },
+          { color: submitEnabled ? theme.onAccent : theme.textSecondary },
+          { fontSize: 16 * fontScale },
         ]}
       >
         {isSubmitting ? 'Submitting...' : 'Submit exam'}
@@ -159,8 +177,9 @@ function SubmitExamSheetComponent({
     <Modal
       transparent
       visible={visible}
-      animationType="none"
+      animationType={reducedMotion ? 'none' : 'slide'}
       statusBarTranslucent
+      onShow={() => setSheetReady(true)}
       onRequestClose={handleKeepAnswering}
     >
       <View style={styles.overlay}>
@@ -169,11 +188,13 @@ function SubmitExamSheetComponent({
           importantForAccessibility="no-hide-descendants"
           disabled={isSubmitting}
           onPress={handleKeepAnswering}
-          style={styles.backdrop}
+          style={[styles.backdrop, { backgroundColor: theme.overlay }]}
         />
-        <KeyboardAvoidingView
-          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
-          style={styles.keyboardAvoiding}
+        <Animated.View
+          style={[
+            styles.keyboardAvoiding,
+            { transform: [{ translateY: Animated.multiply(keyboardOffset, -1) }] },
+          ]}
         >
           <View style={styles.bottomAlign}>
             <View
@@ -182,8 +203,9 @@ function SubmitExamSheetComponent({
               style={[
                 styles.sheet,
                 {
-                  paddingTop: compact ? 20 : 12,
-                  paddingBottom: (compact ? 16 : 28) + (compact ? 0 : insets.bottom),
+                  backgroundColor: theme.surface,
+                  paddingTop: 12,
+                  paddingBottom: 28 + insets.bottom,
                   maxHeight: windowHeight,
                 },
               ]}
@@ -196,10 +218,10 @@ function SubmitExamSheetComponent({
                 contentContainerStyle={[
                   styles.content,
                   { paddingHorizontal: 20 },
-                  compact ? styles.compactContent : styles.defaultContent,
+                  styles.defaultContent,
                 ]}
               >
-                {!compact ? <View accessibilityElementsHidden style={styles.grabber} /> : null}
+                <View accessibilityElementsHidden style={[styles.grabber, { backgroundColor: theme.border }]} />
 
                 <View style={styles.header}>
                   <Text
@@ -207,42 +229,22 @@ function SubmitExamSheetComponent({
                     accessibilityRole="header"
                     style={[
                       styles.title,
-                      { fontSize: (compact ? 20 : 22) * fontScale },
+                      { color: theme.text, fontSize: 22 * fontScale },
                     ]}
                   >
                     Submit your exam?
                   </Text>
-                  {compact ? (
-                    <Text style={[styles.compactSummary, { fontSize: 14 * fontScale }]}>
-                      <Text
-                        style={{
-                          color: unansweredSummary.allAnswered
-                            ? theme.success
-                            : palette.destructive,
-                          fontWeight: '600',
-                        }}
-                      >
-                        {unansweredSummary.compactText}
-                      </Text>
-                      <Text style={styles.compactProgress}>
-                        {' · '}
-                        {answeredProgress}
-                      </Text>
-                    </Text>
-                  ) : (
-                    <Text
-                      style={[
-                        styles.description,
-                        { fontSize: 15 * fontScale, lineHeight: 22 * fontScale },
-                      ]}
-                    >
-                      You can't change your answers after you submit.
-                    </Text>
-                  )}
+                  <Text
+                    style={[
+                      styles.description,
+                      { color: theme.textSecondary, fontSize: 15 * fontScale, lineHeight: 22 * fontScale },
+                    ]}
+                  >
+                    You can&apos;t change your answers after you submit.
+                  </Text>
                 </View>
 
-                {!compact ? (
-                  <View style={styles.summaryCard}>
+                <View style={[styles.summaryCard, { backgroundColor: theme.surfaceAlt }]}>
                     <View style={styles.unansweredRow}>
                       <Text
                         style={[
@@ -250,7 +252,7 @@ function SubmitExamSheetComponent({
                           {
                             color: unansweredSummary.allAnswered
                               ? theme.success
-                              : palette.destructive,
+                              : theme.danger,
                             fontSize: 36 * fontScale,
                           },
                         ]}
@@ -263,7 +265,7 @@ function SubmitExamSheetComponent({
                           {
                             color: unansweredSummary.allAnswered
                               ? theme.success
-                              : palette.text,
+                              : theme.text,
                             fontSize: 16 * fontScale,
                           },
                         ]}
@@ -281,12 +283,13 @@ function SubmitExamSheetComponent({
                         max: Math.max(0, totalQuestions),
                         now: Math.min(answeredCount, totalQuestions),
                       }}
-                      style={styles.progressTrack}
+                      style={[styles.progressTrack, { backgroundColor: theme.divider }]}
                     >
                       <View
                         style={[
                           styles.progressFill,
                           {
+                            backgroundColor: theme.accent,
                             width: `${
                               totalQuestions > 0
                                 ? Math.min(100, Math.max(0, (answeredCount / totalQuestions) * 100))
@@ -298,14 +301,14 @@ function SubmitExamSheetComponent({
                     </View>
 
                     <View style={styles.summaryFooter}>
-                      <Text style={[styles.summaryFooterText, { fontSize: 14 * fontScale }]}>
+                      <Text style={[styles.summaryFooterText, { color: theme.textSecondary, fontSize: 14 * fontScale }]}>
                         {answeredProgress}
                       </Text>
                       {markedNotSureText ? (
                         <View style={styles.markedNotSure}>
                           <Flag
                             size={16}
-                            color={palette.warning}
+                            color={theme.warning}
                             strokeWidth={2}
                             strokeLinecap="round"
                             strokeLinejoin="round"
@@ -313,7 +316,7 @@ function SubmitExamSheetComponent({
                           <Text
                             style={[
                               styles.markedNotSureText,
-                              { fontSize: 14 * fontScale },
+                              { color: theme.warning, fontSize: 14 * fontScale },
                             ]}
                           >
                             {markedNotSureText}
@@ -321,87 +324,84 @@ function SubmitExamSheetComponent({
                         </View>
                       ) : null}
                     </View>
-                  </View>
-                ) : null}
+                </View>
 
                 <View style={styles.confirmationField}>
                   <Text
                     nativeID="submit-exam-confirm-label"
-                    style={[styles.inputLabel, { fontSize: 14 * fontScale }]}
+                    style={[styles.inputLabel, { color: theme.text, fontSize: 14 * fontScale }]}
                   >
                     To confirm, type {CONFIRM_PHRASE}
                   </Text>
                   <TextInput
+                    ref={confirmationInputRef}
                     accessibilityLabel="To confirm, type EXAM SUBMIT"
                     accessibilityLabelledBy="submit-exam-confirm-label"
                     autoCapitalize="characters"
                     autoComplete="off"
                     autoCorrect={false}
                     blurOnSubmit={false}
-                    editable={!isSubmitting}
+                    editable={sheetReady && !isSubmitting}
+                    onFocus={() => {
+                      // TEMPORARY DEBUG-ONLY focus attribution for keyboard events.
+                      logDiagnostic('EXAM-INPUT-FOCUS', {
+                        input: 'submit-exam-confirmation',
+                        focused: true,
+                        inputTag: findNodeHandle(confirmationInputRef.current),
+                      });
+                      setDiagnosticFocusedInput('submit-exam-confirmation');
+                      setExamKeyboardInteractionState({ inputFocused: true });
+                    }}
+                    onBlur={() => {
+                      logDiagnostic('EXAM-INPUT-FOCUS', {
+                        input: 'submit-exam-confirmation',
+                        focused: false,
+                        inputTag: findNodeHandle(confirmationInputRef.current),
+                      });
+                      setDiagnosticFocusedInput(null);
+                      setExamKeyboardInteractionState({ inputFocused: false });
+                    }}
                     onChangeText={(value) => dispatchPhrase({ type: 'changed', value })}
                     onSubmitEditing={handleSubmitEditing}
                     placeholder={CONFIRM_PHRASE}
-                    placeholderTextColor={palette.secondary}
+                    placeholderTextColor={theme.textMuted}
                     returnKeyType="done"
                     spellCheck={false}
                     value={phrase}
                     style={[
                       styles.input,
-                      compact && styles.compactInput,
                       {
-                        borderColor: compact ? palette.primary : palette.inputBorder,
+                        backgroundColor: theme.inputBg,
+                        borderColor: theme.inputBorder,
+                        color: theme.text,
                         fontSize: 16 * fontScale,
                       },
                     ]}
                   />
                 </View>
 
-                <View style={compact ? styles.compactActions : styles.defaultActions}>
-                  {compact ? (
-                    <>
-                      <Pressable
-                        accessibilityRole="button"
-                        accessibilityLabel="Keep answering"
-                        accessibilityState={{ disabled: isSubmitting }}
-                        disabled={isSubmitting}
-                        onPress={handleKeepAnswering}
-                        style={[styles.keepButton, styles.compactButton]}
-                      >
-                        <Text
-                          style={[
-                            styles.keepButtonText,
-                            styles.compactButtonText,
-                            { fontSize: 15 * fontScale },
-                          ]}
-                        >
-                          Keep answering
-                        </Text>
-                      </Pressable>
-                      {submitButton}
-                    </>
-                  ) : (
-                    <>
-                      {submitButton}
-                      <Pressable
-                        accessibilityRole="button"
-                        accessibilityLabel="Keep answering"
-                        accessibilityState={{ disabled: isSubmitting }}
-                        disabled={isSubmitting}
-                        onPress={handleKeepAnswering}
-                        style={styles.keepButton}
-                      >
-                        <Text style={[styles.keepButtonText, { fontSize: 16 * fontScale }]}>
-                          Keep answering
-                        </Text>
-                      </Pressable>
-                    </>
-                  )}
+                <View style={styles.defaultActions}>
+                  {submitButton}
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="Keep answering"
+                    accessibilityState={{ disabled: isSubmitting }}
+                    disabled={isSubmitting}
+                    onPress={handleKeepAnswering}
+                    style={[
+                      styles.keepButton,
+                      { borderColor: theme.accent, backgroundColor: theme.surface },
+                    ]}
+                  >
+                    <Text style={[styles.keepButtonText, { color: theme.accentText, fontSize: 16 * fontScale }]}>
+                      Keep answering
+                    </Text>
+                  </Pressable>
                 </View>
               </ScrollView>
             </View>
           </View>
-        </KeyboardAvoidingView>
+        </Animated.View>
       </View>
     </Modal>
   );
@@ -415,7 +415,6 @@ const styles = StyleSheet.create({
   },
   backdrop: {
     ...StyleSheet.absoluteFillObject,
-    backgroundColor: palette.scrim,
   },
   keyboardAvoiding: {
     flex: 1,
@@ -429,7 +428,6 @@ const styles = StyleSheet.create({
     width: '100%',
     maxWidth: 480,
     alignSelf: 'center',
-    backgroundColor: palette.white,
     borderTopLeftRadius: 24,
     borderTopRightRadius: 24,
     overflow: 'hidden',
@@ -444,45 +442,25 @@ const styles = StyleSheet.create({
   defaultContent: {
     paddingBottom: 0,
   },
-  compactContent: {
-    gap: 14,
-    paddingBottom: 0,
-  },
   grabber: {
     width: 40,
     height: 4,
     borderRadius: 2,
-    backgroundColor: palette.grabber,
     alignSelf: 'center',
   },
   header: {
     alignSelf: 'stretch',
   },
   title: {
-    color: palette.text,
     fontFamily: 'Poppins_600SemiBold',
-    fontWeight: '700',
     flexShrink: 1,
   },
   description: {
-    color: palette.secondary,
     fontFamily: 'Poppins_400Regular',
     marginTop: 6,
   },
-  compactSummary: {
-    color: palette.secondary,
-    fontFamily: 'Poppins_400Regular',
-    marginTop: 4,
-    flexWrap: 'wrap',
-  },
-  compactProgress: {
-    color: palette.secondary,
-    fontFamily: 'Poppins_400Regular',
-    fontWeight: '400',
-  },
   summaryCard: {
     alignSelf: 'stretch',
-    backgroundColor: palette.card,
     borderRadius: 16,
     padding: 16,
     gap: 12,
@@ -494,27 +472,21 @@ const styles = StyleSheet.create({
     flexWrap: 'wrap',
   },
   unansweredCount: {
-    color: palette.destructive,
     fontFamily: 'Poppins_600SemiBold',
-    fontWeight: '700',
     flexShrink: 1,
   },
   unansweredLabel: {
-    color: palette.text,
     fontFamily: 'Poppins_500Medium',
-    fontWeight: '500',
     flexShrink: 1,
   },
   progressTrack: {
     height: 8,
     borderRadius: 4,
-    backgroundColor: palette.track,
     overflow: 'hidden',
   },
   progressFill: {
     height: '100%',
     borderRadius: 4,
-    backgroundColor: palette.primary,
   },
   summaryFooter: {
     flexDirection: 'row',
@@ -524,7 +496,6 @@ const styles = StyleSheet.create({
     gap: 6,
   },
   summaryFooterText: {
-    color: palette.secondary,
     fontFamily: 'Poppins_400Regular',
     flexShrink: 1,
   },
@@ -535,7 +506,6 @@ const styles = StyleSheet.create({
     flexShrink: 1,
   },
   markedNotSureText: {
-    color: palette.warning,
     fontFamily: 'Poppins_500Medium',
     flexShrink: 1,
   },
@@ -544,39 +514,27 @@ const styles = StyleSheet.create({
     gap: 6,
   },
   inputLabel: {
-    color: palette.text,
     fontFamily: 'Poppins_600SemiBold',
-    fontWeight: '600',
     flexShrink: 1,
   },
   input: {
-    height: 52,
+    minHeight: 52,
     borderWidth: 1.5,
-    borderColor: palette.inputBorder,
     borderRadius: 12,
     paddingHorizontal: 16,
-    backgroundColor: palette.white,
-    color: palette.text,
+    paddingVertical: 10,
     fontFamily: 'Poppins_400Regular',
     letterSpacing: 1,
   },
-  compactInput: {
-    height: 48,
-    borderColor: palette.primary,
-  },
   defaultActions: {
     alignSelf: 'stretch',
-    gap: 10,
-  },
-  compactActions: {
-    alignSelf: 'stretch',
-    flexDirection: 'row',
     gap: 10,
   },
   submitButton: {
     minHeight: 52,
     borderRadius: 12,
     paddingHorizontal: 12,
+    paddingVertical: 10,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
@@ -586,30 +544,19 @@ const styles = StyleSheet.create({
     minHeight: 52,
     borderRadius: 12,
     borderWidth: 1.5,
-    borderColor: palette.primary,
-    backgroundColor: palette.white,
     paddingHorizontal: 12,
+    paddingVertical: 10,
     alignItems: 'center',
     justifyContent: 'center',
   },
   keepButtonText: {
-    color: palette.primary,
     fontFamily: 'Poppins_600SemiBold',
-    fontWeight: '600',
     textAlign: 'center',
     flexShrink: 1,
   },
   buttonText: {
     fontFamily: 'Poppins_600SemiBold',
-    fontWeight: '600',
     textAlign: 'center',
     flexShrink: 1,
-  },
-  compactButton: {
-    minHeight: 48,
-    flex: 1,
-  },
-  compactButtonText: {
-    fontSize: 15,
   },
 });

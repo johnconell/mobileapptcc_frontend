@@ -9,7 +9,7 @@ import {
   Modal,
   Alert,
 } from 'react-native';
-import { useFocusEffect, useRouter } from 'expo-router';
+import { useFocusEffect, useRootNavigation, useRouter } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
   Users,
@@ -34,9 +34,11 @@ import { Header, Button } from '@/shared/components/ui';
 import { useProctorStore } from '@/features/proctors/stores/proctorStore';
 import { useAppTheme } from '@/shared/hooks/useAppTheme';
 import { OfflineStore } from '@/features/synchronization/services/offlineStore';
-import { confirmProctorLogout } from '@/features/authentication/utils/confirmProctorLogout';
+import { confirmProctorLogout, resetProctorNavigationToLogin } from '@/features/authentication/utils/confirmProctorLogout';
 import { ScheduleRepository } from '@/features/schedules/repositories/ScheduleRepository';
 import { selectDashboardPrimarySchedule } from '@/features/schedules/utils/selectDashboardPrimarySchedule';
+import { getProctorDashboardSubtitle } from '@/features/proctors/utils/proctorStatusLabels';
+import * as Network from 'expo-network';
 
 function formatTime12(timeStr?: string): string {
   if (!timeStr) return '';
@@ -54,6 +56,7 @@ function formatTime12(timeStr?: string): string {
 export default function ProctorDashboardScreen() {
   const insets = useSafeAreaInsets();
   const router = useRouter();
+  const rootNavigation = useRootNavigation();
   const { colors, isDark, themeMode, setThemeMode, fontMultiplier } = useAppTheme();
   const profile = useProctorStore((s) => s.profile);
   const [refreshing, setRefreshing] = useState(false);
@@ -82,10 +85,32 @@ export default function ProctorDashboardScreen() {
   });
 
   const [currentTime, setCurrentTime] = useState(new Date());
+  const [internetAvailable, setInternetAvailable] = useState<boolean | null>(null);
 
   useEffect(() => {
     const timer = setInterval(() => setCurrentTime(new Date()), 60_000);
     return () => clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    const refreshConnection = async () => {
+      const state = await Network.getNetworkStateAsync().catch(() => null);
+      if (!active) return;
+      if (state?.isInternetReachable === true) {
+        setInternetAvailable(true);
+      } else if (state?.isInternetReachable === false || state?.isConnected === false) {
+        setInternetAvailable(false);
+      } else {
+        setInternetAvailable(null);
+      }
+    };
+    void refreshConnection();
+    const interval = setInterval(() => void refreshConnection(), 5000);
+    return () => {
+      active = false;
+      clearInterval(interval);
+    };
   }, []);
 
   const loadData = useCallback(async () => {
@@ -176,7 +201,11 @@ export default function ProctorDashboardScreen() {
   };
 
   const handleLogout = () => {
-    confirmProctorLogout();
+    confirmProctorLogout(undefined, undefined, undefined, () =>
+      resetProctorNavigationToLogin(rootNavigation, () =>
+        router.replace('/(proctor)/login'),
+      ),
+    );
   };
 
   return (
@@ -249,7 +278,9 @@ export default function ProctorDashboardScreen() {
         {/* Screen Title Block */}
         <View style={styles.screenTitleRow}>
           <Text style={[styles.screenHeading, { color: colors.textPrimary }]}>Dashboard</Text>
-          <Text style={[styles.screenSubheading, { color: colors.textSecondary }]}>Proctor Command Center · Offline Mode</Text>
+          <Text style={[styles.screenSubheading, { color: colors.textSecondary }]}>
+            {getProctorDashboardSubtitle(profile, internetAvailable)}
+          </Text>
         </View>
         {loadError ? (
           <Text accessibilityRole="alert" style={{ color: colors.danger, fontSize: 13 }}>

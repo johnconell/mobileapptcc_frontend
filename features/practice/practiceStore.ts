@@ -23,6 +23,7 @@ const initialAnswers: Record<string, ExamAnswer> = {};
 const initialFlags: Record<string, boolean> = {};
 
 export const usePracticeStore = create<PracticeState>((set, get) => ({
+  isPracticeMode: false,
   returnRoute: '/',
   sessionCode: 'K7M2P9QX',
   passkey: '',
@@ -51,6 +52,8 @@ export const usePracticeStore = create<PracticeState>((set, get) => ({
   visitedQuestions: new Set<number>([0]),
   hasFlaggedQ1: false,
   hasAnsweredCurrent: false,
+
+  setPracticeMode: (isPracticeMode: boolean) => set({ isPracticeMode }),
 
   setPasskey: (key: string) => set({ passkey: key }),
 
@@ -202,6 +205,7 @@ export const usePracticeStore = create<PracticeState>((set, get) => ({
 
   resetPractice: () =>
     set({
+      isPracticeMode: false,
       returnRoute: '/',
       sessionCode: 'K7M2P9QX',
       passkey: '',

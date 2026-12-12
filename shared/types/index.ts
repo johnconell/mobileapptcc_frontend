@@ -23,7 +23,18 @@ export type ChoiceKey = 'A' | 'B' | 'C' | 'D';
 
 export type Sex = 'Male' | 'Female';
 
-export type SecurityViolationType = 'UNPINNED' | 'EXIT_EXAMINATION';
+export type SecurityViolationType =
+  | 'UNPINNED'
+  | 'EXIT_EXAMINATION'
+  | 'APP_BACKGROUND'
+  | 'SCREEN_OFF'
+  | 'SCREEN_ON'
+  | 'SCREENSHOT_ATTEMPT'
+  | 'SCREEN_RECORDING_ATTEMPT'
+  | 'APP_SWITCH'
+  | 'WIFI_DISCONNECT'
+  | 'MULTI_WINDOW'
+  | 'ANOMALY';
 
 export type ExamTerminationReason =
   | 'submitted'
@@ -229,6 +240,7 @@ export interface LobbySnapshot {
     type: string;
     message?: string | null;
     violationCount: number;
+    countsAsViolation?: boolean;
     occurredAt?: string | null;
   }>;
   students: LobbyStudent[];

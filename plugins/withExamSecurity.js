@@ -11,17 +11,23 @@ const KIOSK_MODULE_SRC = `package edu.tcc.entranceexam
 
 import android.app.Activity
 import android.Manifest
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.IntentFilter
 import android.os.Build
 import android.os.PowerManager
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.net.Uri
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.util.Log
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import android.view.View
+import android.view.WindowManager
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -49,24 +55,38 @@ class ExamKioskModule(private val reactContext: ReactApplicationContext) :
     private val lockTaskHandler = Handler(Looper.getMainLooper())
     private var lockTaskMonitorRunning = false
     private var lastLockTaskPinned: Boolean? = null
+    private var screenStateReceiver: BroadcastReceiver? = null
+    private var screenWakeLock: PowerManager.WakeLock? = null
     private val lockTaskMonitor = object : Runnable {
         override fun run() {
             if (!lockTaskMonitorRunning) return
+            if (isScreenOff || !isScreenInteractive(reactContext)) {
+                // Display is off (power button / timeout). Some OEMs transiently
+                // report LOCK_TASK_MODE_NONE here; do not latch or emit it. The
+                // real state is compared again once the display is interactive.
+                lockTaskHandler.postDelayed(this, 1000)
+                return
+            }
             val activity = reactContext.currentActivity
-            val pinned = try {
-                val manager = activity?.getSystemService(android.content.Context.ACTIVITY_SERVICE)
-                    as? android.app.ActivityManager
-                manager?.lockTaskModeState != android.app.ActivityManager.LOCK_TASK_MODE_NONE
-            } catch (_: Exception) { false }
+            val state = readLockTaskModeState(activity)
+            val pinned = isAcceptedLockTaskState(state)
+            if (!pinned && isWithinWakeGraceWindow()) {
+                // Screen just turned back on; wait for Android / OEM to settle
+                // Lock Task state before emitting an unpinned transition.
+                lockTaskHandler.postDelayed(this, 300)
+                return
+            }
             val previous = lastLockTaskPinned
             if (previous == null || previous != pinned) {
                 lastLockTaskPinned = pinned
+                Log.i("EXAMDIAG", "lock_task_monitor state=$state pinned=$pinned initial=\${previous == null}")
                 sendEvent("onLockTaskModeChanged", Arguments.createMap().apply {
                     putBoolean("pinned", pinned)
+                    putInt("state", state)
                     putBoolean("initial", previous == null)
                 })
             }
-            lockTaskHandler.postDelayed(this, 200)
+            lockTaskHandler.postDelayed(this, 1000)
         }
     }
 
@@ -76,15 +96,114 @@ class ExamKioskModule(private val reactContext: ReactApplicationContext) :
 
     override fun getName(): String = "ExamKioskModule"
 
+    @Suppress("DEPRECATION")
+    private fun wakeScreenImmediately() {
+        try {
+            val powerManager = reactContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                ?: return
+            releaseScreenWakeLock()
+            val wakeLock = powerManager.newWakeLock(
+                PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                reactContext.packageName + ":ExamScreenWake"
+            ).apply {
+                setReferenceCounted(false)
+                acquire(SCREEN_WAKE_LOCK_TIMEOUT_MS)
+            }
+            screenWakeLock = wakeLock
+            Log.i("EXAMDIAG", "screen_wake_lock_acquired timeoutMs=$SCREEN_WAKE_LOCK_TIMEOUT_MS")
+        } catch (e: Exception) {
+            Log.w("EXAMDIAG", "screen_wake_lock_failed", e)
+        }
+    }
+
+    private fun releaseScreenWakeLock() {
+        val wakeLock = screenWakeLock ?: return
+        screenWakeLock = null
+        try {
+            if (wakeLock.isHeld) {
+                wakeLock.release()
+            }
+        } catch (_: Exception) {
+            // Already released or timed out
+        }
+    }
+
+    private fun registerScreenStateReceiver() {
+        if (screenStateReceiver != null) return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                when (intent?.action) {
+                    Intent.ACTION_SCREEN_OFF -> {
+                        isScreenOff = true
+                        Log.i("EXAMDIAG", "screen_broadcast action=ACTION_SCREEN_OFF kioskActive=$isKioskActive")
+                        if (isKioskActive) {
+                            wakeScreenImmediately()
+                            sendEvent("onScreenOffAttempt", Arguments.createMap().apply {
+                                putDouble("timestamp", System.currentTimeMillis().toDouble())
+                            })
+                        }
+                    }
+                    Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
+                        isScreenOff = false
+                        wakeGraceUntilMs = SystemClock.elapsedRealtime() + SCREEN_WAKE_GRACE_MS
+                        Log.i("EXAMDIAG", "screen_broadcast action=\${intent.action}")
+                    }
+                }
+            }
+        }
+        try {
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_USER_PRESENT)
+            }
+            if (Build.VERSION.SDK_INT >= 33) {
+                reactContext.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                reactContext.registerReceiver(receiver, filter)
+            }
+            screenStateReceiver = receiver
+        } catch (_: Exception) {
+            screenStateReceiver = null
+        }
+    }
+
+    private fun unregisterScreenStateReceiver() {
+        val receiver = screenStateReceiver ?: return
+        screenStateReceiver = null
+        try {
+            reactContext.unregisterReceiver(receiver)
+        } catch (_: Exception) {
+            // Already unregistered
+        }
+    }
+
+    private fun unregisterScreenStateReceiverIfIdle() {
+        if (!isKioskActive && !lockTaskMonitorRunning) {
+            unregisterScreenStateReceiver()
+        }
+    }
+
     override fun invalidate() {
+        isKioskActive = false
         lockTaskMonitorRunning = false
         lockTaskHandler.removeCallbacks(lockTaskMonitor)
+        releaseScreenWakeLock()
+        unregisterScreenStateReceiver()
+        val activity = reactContext.currentActivity
+        if (activity != null) {
+            activity.runOnUiThread {
+                applyAlwaysOnScreenFlags(activity, false)
+            }
+        }
         super.invalidate()
     }
 
     @ReactMethod
     fun startLockTaskMonitoring(promise: Promise) {
         lockTaskMonitorRunning = true
+        isScreenOff = !isScreenInteractive(reactContext)
+        registerScreenStateReceiver()
         lockTaskHandler.removeCallbacks(lockTaskMonitor)
         lastLockTaskPinned = null
         lockTaskHandler.post(lockTaskMonitor)
@@ -95,16 +214,71 @@ class ExamKioskModule(private val reactContext: ReactApplicationContext) :
     fun stopLockTaskMonitoring(promise: Promise) {
         lockTaskMonitorRunning = false
         lockTaskHandler.removeCallbacks(lockTaskMonitor)
+        unregisterScreenStateReceiverIfIdle()
         lastLockTaskPinned = null
         promise.resolve(null)
     }
 
     companion object {
+        private const val SCREEN_WAKE_GRACE_MS = 1500L
+        private const val SCREEN_WAKE_LOCK_TIMEOUT_MS = 1500L
         private var instance: ExamKioskModule? = null
         var isKioskActive: Boolean = false
+        @Volatile private var notificationPermissionRequested: Boolean = false
+        @Volatile private var isScreenOff: Boolean = false
+        @Volatile private var wakeGraceUntilMs: Long = 0L
+
+        private fun isWithinWakeGraceWindow(): Boolean =
+            SystemClock.elapsedRealtime() < wakeGraceUntilMs
+
+        private fun readLockTaskModeState(activity: Activity?): Int {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || activity == null) {
+                return android.app.ActivityManager.LOCK_TASK_MODE_NONE
+            }
+            return try {
+                val manager = activity.getSystemService(android.content.Context.ACTIVITY_SERVICE)
+                    as? android.app.ActivityManager
+                manager?.lockTaskModeState ?: android.app.ActivityManager.LOCK_TASK_MODE_NONE
+            } catch (_: Exception) {
+                android.app.ActivityManager.LOCK_TASK_MODE_NONE
+            }
+        }
+
+        private fun isAcceptedLockTaskState(state: Int): Boolean =
+            state == android.app.ActivityManager.LOCK_TASK_MODE_LOCKED ||
+                state == android.app.ActivityManager.LOCK_TASK_MODE_PINNED
+
+        /** False while the display is off (power button or screen timeout). */
+        fun isScreenInteractive(context: android.content.Context): Boolean =
+            try {
+                (context.getSystemService(android.content.Context.POWER_SERVICE) as? PowerManager)
+                    ?.isInteractive ?: true
+            } catch (_: Exception) {
+                true
+            }
+
+        private fun emitLockTaskState(cause: String) {
+            val module = instance ?: return
+            val state = readLockTaskModeState(module.reactContext.currentActivity)
+            val pinned = isAcceptedLockTaskState(state)
+            val interactive = !isScreenOff && isScreenInteractive(module.reactContext)
+            if (!pinned && (!interactive || isWithinWakeGraceWindow())) {
+                // Suppress premature unpinned events while screen is off or waking up.
+                Log.i("EXAMDIAG", "lock_task_check_suppressed cause=$cause state=$state interactive=$interactive")
+                return
+            }
+            Log.i("EXAMDIAG", "lock_task_check cause=$cause state=$state pinned=$pinned interactive=$interactive")
+            module.sendEvent("onLockTaskStateCheck", Arguments.createMap().apply {
+                putBoolean("pinned", pinned)
+                putInt("state", state)
+                putString("cause", cause)
+                putBoolean("interactive", interactive)
+            })
+        }
 
         fun onWindowFocusChanged(hasFocus: Boolean) {
             if (isKioskActive) {
+                emitLockTaskState(if (hasFocus) "window_focus_gained" else "window_focus_lost")
                 if (!hasFocus) {
                     // Focus was lost to an overlay, floating window, or notification shade!
                     instance?.sendEvent("onWindowFocusLost", null)
@@ -113,6 +287,23 @@ class ExamKioskModule(private val reactContext: ReactApplicationContext) :
                     instance?.sendEvent("onWindowFocusGained", null)
                 }
             }
+        }
+
+        fun onActivityResumed() {
+            val module = instance
+            if (isScreenOff && module != null && isScreenInteractive(module.reactContext)) {
+                isScreenOff = false
+                wakeGraceUntilMs = SystemClock.elapsedRealtime() + SCREEN_WAKE_GRACE_MS
+            }
+            if (isKioskActive && module != null) {
+                val activity = module.reactContext.currentActivity
+                if (activity != null) {
+                    activity.runOnUiThread {
+                        module.applyAlwaysOnScreenFlags(activity, true)
+                    }
+                }
+            }
+            emitLockTaskState("activity_resumed")
         }
     }
 
@@ -137,7 +328,9 @@ class ExamKioskModule(private val reactContext: ReactApplicationContext) :
             try {
                 activity.startLockTask()
                 isKioskActive = true
+                registerScreenStateReceiver()
                 applyOverlayProtections(activity, true)
+                applyAlwaysOnScreenFlags(activity, true)
                 promise.resolve(null)
             } catch (e: Exception) {
                 promise.reject("LOCK_TASK_START_FAILED", e)
@@ -154,6 +347,9 @@ class ExamKioskModule(private val reactContext: ReactApplicationContext) :
     fun stopLockTask(promise: Promise) {
         val activity = reactContext.currentActivity
         if (activity == null) {
+            isKioskActive = false
+            releaseScreenWakeLock()
+            unregisterScreenStateReceiverIfIdle()
             promise.resolve(null)
             return
         }
@@ -165,7 +361,10 @@ class ExamKioskModule(private val reactContext: ReactApplicationContext) :
                     activity.stopLockTask()
                 }
                 isKioskActive = false
+                releaseScreenWakeLock()
+                unregisterScreenStateReceiverIfIdle()
                 applyOverlayProtections(activity, false)
+                applyAlwaysOnScreenFlags(activity, false)
                 promise.resolve(null)
             } catch (e: Exception) {
                 promise.reject("LOCK_TASK_STOP_FAILED", e)
@@ -182,13 +381,25 @@ class ExamKioskModule(private val reactContext: ReactApplicationContext) :
     fun setImmersiveMode(enabled: Boolean, promise: Promise) {
         val activity = reactContext.currentActivity
         if (activity == null) {
+            if (!enabled) {
+                isKioskActive = false
+                releaseScreenWakeLock()
+                unregisterScreenStateReceiverIfIdle()
+            }
             promise.resolve(null)
             return
         }
         activity.runOnUiThread {
             try {
                 isKioskActive = enabled
+                if (enabled) {
+                    registerScreenStateReceiver()
+                } else {
+                    releaseScreenWakeLock()
+                    unregisterScreenStateReceiverIfIdle()
+                }
                 applyOverlayProtections(activity, enabled)
+                applyAlwaysOnScreenFlags(activity, enabled)
 
                 val window = activity.window
                 val insetsController = WindowCompat.getInsetsController(window, window.decorView)
@@ -219,9 +430,51 @@ class ExamKioskModule(private val reactContext: ReactApplicationContext) :
         }
     }
 
+    @Suppress("DEPRECATION")
+    private fun applyAlwaysOnScreenFlags(activity: Activity, enable: Boolean) {
+        try {
+            val window = activity.window
+            if (enable) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                    activity.setShowWhenLocked(true)
+                    activity.setTurnScreenOn(true)
+                } else {
+                    window.addFlags(
+                        WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                            WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+                    )
+                }
+            } else {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                    activity.setShowWhenLocked(false)
+                    activity.setTurnScreenOn(false)
+                } else {
+                    window.clearFlags(
+                        WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                            WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            // ignore non-critical window exceptions
+        }
+    }
+
     @ReactMethod
     fun blockMultiWindow(enabled: Boolean, promise: Promise) {
         promise.resolve(null)
+    }
+
+    // TEMPORARY DEBUG-ONLY: invoked only when EXAM_DIAGNOSTICS_ENABLED is true.
+    @ReactMethod
+    fun logExamDiagnostic(message: String) {
+        val chunks = message.chunked(3000)
+        chunks.forEachIndexed { index, chunk ->
+            val part = if (chunks.size == 1) chunk else \"\${index + 1}/\${chunks.size} $chunk\"
+            Log.i(\"EXAMDIAG\", part)
+        }
     }
 
     @ReactMethod
@@ -242,13 +495,22 @@ class ExamKioskModule(private val reactContext: ReactApplicationContext) :
                 promise.resolve(false)
                 return
             }
-            val am = activity.getSystemService(android.content.Context.ACTIVITY_SERVICE)
-                      as android.app.ActivityManager
-            // LOCK_TASK_MODE_NONE = 0, LOCK_TASK_MODE_LOCKED = 1, LOCK_TASK_MODE_PINNED = 2
-            promise.resolve(am.lockTaskModeState != android.app.ActivityManager.LOCK_TASK_MODE_NONE)
+            val state = readLockTaskModeState(activity)
+            promise.resolve(isAcceptedLockTaskState(state))
         } catch (e: Exception) {
             promise.resolve(false)
         }
+    }
+
+    @ReactMethod
+    fun getLockTaskModeState(promise: Promise) {
+        promise.resolve(readLockTaskModeState(reactContext.currentActivity))
+    }
+
+    /** Distinguishes a display-off (power button) from an app switch or unpin. */
+    @ReactMethod
+    fun isInteractive(promise: Promise) {
+        promise.resolve(isScreenInteractive(reactContext))
     }
 
     @ReactMethod
@@ -272,7 +534,10 @@ class ExamKioskModule(private val reactContext: ReactApplicationContext) :
                     activity.stopLockTask()
                 }
                 isKioskActive = false
+                releaseScreenWakeLock()
+                unregisterScreenStateReceiverIfIdle()
                 applyOverlayProtections(activity, false)
+                applyAlwaysOnScreenFlags(activity, false)
                 activity.startActivity(Intent(Settings.ACTION_WIFI_SETTINGS))
                 promise.resolve(true)
             } catch (e: Exception) {
@@ -341,7 +606,10 @@ class ExamKioskModule(private val reactContext: ReactApplicationContext) :
         try {
             val activity = reactContext.currentActivity
             if (Build.VERSION.SDK_INT >= 33 && activity != null &&
+                !ExamHostForegroundService.isRunning &&
+                !notificationPermissionRequested &&
                 reactContext.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                notificationPermissionRequested = true
                 activity.requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 9778)
             }
             val intent = Intent(reactContext, ExamHostForegroundService::class.java)
@@ -476,6 +744,11 @@ class ExamHostForegroundService : Service() {
             return START_NOT_STICKY
         }
         showOngoingNotification(intent?.getBooleanExtra(EXTRA_STUDENT_SESSION, false) == true)
+        if (wakeLock?.isHeld != true || wifiLock?.isHeld != true) {
+            acquireKeepAliveLocks()
+        } else {
+            isRunning = true
+        }
         return START_STICKY
     }
 
@@ -642,10 +915,8 @@ function withExamSecurity(config) {
     // No-op on regular BYOD phones, but enables full kiosk lock on institution-managed devices.
     mainActivity.$['android:lockTaskMode'] = 'if_whitelisted';
 
-    // Prefer a single task so Recent Apps cannot fan out extra exam windows.
-    if (!mainActivity.$['android:launchMode']) {
-      mainActivity.$['android:launchMode'] = 'singleTask';
-    }
+    // Enforce singleTask so Recent Apps and unlock resumes cannot fan out extra exam windows.
+    mainActivity.$['android:launchMode'] = 'singleTask';
 
     // Permission to hide all non-system overlay windows (chat heads, floating apps)
     AndroidConfig.Permissions.addPermission(manifest, 'android.permission.HIDE_OVERLAY_WINDOWS');
@@ -695,6 +966,24 @@ function withExamSecurity(config) {
 
       if (fs.existsSync(mainActivityPath)) {
         let activityContent = fs.readFileSync(mainActivityPath, 'utf8');
+        if (!activityContent.includes('ExamKioskModule.onActivityResumed()')) {
+          if (/override fun onResume\s*\(/.test(activityContent)) {
+            activityContent = activityContent.replace(
+              /(override fun onResume\s*\([^)]*\)\s*\{[\s\S]*?super\.onResume\(\))/,
+              '$1\n      ExamKioskModule.onActivityResumed()'
+            );
+          } else {
+            activityContent = activityContent.replace(
+              /\}\s*$/,
+              `  override fun onResume() {
+      super.onResume()
+      ExamKioskModule.onActivityResumed()
+  }
+}
+`
+            );
+          }
+        }
         if (!activityContent.includes('onWindowFocusChanged')) {
           activityContent = activityContent.replace(
             /\}\s*$/,
@@ -705,8 +994,10 @@ function withExamSecurity(config) {
 }
 `
           );
-          fs.writeFileSync(mainActivityPath, activityContent, 'utf8');
         }
+        // Write unconditionally so the onResume hook (post screen-on lock-task
+        // check) is persisted even when onWindowFocusChanged already existed.
+        fs.writeFileSync(mainActivityPath, activityContent, 'utf8');
       }
 
       return config;

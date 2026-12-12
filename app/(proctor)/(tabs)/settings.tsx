@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   View,
   Text,
@@ -8,7 +8,7 @@ import {
   Pressable,
   Modal,
 } from 'react-native';
-import { useRouter } from 'expo-router';
+import { useRootNavigation, useRouter } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
   User,
@@ -28,11 +28,12 @@ import { Button } from '@/shared/components/ui';
 import { useProctorStore } from '@/features/proctors/stores/proctorStore';
 import { useAppTheme } from '@/shared/hooks/useAppTheme';
 import { VersionInfo } from '@/shared/components/VersionInfo';
-import { confirmProctorLogout } from '@/features/authentication/utils/confirmProctorLogout';
+import { confirmProctorLogout, resetProctorNavigationToLogin } from '@/features/authentication/utils/confirmProctorLogout';
 import type { ThemeMode, AppFontSize } from '@/features/settings/stores/settingsStore';
 
 export default function ProctorSettingsScreen() {
   const router = useRouter();
+  const rootNavigation = useRootNavigation();
   const insets = useSafeAreaInsets();
   const profile = useProctorStore((s) => s.profile);
   const { colors, isDark, themeMode, fontSize, setThemeMode, setFontSize, fontMultiplier } =
@@ -44,6 +45,14 @@ export default function ProctorSettingsScreen() {
     confirm: () => void;
     cancel: () => void;
   } | null>(null);
+  const logoutConfirmationRef = useRef(logoutConfirmation);
+  logoutConfirmationRef.current = logoutConfirmation;
+
+  useEffect(() => {
+    return () => {
+      logoutConfirmationRef.current?.cancel();
+    };
+  }, []);
 
   const doLogout = () => {
     confirmProctorLogout(
@@ -53,6 +62,9 @@ export default function ProctorSettingsScreen() {
         setLogoutConfirmation(null);
       },
       (confirm, cancel) => setLogoutConfirmation({ confirm, cancel }),
+      () => resetProctorNavigationToLogin(rootNavigation, () =>
+        router.replace('/(proctor)/login'),
+      ),
     );
   };
 
@@ -474,7 +486,7 @@ export default function ProctorSettingsScreen() {
                 ]}
                 maxFontSizeMultiplier={fontMultiplier}
               >
-                Entrance Examination · Passing Grade: 75.0%
+                Entrance Examination · Passing Grade: Set by administrator
               </Text>
               <Text
                 style={[
@@ -526,7 +538,7 @@ export default function ProctorSettingsScreen() {
               Are you sure you want to log out?
             </Text>
             <Text style={{ color: colors.textSecondary, fontSize: 14, lineHeight: 21 }}>
-              Your account will sign out. Saved examination data and unsynchronized results will remain on this device.
+              Any open examination will end and save students’ current answers before you sign out. Saved exam data and queued results stay on this device.
             </Text>
             <Button
               title="Yes, Logout"
@@ -534,7 +546,12 @@ export default function ProctorSettingsScreen() {
               fullWidth
               loading={logoutPending}
               disabled={logoutPending}
-              onPress={() => logoutConfirmation?.confirm()}
+              onPress={() => {
+                const current = logoutConfirmation;
+                logoutConfirmationRef.current = null;
+                setLogoutConfirmation(null);
+                current?.confirm();
+              }}
             />
             <Button
               title="Cancel"

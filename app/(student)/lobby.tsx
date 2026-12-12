@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useState, useRef, useMemo } from 'react';
 import { Alert, BackHandler, ScrollView, Text, View, StyleSheet, Pressable, ActivityIndicator } from 'react-native';
-import { useNavigation, useRouter } from 'expo-router';
-import { useKeepAwake } from 'expo-keep-awake';
+import { useFocusEffect, useNavigation, useRouter } from 'expo-router';
+import { useIsFocused } from '@react-navigation/native';
 import { User, RefreshCw, AlertTriangle, ShieldCheck } from 'lucide-react-native';
 import { Header } from '@/shared/components/ui/Header';
 import { Card } from '@/shared/components/ui/Card';
@@ -15,7 +15,7 @@ import { useExamStore } from '@/features/examinations/stores/examStore';
 import { releaseExamSessionRestrictions } from '@/features/examinations/services/examSessionRestrictions';
 import { clearApplicantExamMaterial } from '@/features/applicants/services/applicantExamCleanup';
 import { useLobbyStore } from '@/features/lobby/stores/lobbyStore';
-import { colors } from '@/shared/theme';
+import { colors, typography } from '@/shared/theme';
 import type { Question } from '@/shared/types';
 import { useExamProcess, examProcess } from '@/shared/theme/examProcess';
 import { useThemeTokens } from '@/shared/contexts/ThemeContext';
@@ -32,6 +32,7 @@ import {
 import {
   STUDENT_MONITOR_INTERVAL_MS,
   parseStartPulse,
+  resolveStartSignal,
   shouldNavigateToExam,
 } from '@/features/examinations/services/examStartCoordinator';
 import {
@@ -45,13 +46,20 @@ import {
   type ChoiceDisplayMap,
 } from '@/features/synchronization/services/offlineExamRepository';
 import { ExamProgressStore } from '@/features/examinations/services/examProgressStore';
+import { ExamSubmissionStore } from '@/features/examinations/services/examSubmissionStore';
+import {
+  claimExamNavigation,
+  completePracticeLobbyNavigation,
+  isWaitingForPracticeLobbyFocus,
+  releaseExamNavigation,
+} from '@/features/examinations/services/studentStartTransition';
 import {
   examineeRedesignLayout,
   useExamineeRedesignTheme,
 } from '@/shared/theme/examineeRedesign';
 import { ExamineeRedesignChrome } from '@/features/examinations/components/ExamineeRedesignChrome';
 import { usePeerAutoReconnect } from '@/features/monitoring/hooks/usePeerAutoReconnect';
-import { PracticeModeChip } from '@/features/practice/components/PracticeModeChip';
+import { TryExaminationCallout } from '@/features/practice/components/TryExaminationCallout';
 import type { PracticeApplicant } from '@/features/practice/practiceTypes';
 import { usePracticeStore } from '@/features/practice/practiceStore';
 import { usePracticeTutorialTarget } from '@/features/practice/components/PracticeTutorialProvider';
@@ -65,9 +73,12 @@ type LobbyState = 'DASHBOARD' | 'STARTING' | 'FINISHING_DOWNLOAD' | 'ERROR';
 
 function useLobbyController() {
   const router = useRouter();
+  const isFocused = useIsFocused();
   const [guidedAccess] = useGuidedAccessStatus();
   const scannedSessionId = useStudentStore((s) => s.scannedSessionId);
   const verifiedStudent = useStudentStore((s) => s.verifiedStudent);
+  const examSessionId = useExamStore((s) => s.sessionId);
+  const examSubmittedAt = useExamStore((s) => s.submittedAt);
   const storedSnapshot = useLobbyStore((s) => s.snapshot);
   const setSnapshot = useLobbyStore((s) => s.setSnapshot);
   const setQuestions = useExamStore((s) => s.setQuestions);
@@ -90,6 +101,11 @@ function useLobbyController() {
   const [clockOffsetMs, setClockOffsetMs] = useState(0);
   const [clockOffsetReady, setClockOffsetReady] = useState(false);
   const [liveStartSignal, setLiveStartSignal] = useState(false);
+  const [startTick, setStartTick] = useState(0);
+  const hasSubmittedInMemory = Boolean(
+    scannedSessionId && examSessionId === scannedSessionId && examSubmittedAt,
+  );
+  const [hasSubmitted, setHasSubmitted] = useState(hasSubmittedInMemory);
 
   const hasEntered = useRef(false);
   const downloading = useRef(false);
@@ -97,6 +113,45 @@ function useLobbyController() {
   const ackedReceived = useRef(false);
   const isRemovedRef = useRef(false);
   const leavingLobby = useRef(false);
+  const hasSubmittedRef = useRef(hasSubmittedInMemory);
+  const loggedStartSignalRef = useRef<string | null>(null);
+  const lastGateTraceAtRef = useRef(0);
+
+  const markSubmitted = useCallback(() => {
+    hasSubmittedRef.current = true;
+    hasEntered.current = true;
+    entering.current = false;
+    setHasSubmitted(true);
+    setLiveStartSignal(false);
+  }, []);
+
+  useEffect(() => {
+    hasSubmittedRef.current = hasSubmittedInMemory;
+    setHasSubmitted(hasSubmittedInMemory);
+  }, [hasSubmittedInMemory]);
+
+  useEffect(() => {
+    let active = true;
+    void ExamSubmissionStore.load()
+      .then((submission) => {
+        if (
+          active &&
+          submission?.status === 'confirmed' &&
+          submission.destination === 'proctor_peer' &&
+          submission.sessionId === scannedSessionId
+        ) {
+          markSubmitted();
+        }
+      })
+      .catch((error) => {
+        console.warn('[LOBBY] Could not inspect the confirmed submission:', {
+          errorName: error instanceof Error ? error.name : 'StorageError',
+        });
+      });
+    return () => {
+      active = false;
+    };
+  }, [scannedSessionId, markSubmitted]);
 
   // Zustand stores are process memory only. Hydrate the durable participation
   // marker before route guards run, otherwise a cold restart briefly appears
@@ -138,7 +193,7 @@ function useLobbyController() {
 
   // Room details come from the join snapshot. Do not poll GET /lobby — that path
   // fails on expo-http-server and starves the start signal.
-  const lobbyQuery = useLobby(scannedSessionId ?? undefined, undefined, false);
+  const lobbyQuery = useLobby(scannedSessionId ?? undefined, undefined, isFocused);
 
   const isStale = Date.now() - lastPulseAt > 15000 || !pulseOk;
 
@@ -197,6 +252,10 @@ function useLobbyController() {
   }, [scannedSessionId]);
 
   const handleAutoReconnected = useCallback(async (pulse: Awaited<ReturnType<typeof LobbyRepository.sendHeartbeat>>) => {
+    if (pulse.submissionConfirmed || pulse.myStatus === 'finished') {
+      markSubmitted();
+      return;
+    }
     if (pulse.approvalStatus) setApprovalStatus(pulse.approvalStatus);
     setPulseOk(true);
     setLastPulseAt(Date.now());
@@ -204,11 +263,11 @@ function useLobbyController() {
     const parsed = parseStartPulse(pulse);
     if (parsed && pulse.ok && (pulse.approvalStatus ?? 'approved') === 'approved' && pulse.myStatus !== 'disconnected') {
       setLiveStartSignal(true);
-      const scheduledStart = parsed.startAt ?? parsed.startedAt;
-      if (scheduledStart) {
-        setStartAt(scheduledStart);
-        setCountdownStartAt(scheduledStart, parsed.serverTime);
-        const serverTimeMs = parsed.serverTime ? Date.parse(parsed.serverTime) : Number.NaN;
+      const startSignal = resolveStartSignal(parsed);
+      if (startSignal) {
+        setStartAt(startSignal.startAt);
+        setCountdownStartAt(startSignal.startAt, startSignal.serverTime);
+        const serverTimeMs = startSignal.serverTime ? Date.parse(startSignal.serverTime) : Number.NaN;
         if (Number.isFinite(serverTimeMs)) {
           setClockOffsetMs(serverTimeMs - Date.now());
           setClockOffsetReady(true);
@@ -216,10 +275,10 @@ function useLobbyController() {
       }
       await applyLiveStatus(parsed.roomStatus, parsed.startSeq);
     }
-  }, [applyLiveStatus, setCountdownStartAt]);
+  }, [applyLiveStatus, markSubmitted, setCountdownStartAt]);
 
   const { networkBanner } = usePeerAutoReconnect({
-    enabled: Boolean(scannedSessionId),
+    enabled: Boolean(scannedSessionId) && isFocused && !hasSubmitted,
     onReconnected: handleAutoReconnected,
     onAdmissionDeclined: async () => {
       if (isRemovedRef.current) return;
@@ -260,15 +319,33 @@ function useLobbyController() {
   }, []);
 
   // One in-flight start poll. Heartbeat also keeps the proctor last-seen alive.
-  useEffect(() => {
+  useFocusEffect(useCallback(() => {
     let cancelled = false;
     let inFlight = false;
 
+    leavingLobby.current = false;
+    usePracticeStore.getState().setPracticeMode(false);
+    if (scannedSessionId) {
+      completePracticeLobbyNavigation(scannedSessionId);
+    }
+
     const checkSignal = async () => {
-      if (inFlight || cancelled || leavingLobby.current || hasEntered.current || isRemovedRef.current) return;
+      if (
+        inFlight ||
+        cancelled ||
+        leavingLobby.current ||
+        hasEntered.current ||
+        hasSubmittedRef.current ||
+        isRemovedRef.current ||
+        (scannedSessionId != null && isWaitingForPracticeLobbyFocus(scannedSessionId))
+      ) return;
       inFlight = true;
       try {
         let beat = await LobbyRepository.sendHeartbeat();
+        if (beat.submissionConfirmed || beat.myStatus === 'finished') {
+          markSubmitted();
+          return;
+        }
         if (beat.approvalStatus) setApprovalStatus(beat.approvalStatus);
 
         if (
@@ -404,6 +481,9 @@ function useLobbyController() {
               roomStatus: global.roomStatus,
               authorityStatus: global.authorityStatus,
               startSeq: global.startSeq,
+              startedAt: global.startedAt,
+              startAt: global.startAt,
+              serverTime: global.serverTime,
             };
             pulse = parseStartPulse(beat);
           }
@@ -423,11 +503,12 @@ function useLobbyController() {
             return;
           }
           setLiveStartSignal(true);
-          const scheduledStart = pulse.startAt ?? pulse.startedAt;
-          if (scheduledStart) {
-            setStartAt(scheduledStart);
-            setCountdownStartAt(scheduledStart, pulse.serverTime);
-            const serverTimeMs = pulse.serverTime ? Date.parse(pulse.serverTime) : Number.NaN;
+          const startSignal = resolveStartSignal(pulse);
+          const scheduledStart = startSignal?.startAt;
+          if (startSignal) {
+            setStartAt(startSignal.startAt);
+            setCountdownStartAt(startSignal.startAt, startSignal.serverTime);
+            const serverTimeMs = startSignal.serverTime ? Date.parse(startSignal.serverTime) : Number.NaN;
             if (Number.isFinite(serverTimeMs)) {
               setClockOffsetMs(serverTimeMs - Date.now());
               setClockOffsetReady(true);
@@ -436,6 +517,17 @@ function useLobbyController() {
           const next = await applyLiveStatus(pulse.roomStatus, pulse.startSeq);
           if (next === 'ACTIVE') {
             console.log('[STUDENT] ACTIVE Received');
+            const traceKey = scheduledStart ?? 'ACTIVE';
+            if (loggedStartSignalRef.current !== traceKey) {
+              loggedStartSignalRef.current = traceKey;
+              console.log('[TRACE]', {
+                ts: new Date().toISOString(),
+                event: 'start-signal-received',
+                studentId: String(verifiedStudent?.id ?? verifiedStudent?.studentId ?? scannedSessionId ?? 'unknown'),
+                startAt: scheduledStart ?? null,
+                serverTime: pulse.serverTime ?? null,
+              });
+            }
             if (!ackedReceived.current) {
               ackedReceived.current = true;
               void LobbyRepository.acknowledgeStart('received');
@@ -470,10 +562,10 @@ function useLobbyController() {
       cancelled = true;
       clearInterval(id);
     };
-  }, [applyLiveStatus, router, setCountdownStartAt]);
+  }, [applyLiveStatus, markSubmitted, router, scannedSessionId, setCountdownStartAt]));
 
   const enterExamination = useCallback(async () => {
-    if (hasEntered.current || entering.current || !scannedSessionId) return;
+    if (hasSubmittedRef.current || hasEntered.current || entering.current || !scannedSessionId) return;
     if (approvalStatus !== 'approved') return;
     if (!liveStartSignal || !pulseOk || Date.now() - lastPulseAt > 15000) return;
     if (guidedAccess !== 'enabled') return;
@@ -488,10 +580,13 @@ function useLobbyController() {
       return;
     }
 
+    if (!claimExamNavigation(scannedSessionId, hasSubmittedRef.current)) return;
     entering.current = true;
     hasEntered.current = true;
     setState('STARTING');
     try {
+      usePracticeStore.getState().resetPractice();
+      useExamStartCountdownStore.getState().clear();
       console.log('[STUDENT] Loading Exam Module');
       const canonicalQuestions = await ExamPreloader.getPreloadedQuestions();
       if (!canonicalQuestions?.length) {
@@ -588,6 +683,13 @@ function useLobbyController() {
         serverTime: new Date(Date.now() + clockOffsetMs).toISOString(),
       });
       await ExamLifecycle.apply('ACTIVE', { sessionId: scannedSessionId });
+      console.log('[TRACE]', {
+        ts: new Date().toISOString(),
+        event: 'navigating-to-exam',
+        studentId: String(verifiedStudent?.id ?? verifiedStudent?.studentId ?? scannedSessionId ?? 'unknown'),
+        startedAt: authoritativeStartedAt,
+        deadline: authoritativeDeadline ?? null,
+      });
       router.replace('/(student)/exam');
     } catch (err) {
       console.error('[STUDENT] Examination entry failed:', {
@@ -595,6 +697,7 @@ function useLobbyController() {
       });
       hasEntered.current = false;
       entering.current = false;
+      releaseExamNavigation(scannedSessionId);
       setState(progress.moduleReady ? 'DASHBOARD' : 'FINISHING_DOWNLOAD');
       Alert.alert(
         'Could not open examination',
@@ -625,30 +728,69 @@ function useLobbyController() {
   ]);
 
   useEffect(() => {
+    const effectiveStartAt = startAt ?? lobbyData?.session?.startAt ?? lobbyData?.session?.startedAt ?? null;
+    if (!effectiveStartAt || !clockOffsetReady || authority !== 'ACTIVE' || hasEntered.current) return;
+    const delayMs = Date.parse(effectiveStartAt) - (Date.now() + clockOffsetMs);
+    if (delayMs <= 0) return;
+    const timer = setTimeout(() => {
+      setStartTick((t) => t + 1);
+    }, delayMs + 20);
+    return () => clearTimeout(timer);
+  }, [startAt, lobbyData?.session?.startAt, lobbyData?.session?.startedAt, clockOffsetReady, clockOffsetMs, authority]);
+
+  const startSequenceActive = useExamStartCountdownStore((s) => s.startSequenceActive);
+
+  useEffect(() => {
+    if (!isFocused || hasSubmittedRef.current || startSequenceActive) return;
     if (authority === 'ENDED') {
       setState('ERROR');
       setError('Examination Ended');
       return;
     }
-    if (approvalStatus !== 'approved') {
-      return;
-    }
-    if (
-      !shouldNavigateToExam({
+    const effectiveStartAt = startAt ?? lobbyData?.session?.startAt ?? lobbyData?.session?.startedAt;
+    const pulseAgeMs = Date.now() - lastPulseAt;
+    const connected = liveStartSignal && pulseOk && pulseAgeMs <= 15000;
+    const readyToNavigate =
+      approvalStatus === 'approved' &&
+      guidedAccess === 'enabled' &&
+      shouldNavigateToExam({
         authority,
         moduleReady: progress.moduleReady,
         hashVerified: progress.hashVerified,
         percent: progress.percent,
         alreadyEntered: hasEntered.current,
-        connected: liveStartSignal && pulseOk && Date.now() - lastPulseAt <= 15000,
-        startAt: startAt ?? lobbyData?.session?.startAt ?? lobbyData?.session?.startedAt,
+        connected,
+        startAt: effectiveStartAt,
         clockOffsetMs,
         clockOffsetReady,
-      })
-    ) {
+      });
+
+    if (!readyToNavigate) {
+      if ((authority === 'ACTIVE' || liveStartSignal) && !hasEntered.current) {
+        const nowMs = Date.now();
+        if (nowMs - lastGateTraceAtRef.current >= 1000) {
+          lastGateTraceAtRef.current = nowMs;
+          console.log('[TRACE]', {
+            ts: new Date(nowMs).toISOString(),
+            event: 'enter-exam-blocked',
+            studentId: String(verifiedStudent?.id ?? verifiedStudent?.studentId ?? scannedSessionId ?? 'unknown'),
+            approvalStatus,
+            pulseOk,
+            lastPulseAgeMs: pulseAgeMs,
+            liveStartSignal,
+            authority,
+            clockOffsetReady,
+            guidedAccess,
+            preloadPercent: progress.percent,
+            moduleReady: progress.moduleReady,
+            hashVerified: progress.hashVerified,
+          });
+        }
+      }
+      if (approvalStatus !== 'approved') return;
       const waitingForScheduledStart = Boolean(
-        (startAt ?? lobbyData?.session?.startAt ?? lobbyData?.session?.startedAt) &&
-        !clockOffsetReady || Date.parse(startAt ?? lobbyData?.session?.startAt ?? lobbyData?.session?.startedAt ?? '') > Date.now() + clockOffsetMs,
+        effectiveStartAt &&
+        (!clockOffsetReady || Date.parse(effectiveStartAt) > Date.now() + clockOffsetMs),
       );
       if (authority === 'ACTIVE' && !hasEntered.current && !waitingForScheduledStart) {
         setState('FINISHING_DOWNLOAD');
@@ -657,15 +799,19 @@ function useLobbyController() {
       return;
     }
     void enterExamination();
-  }, [authority, approvalStatus, progress.moduleReady, progress.hashVerified, progress.percent, enterExamination, guidedAccess, liveStartSignal, startAt, lobbyData?.session?.startAt, lobbyData?.session?.startedAt, clockOffsetMs, clockOffsetReady, pulseOk, lastPulseAt]);
+  }, [authority, approvalStatus, progress.moduleReady, progress.hashVerified, progress.percent, enterExamination, guidedAccess, liveStartSignal, startAt, lobbyData?.session?.startAt, lobbyData?.session?.startedAt, clockOffsetMs, clockOffsetReady, pulseOk, lastPulseAt, isFocused, startTick, startSequenceActive, verifiedStudent?.id, verifiedStudent?.studentId, scannedSessionId]);
 
   // Registration is completed on Confirm after agreement and successful pinning.
   useEffect(() => {
     if (hydratedSessionId !== String(scannedSessionId ?? '')) return;
-    if (!scannedSessionId || !verifiedStudent || (!storedSnapshot && !durableParticipation)) {
+    if (
+      !scannedSessionId ||
+      !verifiedStudent ||
+      (!storedSnapshot && !durableParticipation && !hasSubmitted)
+    ) {
       router.replace('/(student)/confirmation' as any);
     }
-  }, [scannedSessionId, verifiedStudent, storedSnapshot, durableParticipation, hydratedSessionId, router]);
+  }, [scannedSessionId, verifiedStudent, storedSnapshot, durableParticipation, hasSubmitted, hydratedSessionId, router]);
 
   return {
     state,
@@ -682,13 +828,13 @@ function useLobbyController() {
     pulseOk,
     approvalStatus,
     networkBanner,
+    hasSubmitted,
     stopLobbyHeartbeat: () => { leavingLobby.current = true; },
     resumeLobbyHeartbeat: () => { leavingLobby.current = false; },
   };
 }
 
 export default function StudentLobbyScreen() {
-  useKeepAwake();
   const tokens = useExamProcess();
   const { isDark } = useThemeTokens();
   const router = useRouter();
@@ -1265,52 +1411,62 @@ export function LobbyRedesign({
     approvalStatus,
     lastSeen,
     networkBanner,
+    hasSubmitted,
   } = controller;
-  const proctorReconnecting = controller.lobbyQuery.isError || isStale || !pulseOk;
+  const proctorReconnecting = !hasSubmitted && (controller.lobbyQuery.isError || isStale || !pulseOk);
   const examReady = Boolean(progress.moduleReady && progress.hashVerified && progress.percent >= 100);
   const isTerminal = authority === 'ENDED';
   const isDeclined = approvalStatus === 'declined';
-  const showWhileWaiting = !isTerminal && !isDeclined;
+  const showWhileWaiting = !hasSubmitted && !isTerminal && !isDeclined;
   const router = useRouter();
   const resetPractice = usePracticeStore((state) => state.resetPractice);
   const countdownStartAt = useExamStartCountdownStore((state) => state.startAt);
 
-  let statusTitle = 'Please wait for the proctor to start';
+  let statusTitle = hasSubmitted ? 'Submitted' : 'Please wait for the proctor to start';
   let statusBody =
-    'The exam begins automatically. Your answers stay saved on this phone, and it reconnects on its own if the Wi-Fi drops.\n\nThe test opens automatically after the pack is verified and the proctor starts.';
+    hasSubmitted
+      ? 'Your examination submission was acknowledged by the proctor. You do not need to take any further action.'
+      : 'The exam begins automatically. Your answers stay saved on this phone, and it reconnects on its own if the Wi-Fi drops.\n\nThe test opens automatically after the pack is verified and the proctor starts.';
 
-  if (isTerminal) {
+  if (!hasSubmitted && isTerminal) {
     statusTitle = 'Examination Ended';
     statusBody = controller.error || 'This examination has ended. Tap Return Home to leave.';
-  } else if (proctorReconnecting) {
+  } else if (!hasSubmitted && proctorReconnecting) {
     statusTitle = 'Waiting for Proctor Connection';
     statusBody =
       'Your identity, answers, and examination progress remain saved on this phone. Reconnecting automatically over the exam Wi-Fi.';
-  } else if (packDownloadError) {
+  } else if (!hasSubmitted && packDownloadError) {
     statusTitle = 'Examination pack unavailable';
     statusBody = packDownloadError;
-  } else if (isDeclined) {
+  } else if (!hasSubmitted && isDeclined) {
     statusTitle = 'Admission Declined';
     statusBody = 'The proctor declined your request. You can request again while the lobby is open and the exam has not started.';
-  } else if (approvalStatus !== 'approved') {
+  } else if (!hasSubmitted && approvalStatus !== 'approved') {
     statusTitle = 'Waiting for Proctor Approval';
     statusBody = 'Your request was sent. You will be admitted automatically after the proctor approves it.';
-  } else if (controller.state === 'STARTING' || authority === 'ACTIVE') {
+  } else if (!hasSubmitted && (controller.state === 'STARTING' || authority === 'ACTIVE')) {
     statusTitle = 'Entry Authorized!';
     statusBody = 'Launching examination browser. Please hold on.';
-  } else if (controller.state === 'FINISHING_DOWNLOAD') {
+  } else if (!hasSubmitted && controller.state === 'FINISHING_DOWNLOAD') {
     statusTitle = 'Finishing Download...';
     statusBody = `The proctor has started the exam. Completing download at ${Math.round(progress.percent)}%.`;
   }
 
-  const connectionLabel = isTerminal
-    ? 'Examination ended'
+  const connectionLabel = hasSubmitted
+    ? 'Submission acknowledged'
+    : isTerminal
+      ? 'Examination ended'
     : isDeclined
       ? 'Admission declined'
       : proctorReconnecting
         ? 'Proctor reconnecting'
         : 'Proctor connected';
-  const connectionColor = isTerminal || isDeclined || proctorReconnecting ? theme.warningBorder : theme.successText;
+  const connectionColor =
+    isTerminal || isDeclined
+      ? theme.error
+      : proctorReconnecting
+        ? theme.orange
+        : theme.successText;
   const connectionBackground = isTerminal || isDeclined || proctorReconnecting
     ? theme.warningBackground
     : theme.successBackground;
@@ -1321,7 +1477,7 @@ export function LobbyRedesign({
       step={3}
       title="Waiting Room"
       stepLabel="Step 4 of 6 · Lobby"
-      footer={
+      footer={hasSubmitted ? null : (
         <View style={redesignStyles.footer}>
           <Pressable
             accessibilityRole="button"
@@ -1332,9 +1488,8 @@ export function LobbyRedesign({
             <Text style={[redesignStyles.secondaryButtonText, { color: theme.text }]}>Leave Waiting Room</Text>
           </Pressable>
         </View>
-      }
+      )}
     >
-      {practiceMode ? <PracticeModeChip /> : null}
       <View
         style={[
           redesignStyles.connectionChip,
@@ -1345,7 +1500,7 @@ export function LobbyRedesign({
         <Text style={[redesignStyles.connectionText, { color: connectionColor }]}>{connectionLabel}</Text>
       </View>
 
-      {networkBanner ? (
+      {!hasSubmitted && networkBanner ? (
         <View
           accessibilityRole="alert"
           style={[redesignStyles.networkBanner, { backgroundColor: theme.warningBackground, borderColor: theme.warningBorder }]}
@@ -1382,8 +1537,16 @@ export function LobbyRedesign({
         style={[
           redesignStyles.statusCard,
           {
-            backgroundColor: isTerminal || isDeclined || packDownloadError ? theme.card : theme.warningBackground,
-            borderColor: isTerminal || isDeclined || packDownloadError ? theme.cardBorder : theme.warningBorder,
+            backgroundColor: hasSubmitted
+              ? theme.successBackground
+              : isTerminal || isDeclined || packDownloadError
+                ? theme.card
+                : theme.warningBackground,
+            borderColor: hasSubmitted
+              ? theme.successText
+              : isTerminal || isDeclined || packDownloadError
+                ? theme.cardBorder
+                : theme.warningBorder,
           },
         ]}
       >
@@ -1452,23 +1615,25 @@ export function LobbyRedesign({
         <View style={[redesignStyles.card, { backgroundColor: theme.card, borderColor: theme.cardBorder }]}>
           <Text style={[redesignStyles.cardTitle, { color: theme.text }]}>While you wait</Text>
           <LobbyWaitRow text="Keep this screen open" theme={theme} />
-          <LobbyWaitRow text="Passing score is 75%" theme={theme} />
+          <LobbyWaitRow text="Passing score follows the school's grading policy" theme={theme} />
           <LobbyWaitRow text="Put away other devices" theme={theme} />
-          {!practiceMode && authority !== 'ACTIVE' && !countdownStartAt ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Try Examination"
-              onPress={() => {
-                resetPractice();
-                usePracticeStore.getState().setReturnRoute('/(student)/lobby');
-                usePracticeStore.getState().setTutorialIndex(PRACTICE_QUESTION_TUTORIAL_START_INDEX);
-                router.push('/practice/exam' as any);
-              }}
-              style={[redesignStyles.practiceButton, { backgroundColor: '#C62828', borderColor: '#9F1D1D' }]}
-            >
-              <Text style={[redesignStyles.practiceButtonTitle, { color: '#FFFFFF' }]}>Try Examination</Text>
-              <Text style={[redesignStyles.practiceButtonHint, { color: '#FFFFFF' }]}>Practice how to use the exam while you wait</Text>
-            </Pressable>
+          {!hasSubmitted && !practiceMode && authority !== 'ACTIVE' && !countdownStartAt ? (
+            <>
+              <TryExaminationCallout message="First time? Tap below to try examination!" />
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Try Examination"
+                onPress={() => {
+                  resetPractice();
+                  usePracticeStore.getState().setReturnRoute('/(student)/lobby');
+                  usePracticeStore.getState().setTutorialIndex(PRACTICE_QUESTION_TUTORIAL_START_INDEX);
+                  router.push('/practice/exam' as any);
+                }}
+                style={[redesignStyles.tryExaminationButton, { backgroundColor: theme.primary }]}
+              >
+                <Text style={[redesignStyles.tryExaminationButtonText, { color: theme.white }]}>Try Examination</Text>
+              </Pressable>
+            </>
           ) : null}
         </View>
       ) : null}
@@ -1476,18 +1641,20 @@ export function LobbyRedesign({
       <View style={[redesignStyles.networkRow, { backgroundColor: theme.card, borderColor: theme.cardBorder }]}>
         <View style={[redesignStyles.networkDot, { backgroundColor: proctorReconnecting ? theme.error : theme.successText }]} />
         <Text style={[redesignStyles.networkText, { color: theme.secondaryText }]}>
-          {proctorReconnecting
+          {hasSubmitted
+            ? 'SUBMISSION ACKNOWLEDGED'
+            : proctorReconnecting
             ? 'PROCTOR RECONNECTING · SAVED PROGRESS PRESERVED'
             : `LOCAL LINK ACTIVE · PULSE ${new Date(lastSeen).toLocaleTimeString()}`}
         </Text>
-        <Pressable
+        {!hasSubmitted ? <Pressable
           accessibilityRole="button"
           accessibilityLabel="Refresh lobby status"
           onPress={() => void controller.lobbyQuery.refetch()}
           style={redesignStyles.refreshButton}
         >
           <RefreshCw size={16} color={theme.primary} />
-        </Pressable>
+        </Pressable> : null}
       </View>
     </ExamineeRedesignChrome>
   );
@@ -1536,7 +1703,7 @@ export function PracticeWaitingRoom({ applicant }: { applicant: PracticeApplican
   const tutorialIndex = usePracticeStore((state) => state.tutorialIndex);
   const tutorialActive = usePracticeStore((state) => state.tutorialActive);
   useEffect(() => {
-    if (tutorialActive && tutorialIndex === 3) return;
+    if (tutorialActive && tutorialIndex === 4) return;
     const timer = setTimeout(() => router.replace('/practice/exam' as any), 1800);
     return () => clearTimeout(timer);
   }, [router, tutorialIndex, tutorialActive]);
@@ -1637,12 +1804,14 @@ const redesignStyles = StyleSheet.create({
   },
   detailsCard: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     justifyContent: 'space-between',
-    gap: 10,
+    gap: 12,
   },
   infoItem: {
-    flex: 1,
-    minWidth: 0,
+    flexGrow: 1,
+    flexShrink: 1,
+    minWidth: 90,
     gap: 4,
   },
   infoLabel: {
@@ -1784,24 +1953,18 @@ const redesignStyles = StyleSheet.create({
   footer: {
     paddingTop: 14,
   },
-  practiceButton: {
-    minHeight: 66,
-    borderWidth: 1.5,
-    borderRadius: 14,
-    paddingHorizontal: 14,
-    paddingVertical: 10,
+  tryExaminationButton: {
+    minHeight: examineeRedesignLayout.buttonHeight,
+    borderRadius: examineeRedesignLayout.buttonRadius,
+    alignItems: 'center',
     justifyContent: 'center',
-    gap: 3,
-    marginTop: 4,
+    paddingHorizontal: 16,
+    paddingVertical: 10,
   },
-  practiceButtonTitle: {
+  tryExaminationButtonText: {
     fontSize: 16,
-    fontFamily: 'Poppins_700Bold',
-  },
-  practiceButtonHint: {
-    fontSize: 13,
-    lineHeight: 18,
-    fontFamily: 'Poppins_400Regular',
+    fontFamily: 'Poppins_600SemiBold',
+    textAlign: 'center',
   },
   secondaryButton: {
     minHeight: examineeRedesignLayout.buttonHeight,
@@ -1809,9 +1972,11 @@ const redesignStyles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     paddingHorizontal: 16,
+    paddingVertical: 10,
   },
   secondaryButtonText: {
     fontSize: 18,
     fontFamily: 'Poppins_700Bold',
+    textAlign: 'center',
   },
 });

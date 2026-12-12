@@ -14,6 +14,8 @@ import {
   releaseProctorLogoutFlagAfter,
   runSingleFlightProctorLogout,
   runProctorLogoutFlow,
+  runProctorLogoutPhases,
+  resetProctorNavigationToLogin,
   setProctorStartupDestination,
   withProctorLogoutTimeout,
 } from '../../features/authentication/services/proctorSessionBootstrap';
@@ -89,7 +91,7 @@ describe('Proctor Mobile Login Validation and Credential Handling', () => {
       () => events.push('warning'),
     );
 
-    assert.deepEqual(events, ['navigate', 'warning']);
+    assert.deepEqual(events, ['navigate']);
   });
 
   it('releases the logout flag after a failed or timed out operation', async () => {
@@ -124,7 +126,7 @@ describe('Proctor Mobile Login Validation and Credential Handling', () => {
     assert.equal(invocationCount, 2);
   });
 
-  it('runs concurrent logout flow once and navigates to the public landing once', async () => {
+  it('runs concurrent logout flow once and navigates to Login once', async () => {
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {
       release = resolve;
@@ -156,7 +158,7 @@ describe('Proctor Mobile Login Validation and Credential Handling', () => {
     assert.deepEqual(warnings, []);
   });
 
-  it('navigates to landing before reporting a real cleanup failure', async () => {
+  it('navigates to Login without showing a cleanup warning after local sign-out', async () => {
     let sessionCleared = false;
     const events: string[] = [];
 
@@ -171,7 +173,152 @@ describe('Proctor Mobile Login Validation and Credential Handling', () => {
       () => events.push('warning'),
     );
 
-    assert.deepEqual(events, ['navigate', 'warning']);
+    assert.deepEqual(events, ['navigate']);
+  });
+
+  it('navigates after auth clears without waiting for room and server teardown', async () => {
+    let release!: () => void;
+    let sessionCleared = false;
+    const events: string[] = [];
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+
+    const flow = runProctorLogoutFlow(
+      async (onSessionCleared) => {
+        sessionCleared = true;
+        onSessionCleared();
+        await gate;
+        events.push('teardown finished');
+      },
+      () => sessionCleared,
+      () => events.push('navigate'),
+      () => events.push('warning'),
+    );
+    await Promise.resolve();
+    assert.deepEqual(events, ['navigate']);
+    release();
+    await flow;
+    assert.deepEqual(events, ['navigate', 'teardown finished']);
+  });
+
+  it('runs room-close, server-stop, room-clear, and auth-clear phases in order after leaving a room', async () => {
+    const events: string[] = [];
+    const failures = await runProctorLogoutPhases({
+      stopServices: [
+        { label: 'close left room', run: async () => { events.push('close room'); } },
+        { label: 'stop peer server', run: async () => { events.push('stop server'); } },
+      ],
+      clearRoomState: [
+        { label: 'clear persisted room', run: async () => { events.push('clear room'); } },
+      ],
+      clearSession: [
+        { label: 'clear auth', run: async () => { events.push('clear auth'); } },
+      ],
+    }, () => undefined);
+
+    assert.deepEqual(failures, []);
+    assert.deepEqual(events, ['close room', 'stop server', 'clear room', 'clear auth']);
+  });
+
+  it('ends and closes a running room before stopping the peer server during logout', async () => {
+    const events: string[] = [];
+    await runProctorLogoutPhases({
+      stopServices: [
+        { label: 'end exam', run: async () => { events.push('auto-submit'); } },
+        { label: 'close room', run: async () => { events.push('close room'); } },
+        { label: 'stop server', run: async () => { events.push('stop server'); } },
+      ],
+      clearRoomState: [{ label: 'clear lobby', run: async () => { events.push('clear lobby'); } }],
+      clearSession: [{ label: 'clear auth', run: async () => { events.push('clear auth'); } }],
+    }, () => undefined);
+
+    assert.deepEqual(events, ['auto-submit', 'close room', 'stop server', 'clear lobby', 'clear auth']);
+  });
+
+  it('handles logout when no room was ever opened and repeated stop calls are safe', async () => {
+    let stopCalls = 0;
+    const phases = {
+      stopServices: [{ label: 'stop unused peer server', run: async () => { stopCalls += 1; } }],
+      clearRoomState: [{ label: 'clear empty room state', run: async () => undefined }],
+      clearSession: [{ label: 'clear auth', run: async () => undefined }],
+    } as const;
+    await runProctorLogoutPhases(phases, () => undefined);
+    await runProctorLogoutPhases(phases, () => undefined);
+    assert.equal(stopCalls, 2);
+  });
+
+  it('continues to navigation when server teardown throws', async () => {
+    let sessionCleared = false;
+    const events: string[] = [];
+    const failures = await runProctorLogoutPhases({
+      stopServices: [{ label: 'stop peer server', run: async () => { throw new Error('native stop failed'); } }],
+      clearRoomState: [{ label: 'clear room state', run: async () => { events.push('clear room'); } }],
+      clearSession: [{ label: 'clear auth', run: async () => { sessionCleared = true; events.push('clear auth'); } }],
+    }, () => undefined);
+
+    await runProctorLogoutFlow(
+      async (onSessionCleared) => { onSessionCleared(); throw failures[0]?.error; },
+      () => sessionCleared,
+      () => events.push('navigate'),
+      () => events.push('warning'),
+    );
+
+    assert.deepEqual(events, ['clear room', 'clear auth', 'navigate']);
+  });
+
+  it('resets navigation to Login with only the public landing beneath it', () => {
+    let state: unknown;
+    let fallbackCalled = false;
+    resetProctorNavigationToLogin(
+      { resetRoot: (next) => { state = next; } },
+      () => { fallbackCalled = true; },
+    );
+
+    assert.deepEqual(state, {
+      index: 1,
+      routes: [
+        { name: 'index', params: { stay: '1', from: 'logout' } },
+        { name: '(proctor)', state: { index: 0, routes: [{ name: 'login' }] } },
+      ],
+    });
+    assert.equal(fallbackCalled, false);
+  });
+
+  it('wraps navigation reset inside __root when Expo Router root state uses __root', () => {
+    let state: unknown;
+    let fallbackCalled = false;
+    resetProctorNavigationToLogin(
+      {
+        getRootState: () => ({ routes: [{ name: '__root' }] } as any),
+        resetRoot: (next) => { state = next; },
+      },
+      () => { fallbackCalled = true; },
+    );
+
+    assert.deepEqual(state, {
+      index: 0,
+      routes: [
+        {
+          name: '__root',
+          state: {
+            index: 1,
+            routes: [
+              { name: 'index', params: { stay: '1', from: 'logout' } },
+              { name: '(proctor)', state: { index: 0, routes: [{ name: 'login' }] } },
+            ],
+          },
+        },
+      ],
+    });
+    assert.equal(fallbackCalled, false);
+  });
+
+  it('falls back to Login if root reset throws', () => {
+    let fallbackCalled = false;
+    resetProctorNavigationToLogin(
+      { resetRoot: () => { throw new Error('navigation not ready'); } },
+      () => { fallbackCalled = true; },
+    );
+    assert.equal(fallbackCalled, true);
   });
 
   it('does not show a warning when concurrent logout callers share a successful flow', async () => {

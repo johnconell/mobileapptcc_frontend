@@ -17,6 +17,7 @@ import {
   resolveViolationLimit,
 } from '@/shared/utils/violationLimit';
 import { useLobbyStore } from '@/features/lobby/stores/lobbyStore';
+import { logDiagnostic } from '@/features/examinations/utils/examDiagnostics';
 import {
   readEncryptedFile,
   StorageFileNotFoundError,
@@ -26,9 +27,22 @@ import {
 const INCIDENT_FILE = `${FileSystem.documentDirectory ?? ''}metcc-security-incidents.enc`;
 const INCIDENT_WEB_KEY = 'tcc.security.incidents.enc';
 const LEGACY_INCIDENT_KEY = 'tcc.exam.guidedAccessIncidents';
-const VIOLATION_COUNT_CACHE_KEY = 'tcc.security.violation-counts.v1';
+const VIOLATION_COUNT_CACHE_KEY = 'tcc.security.violation-counts.v2';
 const MAX_LOCAL_INCIDENTS = 1000;
-const COUNTED_VIOLATION_TYPES = new Set(['UNPINNED', 'EXIT_EXAMINATION']);
+const COUNTED_VIOLATION_TYPES = new Set(['UNPINNED']);
+const ALLOWED_INCIDENT_TYPES = new Set([
+  'UNPINNED',
+  'EXIT_EXAMINATION',
+  'APP_BACKGROUND',
+  'SCREEN_OFF',
+  'SCREEN_ON',
+  'SCREENSHOT_ATTEMPT',
+  'SCREEN_RECORDING_ATTEMPT',
+  'APP_SWITCH',
+  'WIFI_DISCONNECT',
+  'MULTI_WINDOW',
+  'ANOMALY',
+]);
 
 type StoredIncident = SecurityViolation & {
   attemptRef?: string | null;
@@ -46,8 +60,21 @@ type ViolationCountCache = Record<string, number>;
 
 let violationCountCacheWrite: Promise<void> = Promise.resolve();
 
+export function isOfficialViolationType(type: unknown): boolean {
+  return COUNTED_VIOLATION_TYPES.has(String(type ?? '').trim().toUpperCase());
+}
+
 function isCountableIncident(incident: Pick<StoredIncident, 'type'>): boolean {
-  return COUNTED_VIOLATION_TYPES.has(incident.type as string);
+  return isOfficialViolationType(incident.type);
+}
+
+function clampOfficialViolationCount(count: unknown, maxLimit?: number): number {
+  const normalized = Math.max(0, Number.isFinite(Number(count)) ? Math.floor(Number(count)) : 0);
+  return maxLimit != null ? Math.min(clampViolationLimit(maxLimit), normalized) : normalized;
+}
+
+function isAllowedIncident(incident: Pick<StoredIncident, 'type'>): boolean {
+  return ALLOWED_INCIDENT_TYPES.has(String(incident.type ?? '').trim().toUpperCase());
 }
 
 function violationCountCacheId(sessionId: string, studentId: string): string {
@@ -60,7 +87,8 @@ async function readViolationCountCache(): Promise<ViolationCountCache> {
     const raw = await appStorage.getItem(VIOLATION_COUNT_CACHE_KEY);
     const parsed = raw ? JSON.parse(raw) as Record<string, unknown> : {};
     return Object.fromEntries(
-      Object.entries(parsed).filter(([, value]) => Number.isInteger(value) && Number(value) >= 0),
+      Object.entries(parsed).filter(([, value]) => Number.isInteger(value) && Number(value) >= 0)
+        .map(([id, value]) => [id, clampOfficialViolationCount(value)]),
     ) as ViolationCountCache;
   } catch {
     return {};
@@ -82,7 +110,10 @@ async function rememberViolationCountFloor(
     } catch {
       cache = {};
     }
-    savedCount = Math.max(Number(cache[id]) || 0, Math.max(0, Math.floor(count)));
+    savedCount = Math.max(
+      clampOfficialViolationCount(cache[id]),
+      clampOfficialViolationCount(count),
+    );
     await appStorage.setItem(
       VIOLATION_COUNT_CACHE_KEY,
       JSON.stringify({ ...cache, [id]: savedCount }),
@@ -167,12 +198,15 @@ async function deliverPendingIncidents(): Promise<void> {
   if (activeFlush) return activeFlush;
   activeFlush = (async () => {
     const token = await appStorage.getItem(STORAGE_KEYS.participationToken);
-    if (!token) return;
+    if (!token) {
+      logDiagnostic('EXAM-VIOLATION-SYNC', { status: 'deferred', reason: 'missing-participation-token' });
+      return;
+    }
 
-    // Discard non-counting incident types queued by older app versions.
+    // Discard unknown legacy incident types while preserving official and monitoring incidents.
     const queuedIncidents = await loadIncidents();
-    if (queuedIncidents.some((incident) => !isCountableIncident(incident))) {
-      await updateIncidents((incidents) => incidents.filter(isCountableIncident));
+    if (queuedIncidents.some((incident) => !isAllowedIncident(incident))) {
+      await updateIncidents((incidents) => incidents.filter(isAllowedIncident));
     }
 
     while (true) {
@@ -192,7 +226,15 @@ async function deliverPendingIncidents(): Promise<void> {
       };
       let acknowledgement: IncidentAcknowledgement;
       try {
-        if (await PeerExamClient.isActive()) {
+        const useLanPeer = await PeerExamClient.isActive();
+        logDiagnostic('EXAM-VIOLATION-SYNC', {
+          status: 'sending',
+          id: incident.id,
+          sessionId: incident.sessionId,
+          type: incident.type,
+          transport: useLanPeer ? 'lan-peer' : 'api',
+        });
+        if (useLanPeer) {
           acknowledgement = await PeerExamClient.request<IncidentAcknowledgement>('/violation', {
             method: 'POST',
             body: payload,
@@ -215,7 +257,33 @@ async function deliverPendingIncidents(): Promise<void> {
           await updateIncidents(() => []).catch(() => undefined);
           return;
         }
+        const status = Number((error as any)?.status ?? (error as any)?.statusCode);
+        if (status === 422 && !isCountableIncident(incident)) {
+          // Monitoring-only logs never affect the official count. If the
+          // server cannot accept this log type, retire it locally so it can
+          // never block an official UNPINNED violation queued behind it.
+          logDiagnostic('EXAM-VIOLATION-SYNC', {
+            status: 'monitoring-log-rejected',
+            id: incident.id,
+            sessionId: incident.sessionId,
+            type: incident.type,
+          });
+          await updateIncidents((incidents) =>
+            incidents.map((item) =>
+              item.id === incident.id
+                ? { ...item, serverAcknowledgedAt: new Date().toISOString() }
+                : item,
+            ),
+          );
+          continue;
+        }
         console.warn('[SECURITY INCIDENT] Delivery deferred; incident remains queued.', error);
+        logDiagnostic('EXAM-VIOLATION-SYNC', {
+          status: 'queued',
+          id: incident.id,
+          sessionId: incident.sessionId,
+          error: error instanceof Error ? error.message : String(error),
+        });
         return;
       }
 
@@ -224,6 +292,11 @@ async function deliverPendingIncidents(): Promise<void> {
         acknowledgement?.data?.acknowledged === true;
       if (!acknowledged) {
         console.warn('[SECURITY INCIDENT] Server did not acknowledge incident delivery.');
+        logDiagnostic('EXAM-VIOLATION-SYNC', {
+          status: 'unacknowledged',
+          id: incident.id,
+          sessionId: incident.sessionId,
+        });
         return;
       }
 
@@ -247,6 +320,11 @@ async function deliverPendingIncidents(): Promise<void> {
             : item,
         ),
       );
+      logDiagnostic('EXAM-VIOLATION-SYNC', {
+        status: 'acknowledged',
+        id: incident.id,
+        sessionId: incident.sessionId,
+      });
     }
   })().finally(() => {
     activeFlush = null;
@@ -269,11 +347,13 @@ export const SecurityRepository = {
 
   async getViolationCount(sessionId: string, studentId: string): Promise<number> {
     const incidents = await this.getViolations(sessionId);
-    const localCount = incidents.filter((item) => item.studentId === studentId).length;
+    const localCount = clampOfficialViolationCount(
+      incidents.filter((item) => item.studentId === studentId).length,
+    );
     const cachedCount = Number(
       (await readViolationCountCache())[violationCountCacheId(sessionId, studentId)] ?? 0,
     );
-    return Math.max(localCount, Number.isInteger(cachedCount) ? cachedCount : 0);
+    return clampOfficialViolationCount(Math.max(localCount, Number.isInteger(cachedCount) ? cachedCount : 0));
   },
 
   async syncViolationCount(
@@ -292,8 +372,10 @@ export const SecurityRepository = {
     }
     const storedCount = await rememberViolationCountFloor(sessionId, studentId, serverCount);
     const incidents = await this.getViolations(sessionId);
-    const localCount = incidents.filter((item) => item.studentId === studentId).length;
-    return Math.max(localCount, storedCount);
+    const localCount = clampOfficialViolationCount(
+      incidents.filter((item) => item.studentId === studentId).length,
+    );
+    return clampOfficialViolationCount(Math.max(localCount, storedCount));
   },
 
   async recordViolation(input: {
@@ -302,16 +384,23 @@ export const SecurityRepository = {
     studentName: string;
     type: SecurityViolationType;
     message: string;
+    /** Stable ID for one physical event (UUID). Replays are never counted twice. */
+    eventId?: string | null;
   }): Promise<{
     violation: SecurityViolation;
     violationCount: number;
     maxViolations: number;
     terminated: boolean;
+    duplicate?: boolean;
   }> {
     const maxViolations = await this.getMaxViolations();
     const context = await eventContext();
+    const eventId = typeof input.eventId === 'string' &&
+      /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(input.eventId)
+      ? input.eventId
+      : null;
     const violation: StoredIncident = {
-      id: Crypto.randomUUID(),
+      id: eventId ?? Crypto.randomUUID(),
       sessionId: input.sessionId,
       studentId: input.studentId,
       studentName: input.studentName,
@@ -323,21 +412,50 @@ export const SecurityRepository = {
       deviceId: context.deviceId,
     };
     const operation = violationRecordWrite.then(async () => {
+      if (eventId) {
+        await incidentWrite;
+        const existing = (await loadIncidents()).find((item) => item.id === eventId);
+        if (existing) {
+          // The same unpinning event was already recorded (e.g. app restart
+          // or retry). Never add a second violation for it.
+          const violationCount = await this.getViolationCount(input.sessionId, input.studentId);
+          logDiagnostic('EXAM-VIOLATION-RECORDED', {
+            status: 'duplicate-event-ignored',
+            id: existing.id,
+            sessionId: existing.sessionId,
+            type: existing.type,
+          });
+          void deliverPendingIncidents().catch(() => undefined);
+          return { violation: existing, violationCount, maxViolations, terminated: false, duplicate: true };
+        }
+      }
       // Compute the optimistic count before delivery can update the cached
-      // server count. Otherwise the acknowledgement for this same event would
-      // be mistaken for a previous count and incremented twice.
+      // server count. Only official violations (UNPINNED) increment the count.
       const countBefore = await this.getViolationCount(input.sessionId, input.studentId);
       const saved = await updateIncidents((incidents) => [...incidents, violation]);
+      logDiagnostic('EXAM-VIOLATION-RECORDED', {
+        status: 'saved-locally',
+        id: violation.id,
+        sessionId: violation.sessionId,
+        studentId: violation.studentId,
+        type: violation.type,
+        occurredAt: violation.createdAt,
+      });
       const localCount = saved.filter(
         (item) =>
           isCountableIncident(item) &&
           item.sessionId === input.sessionId &&
           item.studentId === input.studentId,
       ).length;
-      const violationCount = Math.max(localCount, countBefore + 1);
-      await rememberViolationCountFloor(input.sessionId, input.studentId, violationCount).catch((error) =>
-        console.warn('[SECURITY INCIDENT] Could not persist the violation count floor.', error),
-      );
+      const isCounted = isCountableIncident(violation);
+      const violationCount = isCounted
+        ? clampOfficialViolationCount(Math.max(localCount, countBefore + 1))
+        : clampOfficialViolationCount(Math.max(localCount, countBefore));
+      if (isCounted) {
+        await rememberViolationCountFloor(input.sessionId, input.studentId, violationCount).catch((error) =>
+          console.warn('[SECURITY INCIDENT] Could not persist the violation count floor.', error),
+        );
+      }
       void deliverPendingIncidents().catch((error) =>
         console.error('[SECURITY INCIDENT] Could not deliver queued incidents.', error),
       );

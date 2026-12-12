@@ -10,8 +10,8 @@ export const APPLICANT_EXAM_TUTORIAL_STEPS: readonly PracticeTutorialStep[] = [
   },
   {
     target: 'live-tutorial-continue',
-    title: 'Continue to the examination',
-    body: 'Click Agree & Continue to enter the examination lobby.',
+    title: 'Continue your exam setup',
+    body: 'Click Agree & Continue to enter the passkey step.',
     action: true,
     advanceOnRouteChange: true,
   },

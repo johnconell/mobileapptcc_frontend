@@ -3,6 +3,7 @@ import { describe, it } from 'node:test';
 import {
   deriveExamSlotStatus,
   extractNumericScheduleId,
+  isProctorEntryLocked,
   matchOpenedRoom,
   summarizeScheduleStatus,
 } from './examScheduleStatus';
@@ -52,6 +53,15 @@ describe('exam schedule status', () => {
     assert.equal(deriveExamSlotStatus({ openedStatus: 'lobby_open' }), 'open');
     assert.equal(deriveExamSlotStatus({ openedStatus: 'in_progress' }), 'in_progress');
     assert.equal(deriveExamSlotStatus({ openedStatus: 'ended' }), 'ended');
+  });
+
+  it('locks proctor entry after a room is opened or the batch is completed', () => {
+    assert.equal(isProctorEntryLocked({ roomStatus: 'lobby_open' }), true);
+    assert.equal(isProctorEntryLocked({ roomStatus: 'in_progress' }), true);
+    assert.equal(isProctorEntryLocked({ roomStatus: 'ended' }), true);
+    assert.equal(isProctorEntryLocked({ historyStatus: 'completed' }), true);
+    assert.equal(isProctorEntryLocked({ scheduleStatus: 'completed' }), true);
+    assert.equal(isProctorEntryLocked({ roomStatus: null, historyStatus: 'missed' }), false);
   });
 
   it('does not treat a date-grouped schedule key as a numeric id', () => {

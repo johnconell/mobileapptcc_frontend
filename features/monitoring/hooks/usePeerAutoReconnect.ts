@@ -20,6 +20,8 @@ import {
   type PeerNetworkSnapshot,
   type PeerRecoveryTrigger,
 } from '@/features/monitoring/services/peerAutoReconnectPolicy';
+import { isExpectedBackground } from '@/features/examinations/services/expectedBackground';
+import { releaseKioskForProctorLoss } from '@/features/examinations/services/examSessionRestrictions';
 
 type UsePeerAutoReconnectOptions = {
   enabled: boolean;
@@ -118,7 +120,7 @@ export function usePeerAutoReconnect({
   }, []);
 
   const attemptRejoin = useCallback(async () => {
-    if (!activeRef.current) return;
+    if (!activeRef.current || isExpectedBackground()) return;
     if (inFlightRef.current) {
       pendingImmediateRef.current = true;
       clearRetry();
@@ -301,6 +303,7 @@ export function usePeerAutoReconnect({
         lastNetworkRef.current = next;
         if (!previous || isSamePeerNetworkSnapshot(previous, next)) {
           if (next.type !== 'wifi' || next.isConnected !== true) {
+            void releaseKioskForProctorLoss('network_offline');
             setRecoveryState(true);
             setNetworkBanner(EXAM_WIFI_RECONNECT_MESSAGE);
             scheduleRetry();
@@ -311,14 +314,19 @@ export function usePeerAutoReconnect({
 
       lastNetworkRef.current = next;
       if (next.type !== 'wifi' || next.isConnected !== true) {
+        void releaseKioskForProctorLoss('network_offline');
         setRecoveryState(true);
         setNetworkBanner(EXAM_WIFI_RECONNECT_MESSAGE);
         scheduleRetry();
         return;
       }
 
+      const networkChanged = shouldRecoverForNetworkChange(previous, next);
+      if (networkChanged) {
+        void releaseKioskForProctorLoss('network_changed');
+      }
       if (
-        shouldRecoverForNetworkChange(previous, next) ||
+        networkChanged ||
         recoveryPendingRef.current ||
         reconnectingRef.current
       ) {
@@ -336,11 +344,27 @@ export function usePeerAutoReconnect({
     });
 
     const appStateSubscription = AppState.addEventListener('change', (state) => {
-      if (!cancelled && state === 'active') requestRecovery('foreground');
+      if (cancelled) return;
+      if (state === 'active') {
+        if (recoveryPendingRef.current || reconnectingRef.current) {
+          requestRecovery('foreground');
+          return;
+        }
+        void PeerExamClient.isActive()
+          .then(async (peerActive) => {
+            if (cancelled || !peerActive) return;
+            const reachable = await PeerExamClient.ping().catch(() => false);
+            if (!cancelled && !reachable) {
+              requestRecovery('foreground');
+            }
+          })
+          .catch(() => undefined);
+      }
     });
     const peerUnsubscribe = PeerExamClient.subscribeConnection((event) => {
       if (cancelled) return;
       if (event === 'drop') {
+        void releaseKioskForProctorLoss('peer_transport_failure');
         setRecoveryState(true);
         setNetworkBanner('Connection lost. Connect to the proctor’s Wi-Fi.');
         requestRecovery('peer_drop');

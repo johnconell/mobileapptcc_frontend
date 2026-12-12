@@ -26,15 +26,26 @@ import {
 } from 'lucide-react-native';
 import { useHardwareBack } from '@/shared/hooks/useHardwareBack';
 import { useAppTheme } from '@/shared/hooks/useAppTheme';
+import { useProctorStore } from '@/features/proctors/stores/proctorStore';
 import { OfflineStore, RESULTS_CHANGED_EVENT, type OfflinePack, type OfflineQueuedResult } from '@/features/synchronization/services/offlineStore';
 import { getPassingPercentage } from '@/features/examinations/utils/grading';
 import {
+  getCachedCloudResults,
+  syncProctorCloudResults,
+  type ProctorCloudResultsSnapshot,
+} from '@/features/results/services/proctorCloudResults';
+import {
+  answeredItemsCount,
   buildResultsByDay,
   formatDayLabel,
   formatTimeRange,
   localTodayKey,
+  mergeProctorResults,
+  packHasAnswerKeys,
   passingRate,
   passingRateTone,
+  studentHasNumericScore,
+  studentPassStatus,
   studentPercentage,
   type OpenedRoom,
   type ResultsDay,
@@ -45,32 +56,47 @@ type ResultsLoadedData = {
   pack: OfflinePack | null;
   results: OfflineQueuedResult[];
   openedRooms: Record<string, OpenedRoom>;
+  cloudSnapshot: ProctorCloudResultsSnapshot | null;
 };
 
 type StudentFilter = 'all' | 'passed' | 'failed';
 
-function slotCounts(slot: ResultsSlot, passMark: number) {
-  const passed = slot.students.filter((student) => studentPercentage(student) >= passMark).length;
-  return { examinees: slot.students.length, passed, failed: slot.students.length - passed };
+function slotCounts(slot: ResultsSlot, passMark: number, hasAnswerKeys: boolean) {
+  let graded = 0;
+  let passed = 0;
+  let failed = 0;
+  for (const student of slot.students) {
+    const status = studentPassStatus(student, passMark, hasAnswerKeys);
+    if (status === 'passed') {
+      graded += 1;
+      passed += 1;
+    } else if (status === 'failed') {
+      graded += 1;
+      failed += 1;
+    }
+  }
+  return { examinees: slot.students.length, graded, passed, failed };
 }
 
-function dayCounts(day: ResultsDay, passMark: number) {
+function dayCounts(day: ResultsDay, passMark: number, hasAnswerKeys: boolean) {
   return day.slots.reduce(
     (total, slot) => {
-      const counts = slotCounts(slot, passMark);
+      const counts = slotCounts(slot, passMark, hasAnswerKeys);
       total.examinees += counts.examinees;
+      total.graded += counts.graded;
       total.passed += counts.passed;
       total.failed += counts.failed;
       return total;
     },
-    { examinees: 0, passed: 0, failed: 0 },
+    { examinees: 0, graded: 0, passed: 0, failed: 0 },
   );
 }
 
-function averageScore(slot: ResultsSlot): number {
-  if (!slot.students.length) return 0;
-  const total = slot.students.reduce((sum, student) => sum + studentPercentage(student), 0);
-  return Math.round(total / slot.students.length);
+function averageScore(slot: ResultsSlot, hasAnswerKeys: boolean): number | null {
+  const scored = slot.students.filter((student) => studentHasNumericScore(student, hasAnswerKeys));
+  if (!scored.length) return null;
+  const total = scored.reduce((sum, student) => sum + studentPercentage(student), 0);
+  return Math.round(total / scored.length);
 }
 
 function formatExamSet(value?: string | null): string {
@@ -81,44 +107,85 @@ function formatExamSet(value?: string | null): string {
 export default function ResultsByDayScreen() {
   const insets = useSafeAreaInsets();
   const { colors, isDark, setThemeMode } = useAppTheme();
+  const profile = useProctorStore((state) => state.profile);
+  const proctorId = useMemo(() => {
+    const parsed = Number(profile?.id);
+    return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
+  }, [profile?.id]);
+  const canFetchCloud = Boolean(
+    proctorId &&
+      profile?.token &&
+      !profile.token.startsWith('offline-local-') &&
+      !profile.offlineSession,
+  );
   const [data, setData] = useState<ResultsLoadedData>({
     pack: null,
     results: [],
     openedRooms: {},
+    cloudSnapshot: null,
   });
   const [refreshing, setRefreshing] = useState(false);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [retryAttempt, setRetryAttempt] = useState(0);
   const loadedRef = useRef(false);
+  const requestIdRef = useRef(0);
   const [expandedDays, setExpandedDays] = useState<Record<string, boolean>>({});
   const [selectedSlotId, setSelectedSlotId] = useState<string | null>(null);
   const [studentSearch, setStudentSearch] = useState('');
   const [studentFilter, setStudentFilter] = useState<StudentFilter>('all');
   const scrollRef = useRef<ScrollView>(null);
 
+  // Reset in-memory results when the signed-in proctor account changes.
+  useEffect(() => {
+    loadedRef.current = false;
+    setSelectedSlotId(null);
+    setData({ pack: null, results: [], openedRooms: {}, cloudSnapshot: null });
+  }, [proctorId]);
+
   const loadData = useCallback(async () => {
+    const requestId = ++requestIdRef.current;
     if (!loadedRef.current) setLoading(true);
     setLoadError(null);
     setRefreshing(true);
     try {
-      const [pack, results, openedRooms] = await Promise.all([
+      const [pack, results, openedRooms, cachedCloud] = await Promise.all([
         OfflineStore.getPack(),
         OfflineStore.getResults(),
         OfflineStore.getOpenedRooms(),
+        proctorId ? getCachedCloudResults(proctorId) : Promise.resolve(null),
       ]);
-      setData({ pack, results, openedRooms });
+      if (requestId !== requestIdRef.current) return;
+      setData({ pack, results, openedRooms, cloudSnapshot: cachedCloud });
       loadedRef.current = true;
+      setLoading(false);
+
+      if (canFetchCloud && proctorId) {
+        const offlineMode = await OfflineStore.isOfflineMode().catch(() => false);
+        if (!offlineMode && requestId === requestIdRef.current) {
+          const { snapshot } = await syncProctorCloudResults({
+            proctorId,
+            pack,
+            passMark: getPassingPercentage(pack),
+          });
+          if (requestId === requestIdRef.current && snapshot) {
+            setData((current) => ({ ...current, cloudSnapshot: snapshot }));
+          }
+        }
+      }
     } catch (error) {
+      if (requestId !== requestIdRef.current) return;
       console.error('Failed to load examination results:', {
         errorName: error instanceof Error ? error.name : 'UnknownError',
       });
       setLoadError('Unable to load examination results. Retry when the local data store is available.');
     } finally {
-      setRefreshing(false);
-      setLoading(false);
+      if (requestId === requestIdRef.current) {
+        setRefreshing(false);
+        setLoading(false);
+      }
     }
-  }, []);
+  }, [canFetchCloud, proctorId]);
 
   useFocusEffect(
     useCallback(() => {
@@ -140,11 +207,23 @@ export default function ResultsByDayScreen() {
     scrollRef.current?.scrollTo({ y: 0, animated: false });
   }, [selectedSlotId]);
 
+  const merged = useMemo(
+    () =>
+      mergeProctorResults({
+        proctorId,
+        pack: data.pack,
+        localResults: data.results,
+        localOpenedRooms: data.openedRooms,
+        cloudSnapshot: data.cloudSnapshot,
+      }),
+    [proctorId, data],
+  );
   const days = useMemo(
-    () => buildResultsByDay(data.pack, data.results, data.openedRooms),
-    [data],
+    () => buildResultsByDay(data.pack, merged.results, merged.openedRooms, merged.schedules),
+    [data.pack, merged],
   );
   const passMark = getPassingPercentage(data.pack);
+  const hasAnswerKeys = useMemo(() => packHasAnswerKeys(data.pack), [data.pack]);
   const todayKey = localTodayKey();
   const selectedSlot = useMemo(
     () => days.flatMap((day) => day.slots).find((slot) => slot.id === selectedSlotId) ?? null,
@@ -162,16 +241,18 @@ export default function ResultsByDayScreen() {
     () =>
       days.reduce(
         (total, day) => {
-          const counts = dayCounts(day, passMark);
+          const counts = dayCounts(day, passMark, hasAnswerKeys);
           total.examinees += counts.examinees;
+          total.graded += counts.graded;
           total.passed += counts.passed;
           total.failed += counts.failed;
           return total;
         },
-        { examinees: 0, passed: 0, failed: 0 },
+        { examinees: 0, graded: 0, passed: 0, failed: 0 },
       ),
-    [days, passMark],
+    [days, passMark, hasAnswerKeys],
   );
+  const hasAnyGraded = hasAnswerKeys || totalCounts.graded > 0;
 
   const handleOpenSlot = (slot: ResultsSlot) => {
     setStudentSearch('');
@@ -245,6 +326,7 @@ export default function ResultsByDayScreen() {
             <DetailContent
               slot={selectedSlot}
               passMark={passMark}
+              hasAnswerKeys={hasAnswerKeys}
               search={studentSearch}
               filter={studentFilter}
               onSearchChange={setStudentSearch}
@@ -286,13 +368,17 @@ export default function ResultsByDayScreen() {
             {days.length > 0 ? (
               <>
                 <View style={[styles.overallCard, { backgroundColor: colors.accent }]}>
-                  <Text style={[styles.overallLabel, { color: onAccent }]}>Overall passing rate</Text>
+                  <Text style={[styles.overallLabel, { color: onAccent }]}>
+                    {hasAnyGraded ? 'Overall passing rate' : 'Examination results summary'}
+                  </Text>
                   <View style={styles.overallRateRow}>
                     <Text style={[styles.overallRate, { color: onAccent }]}>
-                      {passingRate(totalCounts.passed, totalCounts.examinees)}%
+                      {hasAnyGraded ? `${passingRate(totalCounts.passed, totalCounts.graded)}%` : '—'}
                     </Text>
                     <Text style={[styles.overallPassed, { color: onAccent }]}>
-                      {totalCounts.passed} of {totalCounts.examinees} examinees passed
+                      {hasAnyGraded
+                        ? `${totalCounts.passed} of ${totalCounts.graded} graded examinees passed`
+                        : 'Scores are graded by the admin after sync'}
                     </Text>
                   </View>
                   <View style={[styles.progressTrack, styles.overallTrack]}>
@@ -300,7 +386,7 @@ export default function ResultsByDayScreen() {
                       style={[
                         styles.progressFill,
                         {
-                          width: `${passingRate(totalCounts.passed, totalCounts.examinees)}%`,
+                          width: `${hasAnyGraded ? passingRate(totalCounts.passed, totalCounts.graded) : 0}%`,
                           backgroundColor: onAccent,
                         },
                       ]}
@@ -309,8 +395,8 @@ export default function ResultsByDayScreen() {
                   <View style={styles.overallCounts}>
                     {[
                       ['Examinees', totalCounts.examinees],
-                      ['Passed', totalCounts.passed],
-                      ['Failed', totalCounts.failed],
+                      ['Passed', hasAnyGraded ? totalCounts.passed : '—'],
+                      ['Failed', hasAnyGraded ? totalCounts.failed : '—'],
                     ].map(([label, count]) => (
                       <View key={String(label)} style={[styles.overallCountBox, { backgroundColor: isDark ? 'rgba(0,0,0,0.18)' : 'rgba(0,0,0,0.2)' }]}>
                         <Text style={[styles.overallCount, { color: onAccent }]}>{count}</Text>
@@ -323,8 +409,9 @@ export default function ResultsByDayScreen() {
                   const key = day.dateKey ?? 'unknown-date';
                   const today = day.dateKey === todayKey;
                   const expanded = expandedDays[key] ?? today;
-                  const counts = dayCounts(day, passMark);
-                  const rate = passingRate(counts.passed, counts.examinees);
+                  const counts = dayCounts(day, passMark, hasAnswerKeys);
+                  const dayHasGraded = hasAnswerKeys || counts.graded > 0;
+                  const rate = passingRate(counts.passed, counts.graded);
                   return (
                     <View
                       key={key}
@@ -361,8 +448,17 @@ export default function ResultsByDayScreen() {
                           </Text>
                         </View>
                         <View style={styles.dayRate}>
-                          <Text style={[styles.dayRateValue, { color: rateColor(rate, colors) }]}>{rate}%</Text>
-                          <Text style={[styles.dayRateLabel, { color: colors.textMuted }]}>passing</Text>
+                          <Text
+                            style={[
+                              styles.dayRateValue,
+                              { color: dayHasGraded ? rateColor(rate, colors) : colors.textSecondary },
+                            ]}
+                          >
+                            {dayHasGraded ? `${rate}%` : '—'}
+                          </Text>
+                          <Text style={[styles.dayRateLabel, { color: colors.textMuted }]}>
+                            {dayHasGraded ? 'passing' : 'admin'}
+                          </Text>
                         </View>
                         <ChevronDown
                           size={20}
@@ -377,6 +473,7 @@ export default function ResultsByDayScreen() {
                               key={slot.id}
                               slot={slot}
                               passMark={passMark}
+                              hasAnswerKeys={hasAnswerKeys}
                               colors={colors}
                               onPress={() => handleOpenSlot(slot)}
                             />
@@ -406,16 +503,19 @@ function rateColor(
 function SlotRow({
   slot,
   passMark,
+  hasAnswerKeys,
   colors,
   onPress,
 }: {
   slot: ResultsSlot;
   passMark: number;
+  hasAnswerKeys: boolean;
   colors: ReturnType<typeof useAppTheme>['colors'];
   onPress: () => void;
 }) {
-  const counts = slotCounts(slot, passMark);
-  const rate = passingRate(counts.passed, counts.examinees);
+  const counts = slotCounts(slot, passMark, hasAnswerKeys);
+  const slotHasGraded = hasAnswerKeys || counts.graded > 0;
+  const rate = passingRate(counts.passed, counts.graded);
   const synced = slot.students.every((student) => student.synced);
   return (
     <Pressable
@@ -428,12 +528,28 @@ function SlotRow({
           {formatTimeRange(slot.startTime, slot.endTime)}
         </Text>
         <Text style={[styles.slotMeta, { color: colors.textSecondary }]} numberOfLines={1}>
-          {slot.roomName} · {counts.passed} of {counts.examinees} passed
+          {slotHasGraded
+            ? `${slot.roomName} · ${counts.passed} of ${counts.graded} passed`
+            : `${slot.roomName} · ${counts.examinees} examinees`}
         </Text>
       </View>
       <View style={styles.slotStatus}>
-        <View style={[styles.ratePill, { backgroundColor: rateBg(rate, colors), borderColor: rateColor(rate, colors) }]}>
-          <Text style={[styles.ratePillText, { color: rateColor(rate, colors) }]}>{rate}% passing</Text>
+        <View
+          style={[
+            styles.ratePill,
+            slotHasGraded
+              ? { backgroundColor: rateBg(rate, colors), borderColor: rateColor(rate, colors) }
+              : { backgroundColor: colors.cardMuted, borderColor: colors.cardBorder },
+          ]}
+        >
+          <Text
+            style={[
+              styles.ratePillText,
+              { color: slotHasGraded ? rateColor(rate, colors) : colors.textSecondary },
+            ]}
+          >
+            {slotHasGraded ? `${rate}% passing` : 'Graded on Admin'}
+          </Text>
         </View>
         <Text style={[styles.syncLabel, { color: synced ? colors.textSecondary : colors.accentGold }]} numberOfLines={1}>
           {synced ? 'Synced' : 'Not synced'}
@@ -447,6 +563,7 @@ function SlotRow({
 function DetailContent({
   slot,
   passMark,
+  hasAnswerKeys,
   search,
   filter,
   onSearchChange,
@@ -458,6 +575,7 @@ function DetailContent({
 }: {
   slot: ResultsSlot;
   passMark: number;
+  hasAnswerKeys: boolean;
   search: string;
   filter: StudentFilter;
   onSearchChange: (value: string) => void;
@@ -467,30 +585,37 @@ function DetailContent({
   isDark: boolean;
   onAccent: string;
 }) {
-  const counts = slotCounts(slot, passMark);
-  const rate = passingRate(counts.passed, counts.examinees);
+  const counts = slotCounts(slot, passMark, hasAnswerKeys);
+  const slotHasGraded = hasAnswerKeys || counts.graded > 0;
+  const rate = passingRate(counts.passed, counts.graded);
   const synced = slot.students.every((student) => student.synced);
   const normalizedSearch = search.trim().toLowerCase();
   const students = slot.students.map((result) => {
     const applicant = applicantByCode.get(result.applicant_code.toUpperCase());
+    const hasNumericScore = studentHasNumericScore(result, hasAnswerKeys);
     const score = studentPercentage(result);
+    const passStatus = studentPassStatus(result, passMark, hasAnswerKeys);
+    const answered = answeredItemsCount(result);
     return {
       result,
+      hasNumericScore,
       score,
-      passed: score >= passMark,
+      answered,
+      passStatus,
+      passed: passStatus === 'passed',
       name: result.applicant_name || applicant?.name || result.applicant_code,
-      course: applicant?.course_applied || 'General Admission',
+      course: result.course_applied || applicant?.course_applied || 'General Admission',
     };
   });
   const visibleStudents = students.filter((student) => {
-    if (filter === 'passed' && !student.passed) return false;
-    if (filter === 'failed' && student.passed) return false;
+    if (slotHasGraded && filter === 'passed' && student.passStatus !== 'passed') return false;
+    if (slotHasGraded && filter === 'failed' && student.passStatus !== 'failed') return false;
     if (!normalizedSearch) return true;
     return [student.name, student.result.applicant_code, student.course]
       .some((value) => value.toLowerCase().includes(normalizedSearch));
   });
   const onHero = isDark ? '#13161B' : '#FFFFFF';
-  const average = averageScore(slot);
+  const average = averageScore(slot, hasAnswerKeys);
 
   return (
     <>
@@ -502,7 +627,9 @@ function DetailContent({
             </Text>
           </View>
           <View style={[styles.statusTag, { backgroundColor: isDark ? 'rgba(0,0,0,0.12)' : 'rgba(0,0,0,0.18)' }]}>
-            <Text style={[styles.statusTagText, { color: onHero }]}>Pass mark {passMark}%</Text>
+            <Text style={[styles.statusTagText, { color: onHero }]}>
+              {slotHasGraded ? `Pass mark ${passMark}%` : 'Admin graded'}
+            </Text>
           </View>
         </View>
         <Text style={[styles.heroTime, { color: onHero }]} numberOfLines={1}>
@@ -512,9 +639,9 @@ function DetailContent({
         <View style={[styles.heroStats, { backgroundColor: isDark ? 'rgba(0,0,0,0.16)' : 'rgba(0,0,0,0.2)' }]}>
           {[
             ['Examinees', counts.examinees],
-            ['Passed', counts.passed],
-            ['Failed', counts.failed],
-            ['Average', `${average}%`],
+            ['Passed', slotHasGraded ? counts.passed : '—'],
+            ['Failed', slotHasGraded ? counts.failed : '—'],
+            ['Average', average !== null ? `${average}%` : '—'],
           ].map(([label, value], index) => (
             <View
               key={String(label)}
@@ -530,11 +657,15 @@ function DetailContent({
         </View>
         <View style={styles.passingProgress}>
           <View style={styles.passingProgressHeader}>
-            <Text style={[styles.passingProgressLabel, { color: onHero }]}>Passing rate</Text>
-            <Text style={[styles.passingProgressValue, { color: onHero }]}>{rate}%</Text>
+            <Text style={[styles.passingProgressLabel, { color: onHero }]}>
+              {slotHasGraded ? 'Passing rate' : 'Scores graded by admin after sync'}
+            </Text>
+            <Text style={[styles.passingProgressValue, { color: onHero }]}>
+              {slotHasGraded ? `${rate}%` : '—'}
+            </Text>
           </View>
           <View style={[styles.progressTrack, { backgroundColor: 'rgba(255,255,255,0.25)' }]}>
-            <View style={[styles.progressFill, { width: `${rate}%`, backgroundColor: onHero }]} />
+            <View style={[styles.progressFill, { width: `${slotHasGraded ? rate : 0}%`, backgroundColor: onHero }]} />
           </View>
         </View>
       </View>
@@ -587,34 +718,36 @@ function DetailContent({
         ) : null}
       </View>
 
-      <View style={styles.chipRow}>
-        {([
-          ['all', `All (${counts.examinees})`],
-          ['passed', `Passed (${counts.passed})`],
-          ['failed', `Failed (${counts.failed})`],
-        ] as const).map(([key, label]) => {
-          const active = filter === key;
-          return (
-            <Pressable
-              key={key}
-              accessibilityRole="button"
-              accessibilityState={{ selected: active }}
-              style={[
-                styles.filterChip,
-                {
-                  backgroundColor: active ? colors.accent : colors.card,
-                  borderColor: active ? colors.accent : colors.cardBorder,
-                },
-              ]}
-              onPress={() => onFilterChange(key)}
-            >
-              <Text style={[styles.filterChipText, { color: active ? onAccent : colors.textSecondary }]}>
-                {label}
-              </Text>
-            </Pressable>
-          );
-        })}
-      </View>
+      {slotHasGraded ? (
+        <View style={styles.chipRow}>
+          {([
+            ['all', `All (${counts.examinees})`],
+            ['passed', `Passed (${counts.passed})`],
+            ['failed', `Failed (${counts.failed})`],
+          ] as const).map(([key, label]) => {
+            const active = filter === key;
+            return (
+              <Pressable
+                key={key}
+                accessibilityRole="button"
+                accessibilityState={{ selected: active }}
+                style={[
+                  styles.filterChip,
+                  {
+                    backgroundColor: active ? colors.accent : colors.card,
+                    borderColor: active ? colors.accent : colors.cardBorder,
+                  },
+                ]}
+                onPress={() => onFilterChange(key)}
+              >
+                <Text style={[styles.filterChipText, { color: active ? onAccent : colors.textSecondary }]}>
+                  {label}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+      ) : null}
 
       {visibleStudents.length === 0 ? (
         <View style={styles.noMatches}>
@@ -623,53 +756,99 @@ function DetailContent({
           </Text>
         </View>
       ) : (
-        visibleStudents.map((student) => (
-          <View
-            key={student.result.local_id}
-            style={[styles.studentRow, { backgroundColor: colors.card, borderColor: colors.cardBorder }]}
-          >
+        visibleStudents.map((student) => {
+          const isGraded = student.passStatus !== null;
+          const primaryLabel = student.hasNumericScore
+            ? `${student.score}%`
+            : student.passStatus === 'passed'
+              ? 'Passed'
+              : student.passStatus === 'failed'
+                ? 'Failed'
+                : student.result.synced
+                  ? 'Synced'
+                  : 'Pending';
+          const detailSubLabel = hasAnswerKeys
+            ? `${student.result.items_correct}/${student.result.items_total} correct`
+            : student.hasNumericScore
+              ? student.answered > 0 && student.result.items_total > 0
+                ? `${student.answered}/${student.result.items_total} answered · Graded`
+                : 'Graded on server'
+              : student.passStatus !== null
+                ? student.answered > 0 && student.result.items_total > 0
+                  ? `${student.answered}/${student.result.items_total} answered`
+                  : 'Synced · Graded on server'
+                : `${student.answered}/${student.result.items_total} answered`;
+          return (
             <View
-              style={[
-                styles.studentIcon,
-                { backgroundColor: student.passed ? colors.successMuted : colors.dangerMuted },
-              ]}
+              key={student.result.local_id}
+              style={[styles.studentRow, { backgroundColor: colors.card, borderColor: colors.cardBorder }]}
             >
-              {student.passed ? (
-                <CheckCircle2 size={20} color={colors.success} />
-              ) : (
-                <XCircle size={20} color={colors.danger} />
-              )}
-            </View>
-            <View style={styles.studentInfo}>
-              <Text style={[styles.studentName, { color: colors.textPrimary }]} numberOfLines={1}>
-                {student.name}
-              </Text>
-              <View style={styles.studentMetaRow}>
-                <Text style={[styles.studentMeta, { color: colors.textSecondary }]} numberOfLines={1}>
-                  {student.result.applicant_code} · {student.course}
-                </Text>
-                <View style={[styles.setTag, { backgroundColor: colors.cardMuted }]}>
-                  <Text style={[styles.setTagText, { color: colors.textSecondary }]} numberOfLines={1}>
-                  {formatExamSet(student.result.exam_set)}
-                  </Text>
-                </View>
-              </View>
-            </View>
-            <View style={styles.studentScore}>
-              <Text
+              <View
                 style={[
-                  styles.studentPercent,
-                  { color: student.passed ? colors.success : colors.danger },
+                  styles.studentIcon,
+                  {
+                    backgroundColor: isGraded
+                      ? student.passed
+                        ? colors.successMuted
+                        : colors.dangerMuted
+                      : student.result.synced
+                        ? colors.successMuted
+                        : colors.warningMuted,
+                  },
                 ]}
               >
-                {student.score}%
-              </Text>
-              <Text style={[styles.studentCorrect, { color: colors.textMuted }]} numberOfLines={1}>
-                {student.result.items_correct}/{student.result.items_total} correct
-              </Text>
+                {isGraded ? (
+                  student.passed ? (
+                    <CheckCircle2 size={20} color={colors.success} />
+                  ) : (
+                    <XCircle size={20} color={colors.danger} />
+                  )
+                ) : (
+                  <CheckCircle2 size={20} color={student.result.synced ? colors.success : colors.accentGold} />
+                )}
+              </View>
+              <View style={styles.studentInfo}>
+                <Text style={[styles.studentName, { color: colors.textPrimary }]} numberOfLines={1}>
+                  {student.name}
+                </Text>
+                <View style={styles.studentMetaRow}>
+                  <Text style={[styles.studentMeta, { color: colors.textSecondary }]} numberOfLines={1}>
+                    {student.result.applicant_code} · {student.course}
+                  </Text>
+                  <View style={[styles.setTag, { backgroundColor: colors.cardMuted }]}>
+                    <Text style={[styles.setTagText, { color: colors.textSecondary }]} numberOfLines={1}>
+                      {formatExamSet(student.result.exam_set)}
+                    </Text>
+                  </View>
+                </View>
+              </View>
+              <View style={styles.studentScore}>
+                <Text
+                  style={[
+                    styles.studentPercent,
+                    {
+                      color: isGraded
+                        ? student.passed
+                          ? colors.success
+                          : colors.danger
+                        : student.result.synced
+                          ? colors.success
+                          : colors.textSecondary,
+                    },
+                  ]}
+                >
+                  {primaryLabel}
+                </Text>
+                <Text style={[styles.studentCorrect, { color: colors.textMuted }]} numberOfLines={1}>
+                  {detailSubLabel}
+                  {(student.result.violation_count ?? 0) > 0
+                    ? ` · ${student.result.violation_count} violation${student.result.violation_count === 1 ? '' : 's'}`
+                    : ''}
+                </Text>
+              </View>
             </View>
-          </View>
-        ))
+          );
+        })
       )}
     </>
   );

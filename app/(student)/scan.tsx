@@ -15,12 +15,12 @@ import { CameraView, useCameraPermissions } from 'expo-camera';
 import { useForm, Controller } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
-import { X } from 'lucide-react-native';
 import { LobbyRepository } from '@/features/lobby/repositories/LobbyRepository';
 import { ScheduleRepository } from '@/features/schedules/repositories/ScheduleRepository';
 import { useStudentStore } from '@/features/applicants/stores/studentStore';
 import { useLobbyStore } from '@/features/lobby/stores/lobbyStore';
 import { ExamineeRedesignChrome } from '@/features/examinations/components/ExamineeRedesignChrome';
+import { GroupedCodeInput } from '@/features/examinations/components/GroupedCodeInput';
 import { PeerExamClient } from '@/features/examinations/services/peerExamClient';
 import { classifyPeerReconnectError } from '@/features/examinations/services/peerReconnectErrors';
 import {
@@ -114,7 +114,6 @@ export function JoinExaminationScreen({ practiceMode = false }: { practiceMode?:
   const [error, setError] = useState<string | null>(null);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [wifiConnected, setWifiConnected] = useState<boolean | null>(null);
-  const [roomCodeFocused, setRoomCodeFocused] = useState(false);
   const setScannedSession = useStudentStore((s) => s.setScannedSession);
   const skipScanTutorial = usePracticeTutorialTarget('tutorial-skip-scan');
   const replayPracticeTutorial = usePracticeStore((state) => state.replayTutorial);
@@ -231,7 +230,6 @@ export function JoinExaminationScreen({ practiceMode = false }: { practiceMode?:
     setValue('code', '', { shouldValidate: false, shouldDirty: true });
     clearErrors('code');
     setError(null);
-    setRoomCodeFocused(true);
     roomCodeInputRef.current?.focus();
     setTimeout(() => {
       roomCodeInputRef.current?.focus();
@@ -411,7 +409,7 @@ export function JoinExaminationScreen({ practiceMode = false }: { practiceMode?:
       let token: string | undefined;
 
       if (type === 'code') {
-        code = trimmed.toUpperCase();
+        code = normalizeExaminationCode(trimmed);
       } else {
         if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
           try {
@@ -439,8 +437,11 @@ export function JoinExaminationScreen({ practiceMode = false }: { practiceMode?:
         ? String(verifiedStudent?.studentId || verifiedStudent?.id || selectedStudent?.studentId || selectedStudent?.id)
         : deviceId;
 
-      // 3. Optional Cloud Resolution: Only when online and not in offline mode
+      // 3. Optional Cloud Resolution: Only when online and not in offline mode.
+      // If the cloud returns 404, fall through to LAN discovery first because
+      // offline/LAN-hosted rooms exist on the proctor phone even when not in cloud.
       let cloudResolved: any = null;
+      let cloudNotFoundError: any = null;
       try {
         const netState = await Network.getNetworkStateAsync().catch(() => null);
         const isOffline = await OfflineStore.isOfflineMode().catch(() => false);
@@ -453,38 +454,53 @@ export function JoinExaminationScreen({ practiceMode = false }: { practiceMode?:
           });
         }
       } catch (cloudErr: any) {
-        if (cloudErr?.status === 409 || cloudErr?.status === 404) {
+        if (cloudErr?.status === 409) {
           throw cloudErr;
         }
-        // Cloud unreachable on offline Wi-Fi: proceed to LAN discovery
+        if (cloudErr?.status === 404) {
+          cloudNotFoundError = cloudErr;
+        }
+        // Cloud unreachable or room is LAN-only: proceed to LAN discovery
       }
 
       if (cloudResolved?.peer_identity_public_key) {
+        const cloudHost = String(cloudResolved.proctor_local_ip ?? '').trim();
         const cloudTarget: PeerQrTarget = {
-          host: cloudResolved.proctor_local_ip,
+          host: cloudHost,
           port: cloudResolved.proctor_local_port,
           code: cloudResolved.session_code,
           scheduleId: cloudResolved.schedule_id ?? null,
           roomId: cloudResolved.room_id ?? null,
           peerPublicKey: cloudResolved.peer_identity_public_key,
         };
-        const resolved = await resolvePeerTarget(cloudTarget);
-
-        if (cloudResolved.passkey) {
-          useStudentStore.getState().setExamPasskey(cloudResolved.passkey);
+        let resolved: Awaited<ReturnType<typeof resolvePeerTarget>> | null = null;
+        if (cloudHost && cloudHost !== '0.0.0.0') {
+          try {
+            resolved = await resolvePeerTarget(cloudTarget);
+          } catch (cloudPeerErr) {
+            if (!code) throw cloudPeerErr;
+          }
+        } else if (!code) {
+          throw new Error(PROCTOR_UNREACHABLE);
         }
 
-        await LobbyRepository.persistExaminationCode(
-          resolved.examinationCode || cloudResolved.session_code || code,
-        );
+        if (resolved) {
+          if (cloudResolved.passkey) {
+            useStudentStore.getState().setExamPasskey(cloudResolved.passkey);
+          }
 
-        if (!(await hasSavedParticipationForPeer(cloudTarget))) await clearPriorSession();
-        setScannedSession(
-          String(cloudResolved.schedule_id ?? cloudResolved.session_id),
-          String(cloudResolved.session_id),
-        );
-        router.replace('/(student)/passkey');
-        return;
+          await LobbyRepository.persistExaminationCode(
+            resolved.examinationCode || cloudResolved.session_code || code,
+          );
+
+          if (!(await hasSavedParticipationForPeer(cloudTarget))) await clearPriorSession();
+          setScannedSession(
+            String(cloudResolved.schedule_id ?? cloudResolved.session_id),
+            String(cloudResolved.session_id),
+          );
+          router.replace('/(student)/passkey');
+          return;
+        }
       }
 
       // 4. Offline LAN Discovery for typed examination code
@@ -515,6 +531,9 @@ export function JoinExaminationScreen({ practiceMode = false }: { practiceMode?:
       }
 
       await LobbyRepository.persistExaminationCode(code);
+      if (cloudNotFoundError) {
+        throw cloudNotFoundError;
+      }
       throw new Error(PROCTOR_UNREACHABLE);
     } catch (err: any) {
       debugEvent('join.error', {
@@ -759,206 +778,31 @@ export function JoinExaminationScreen({ practiceMode = false }: { practiceMode?:
         <Controller
           control={control}
           name="code"
-          render={({ field: { onChange, onBlur, value } }) => {
-            const hasValue = Boolean(value && value.length > 0);
-            return (
-              <View
-                style={[
-                  styles.codeInputContainer,
-                  {
-                    backgroundColor: theme.card,
-                    borderColor: Boolean(errors.code || error) ? theme.error : theme.cardBorder,
-                  },
-                ]}
-              >
-                <Pressable
-                  style={styles.codeInputSideSlot}
-                  onPress={() => roomCodeInputRef.current?.focus()}
-                  accessible={false}
-                />
-                <TextInput
-                  testID="room-code-input"
-                  ref={roomCodeInputRef}
-                  style={[
-                    styles.codeInput,
-                    {
-                      color: theme.text,
-                    },
-                  ]}
-                  placeholder={roomCodeFocused ? '' : 'K7M2P9QX'}
-                  placeholderTextColor={theme.secondaryText}
-                  autoCapitalize="characters"
-                  autoCorrect={false}
-                  autoComplete="off"
-                  value={value || ''}
-                  onChangeText={(text) => {
-                    if (error) setError(null);
-                    if (errors.code) clearErrors('code');
-                    onChange(text.toUpperCase());
-                  }}
-                  onFocus={() => setRoomCodeFocused(true)}
-                  onBlur={() => {
-                    onBlur();
-                    setRoomCodeFocused(false);
-                  }}
-                  onSubmitEditing={practiceMode ? continuePractice : onVerifyCode}
-                  returnKeyType="done"
-                />
-                <View style={styles.codeInputSideSlot}>
-                  {hasValue ? (
-                    <Pressable
-                      testID="clear-room-code-button"
-                      accessibilityRole="button"
-                      accessibilityLabel="Clear room code"
-                      onPress={handleClearRoomCode}
-                      style={({ pressed }) => [
-                        styles.clearButton,
-                        { backgroundColor: theme.secondaryCard },
-                        pressed && { opacity: 0.7 },
-                      ]}
-                      hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
-                    >
-                      <X size={16} color={theme.secondaryText} strokeWidth={2.2} />
-                    </Pressable>
-                  ) : (
-                    <Pressable
-                      style={styles.codeInputSideSlot}
-                      onPress={() => roomCodeInputRef.current?.focus()}
-                      accessible={false}
-                    />
-                  )}
-                </View>
-              </View>
-            );
-          }}
+          render={({ field: { onChange, onBlur, value } }) => (
+            <GroupedCodeInput
+              testID="room-code-input"
+              inputRef={roomCodeInputRef}
+              accessibilityLabel="Examination code"
+              value={value || ''}
+              groups={2}
+              placeholder="XXXX-XXXX"
+              error={Boolean(errors.code || error)}
+              onChangeText={(raw) => {
+                if (error) setError(null);
+                if (errors.code) clearErrors('code');
+                onChange(raw);
+              }}
+              onBlur={onBlur}
+              onSubmitEditing={practiceMode ? continuePractice : onVerifyCode}
+              returnKeyType="done"
+              clearButtonTestID="clear-room-code-button"
+              clearButtonAccessibilityLabel="Clear room code"
+              onClear={handleClearRoomCode}
+            />
+          )}
         />
         {errors.code?.message ? <Text style={[styles.error, { color: theme.error }]}>{errors.code.message}</Text> : null}
         {error ? <Text style={[styles.error, { color: theme.error }]}>{error}</Text> : null}
-
-        {/*
-          <>
-            <Text style={[styles.fieldLabel, { color: tokens.ink }]}>Examination Code</Text>
-            <Controller
-              control={control}
-              name="code"
-              render={({ field: { onChange, onBlur, value } }) => (
-                <TextInput
-                  style={[
-                    styles.codeInput,
-                    {
-                      backgroundColor: tokens.inputBg,
-                      borderColor: tokens.inputBorder,
-                      color: tokens.ink,
-                    },
-                    Boolean(errors.code) && { borderColor: tokens.error },
-                  ]}
-                  placeholder="K7M2P9QX"
-                  placeholderTextColor={tokens.muted}
-                  autoCapitalize="characters"
-                  autoCorrect={false}
-                  value={value}
-                  onChangeText={(text) => onChange(text.toUpperCase())}
-                  onBlur={onBlur}
-                  onSubmitEditing={onVerifyCode}
-                />
-              )}
-            />
-            {errors.code?.message ? <Text style={[styles.error, { color: tokens.error }]}>{errors.code.message}</Text> : null}
-            {error ? <Text style={[styles.error, { color: tokens.error }]}>{error}</Text> : null}
-            <ExamProcessActions>
-              <ExamProcessButton
-                title={isSubmitting || busy ? 'Verifying…' : 'Continue'}
-                loading={isSubmitting || busy}
-                onPress={onVerifyCode}
-              />
-            </ExamProcessActions>
-          </>
-        ) : (
-          <>
-            <View style={[styles.qrCard, { backgroundColor: tokens.inputBg, borderColor: tokens.inputBorder }]}>
-              <View style={styles.cameraFrame}>
-                {cameraReady ? (
-                  <CameraView
-                    style={StyleSheet.absoluteFill}
-                    facing="back"
-                    active={mode === 'scan' && scanning && !busy}
-                    autofocus="on"
-                    barcodeScannerSettings={{ barcodeTypes: ['qr'] }}
-                    onMountError={({ message }) => {
-                      setCameraError(
-                        message ||
-                          'The camera could not start. Allow camera access and try again, or enter the examination code manually.',
-                      );
-                    }}
-                    onBarcodeScanned={
-                      scanning && !busy
-                        ? ({ data, type }) => {
-                            if (type !== 'qr' || typeof data !== 'string' || !data.trim()) return;
-                            void handlePayload(data);
-                          }
-                        : undefined
-                    }
-                  />
-                ) : (
-                  <View style={[StyleSheet.absoluteFill, styles.cameraFallback]}>
-                    {!permission ? (
-                      <Text style={styles.cameraFallbackText}>Checking camera permission…</Text>
-                    ) : (
-                      <>
-                        <Text style={styles.cameraFallbackTitle}>Camera access required</Text>
-                        <Text style={styles.cameraFallbackText}>
-                          Allow camera access to scan the proctor QR, or switch to Enter code.
-                        </Text>
-                      </>
-                    )}
-                  </View>
-                )}
-                {cameraReady ? <View style={styles.viewfinderRing} pointerEvents="none" /> : null}
-              </View>
-            </View>
-
-            {cameraError ? <Text style={[styles.error, { color: tokens.error }]}>{cameraError}</Text> : null}
-            {error ? <Text style={[styles.error, { color: tokens.error }]}>{error}</Text> : null}
-
-            {__DEV__ ? (
-              <Pressable
-                style={[styles.devBtn, { backgroundColor: tokens.cardElevated }]}
-                onPress={() => void simulateScan()}
-              >
-                <Text style={[styles.devBtnText, { color: tokens.ink }]}>{busy ? '…' : 'Simulate scan'}</Text>
-              </Pressable>
-            ) : null}
-
-            {!permission?.granted ? (
-              <ExamProcessActions>
-                <ExamProcessButton
-                  title={permission?.canAskAgain === false ? 'Open Camera Settings' : 'Allow Camera'}
-                  onPress={() => {
-                    if (permission?.canAskAgain === false) {
-                      void Linking.openSettings();
-                      return;
-                    }
-                    permissionRequestStarted.current = true;
-                    void requestPermission().then((result) => {
-                      setCameraError(
-                        result.granted
-                          ? null
-                          : result.canAskAgain
-                            ? 'Camera access is needed to scan the proctor QR code.'
-                            : 'Camera access is blocked for this app. Open Android settings and allow Camera, then return here.',
-                      );
-                    });
-                  }}
-                />
-              </ExamProcessActions>
-            ) : busy ? (
-              <ExamProcessActions>
-                <ExamProcessButton title="Scanning…" loading disabled onPress={() => undefined} />
-              </ExamProcessActions>
-            ) : null}
-          </>
-        )}
-        */}
       </ExamineeRedesignChrome>
     </KeyboardAvoidingView>
   );
@@ -1104,27 +948,33 @@ const styles = StyleSheet.create({
     borderRadius: examineeRedesignLayout.buttonRadius,
     alignItems: 'center',
     justifyContent: 'center',
+    paddingHorizontal: 16,
+    paddingVertical: 10,
     marginTop: examineeRedesignLayout.gap,
   },
   primaryButtonText: {
     fontSize: 16,
     fontFamily: 'Poppins_600SemiBold',
+    textAlign: 'center',
   },
   buttonDisabled: {
     opacity: 0.55,
   },
-  actions: { flexDirection: 'row', alignItems: 'center', gap: 12 },
-  practiceEntryActions: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 12 },
+  actions: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 12 },
+  practiceEntryActions: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 12 },
   replayTutorialButton: { minHeight: 36, justifyContent: 'center', paddingHorizontal: 8 },
   replayTutorialText: { fontSize: 12, fontFamily: 'Poppins_600SemiBold', textDecorationLine: 'underline' },
-  practicePrimaryButton: { flex: 1 },
+  practicePrimaryButton: { flex: 1, minWidth: 130 },
   secondaryButton: {
     flex: 1,
+    minWidth: 120,
     minHeight: examineeRedesignLayout.buttonHeight,
     borderRadius: examineeRedesignLayout.buttonRadius,
     alignItems: 'center',
     justifyContent: 'center',
+    paddingHorizontal: 16,
+    paddingVertical: 10,
     marginTop: examineeRedesignLayout.gap,
   },
-  secondaryButtonText: { fontSize: 16, fontFamily: 'Poppins_600SemiBold' },
+  secondaryButtonText: { fontSize: 16, fontFamily: 'Poppins_600SemiBold', textAlign: 'center' },
 });

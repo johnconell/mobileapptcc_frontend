@@ -46,11 +46,8 @@ export const QuestionRepository = {
     // Peer mode logic: Proctor phone is the server
     if (await PeerExamClient.isActive()) {
       // 1. Try Proctor-LAN pre-loaded cache first
-      const isIntegrityValid = await ExamPreloader.verifyIntegrity();
-      if (isIntegrityValid) {
-        const local = await ExamPreloader.getPreloadedQuestions();
-        if (local.length > 0) return local;
-      }
+      const local = await ExamPreloader.getVerifiedPreloadedPackage(sessionId).catch(() => null);
+      if (local?.questions.length) return local.questions;
 
       // Applicant devices must load the proctor-issued pack, not a leftover admin module.
       if (__DEV__) console.log("[LOBBY DEBUG] Requesting questions from Proctor with resilient retry...");

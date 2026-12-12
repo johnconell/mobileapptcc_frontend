@@ -9,6 +9,8 @@ import {
   comparePeerWifiSsid,
   normalizePeerWifiSsid,
 } from '@/features/monitoring/services/peerAutoReconnectPolicy';
+import { isExpectedBackground } from '@/features/examinations/services/expectedBackground';
+import { releaseKioskForProctorLoss } from '@/features/examinations/services/examSessionRestrictions';
 
 export type WifiDisconnectReason =
   | 'wifi_lost'               // Wi-Fi turned off or disconnected entirely
@@ -133,7 +135,7 @@ export function useWifiExamGate({
     let tickInFlight = false;
 
     const tick = async () => {
-      if (cancelled || tickInFlight) return;
+      if (cancelled || tickInFlight || AppState.currentState !== 'active' || isExpectedBackground()) return;
       tickInFlight = true;
       try {
         const netState = await Network.getNetworkStateAsync();
@@ -202,6 +204,11 @@ export function useWifiExamGate({
         const connectionOk = isWifi && serverReachable;
 
         if (!connectionOk) {
+          void releaseKioskForProctorLoss('connection_interrupted').catch((error) => {
+            console.warn('[EXAM RECOVERY] Proctor-loss kiosk release failed:', {
+              errorName: error instanceof Error ? error.name : 'UnknownError',
+            });
+          });
           setWifiLocked(true);
           setDisconnectReason(reason);
           if (!disconnectStartTime.current) {

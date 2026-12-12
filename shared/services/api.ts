@@ -113,6 +113,36 @@ type RequestOptions = {
   timeoutMs?: number;
 };
 
+export const PROCTOR_SESSION_EXPIRED_MESSAGE = 'Your session expired. Please sign in again.';
+
+type ProctorUnauthorizedHandler = () => void | Promise<void>;
+let proctorUnauthorizedHandler: ProctorUnauthorizedHandler | null = null;
+
+export function registerProctorUnauthorizedHandler(handler: ProctorUnauthorizedHandler | null): void {
+  proctorUnauthorizedHandler = handler;
+}
+
+function isProctorAuthenticatedPath(path: string, useAuth: boolean): boolean {
+  if (!useAuth) return false;
+  const cleanPath = path.split('?')[0];
+  return cleanPath !== '/proctor/login' && cleanPath !== '/proctor/logout';
+}
+
+async function notifyProctorUnauthorized(): Promise<void> {
+  if (proctorUnauthorizedHandler) {
+    await Promise.resolve(proctorUnauthorizedHandler()).catch(() => undefined);
+    return;
+  }
+  try {
+    const { handleProctorSessionExpired } = await import(
+      '@/features/authentication/services/proctorSessionExpiry'
+    );
+    await handleProctorSessionExpired();
+  } catch {
+    // Ignore handler errors so the 401 ApiError still propagates.
+  }
+}
+
 async function readToken(): Promise<string | null> {
   return appStorage.getItem(authStorageKeys().token);
 }
@@ -123,10 +153,15 @@ export async function apiRequest<T = unknown>(
 ): Promise<T> {
   const method = options.method ?? (options.body !== undefined ? 'POST' : 'GET');
   const useAuth = options.auth !== false;
+  const isProctorAuth = isProctorAuthenticatedPath(path, useAuth);
   const token = options.token ?? (useAuth ? await readToken() : null);
   if (isLocalApiMode()) {
     const result = await localApiRequest({ path, method, body: options.body, token });
     if (result.status >= 400) {
+      if (result.status === 401 && isProctorAuth) {
+        await notifyProctorUnauthorized();
+        throw new ApiError(PROCTOR_SESSION_EXPIRED_MESSAGE, 401, result.body);
+      }
       throw new ApiError(result.body?.message || `Request failed (${result.status}).`, result.status, result.body);
     }
     return result.body as T;
@@ -151,7 +186,10 @@ export async function apiRequest<T = unknown>(
   }
 
   if (useAuth && !token) {
-    throw new ApiError('Session expired. Please sign in again.', 401);
+    if (isProctorAuth) {
+      await notifyProctorUnauthorized();
+    }
+    throw new ApiError(PROCTOR_SESSION_EXPIRED_MESSAGE, 401);
   }
   if (token) {
     headers.Authorization = `Bearer ${token}`;
@@ -201,6 +239,10 @@ export async function apiRequest<T = unknown>(
   }
 
   if (!response.ok) {
+    if (response.status === 401 && isProctorAuth) {
+      await notifyProctorUnauthorized();
+      throw new ApiError(PROCTOR_SESSION_EXPIRED_MESSAGE, 401, json ?? text);
+    }
     const contentType = response.headers.get('content-type') ?? '';
     const looksLikeHtml =
       contentType.includes('text/html') ||
@@ -212,7 +254,7 @@ export async function apiRequest<T = unknown>(
       ? 'Sign-in server is blocked by CDN bot protection (403). Disable Hostinger/hCDN JS challenge for metccapi.repohive.com API paths, then try again.'
       : json?.message ||
         (response.status === 401
-          ? 'Session expired. Please sign in again.'
+          ? PROCTOR_SESSION_EXPIRED_MESSAGE
           : response.status === 403
             ? 'Access denied (403). Check that this account is an active proctor and the API is reachable.'
             : `Request failed (${response.status}).`);

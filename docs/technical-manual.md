@@ -10,8 +10,8 @@
 ## Navigation
 
 - Landing uses `router.push('/(proctor)/login')`.
-- Logged-out proctor group is a real Stack so hardware back can pop to landing.
-- Successful logout dismisses the nested stack and replaces it with the landing route.
+- Logged-out proctor group is a real Stack so hardware back can return to landing.
+- Successful logout clears local credentials, resets navigation to Login, and keeps only the public landing beneath it; Back cannot return to a protected screen.
 - Tab screens live under `app/(proctor)/(tabs)/`.
 
 ## Exam engine (do not rewrite casually)

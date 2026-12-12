@@ -4,6 +4,7 @@ import { useAppTheme } from '@/shared/hooks/useAppTheme';
 import type { ExamSession } from '@/shared/types';
 import { formatScheduleOpeningTime, type ProctorScheduleAvailability } from '@/features/schedules/utils/proctorScheduleWindow';
 import type { ExamSchedule } from '@/shared/types';
+import { isProctorEntryLocked } from '@/features/schedules/utils/examScheduleStatus';
 
 export type ScheduleEntry = { schedule: ExamSchedule; session: ExamSession };
 
@@ -72,10 +73,31 @@ export function ProctorScheduleRow({
       timeLabel: session?.timeLabel,
     });
   const opened = session?.status === 'lobby_open' || session?.status === 'in_progress';
+  const sessionEnded = session?.status === 'ended';
+  const entryLocked = isProctorEntryLocked({
+    roomStatus: session?.status,
+    historyStatus: session?.historyStatus,
+    scheduleStatus: entry?.schedule.status,
+  });
+  const entryCompleted =
+    sessionEnded ||
+    session?.historyStatus === 'completed' ||
+    entry?.schedule.status === 'completed';
+  const isEnded = availability === 'ended' || sessionEnded || entryLocked;
   const actionDisabled =
-    !isToday || availability === 'ended' || (!opened && availability !== 'available');
-  const actionLabel = availability === 'ended'
-    ? 'Ended'
+    !isToday || entryLocked || isEnded || (!opened && availability !== 'available');
+  const actionLabel = sessionEnded
+    ? 'Ended — Locked'
+    : entryLocked
+      ? entryCompleted
+        ? 'Completed'
+        : session?.status === 'in_progress'
+        ? 'In Progress'
+        : session?.status === 'lobby_open'
+          ? 'Lobby Open'
+          : 'Already handled'
+    : availability === 'ended'
+      ? 'Ended'
     : opened
     ? session?.status === 'in_progress'
       ? 'Enter Exam'
@@ -180,10 +202,10 @@ export function ProctorScheduleRow({
             <Text
               style={[
                 styles.status,
-                { color: availability === 'ended' ? colors.textMuted : colors.textSecondary },
+                { color: isEnded ? colors.textMuted : colors.textSecondary },
               ]}
             >
-              {status || (availability === 'ended' ? 'Ended' : 'Scheduled')}
+              {status || (sessionEnded ? 'Ended — Locked' : availability === 'ended' ? 'Ended' : 'Scheduled')}
             </Text>
             <RowButton
               title={actionLabel}

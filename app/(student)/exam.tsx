@@ -10,13 +10,17 @@ import {
   Platform,
   Pressable,
   ScrollView,
+  Share,
   StyleSheet,
   Text,
+  TextInput,
   View,
+  useWindowDimensions,
 } from 'react-native';
 import type { ViewToken } from 'react-native';
 import { useNavigation, useRouter } from 'expo-router';
-import { useKeepAwake } from 'expo-keep-awake';
+import Constants from 'expo-constants';
+import * as Updates from 'expo-updates';
 import NetInfo from '@react-native-community/netinfo';
 import { StatusBar } from 'expo-status-bar';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -29,10 +33,6 @@ import {
 } from 'lucide-react-native';
 
 import { appStorage } from '@/shared/services/storage';
-import {
-  ApplicantTutorialModalHost,
-  useApplicantTutorialTarget,
-} from '@/features/tutorial/components/ApplicantExamTutorialProvider';
 import { STORAGE_KEYS } from '@/shared/constants';
 import { ThemeProvider, useThemeTokens } from '@/shared/contexts/ThemeContext';
 import { ErrorBoundary } from '@/shared/components/ErrorBoundary';
@@ -55,9 +55,14 @@ import { buildCategoryProgress } from '@/features/examinations/components/ExamCa
 import { useStudentStore } from '@/features/applicants/stores/studentStore';
 import { useExamStore, type ExamNavMode } from '@/features/examinations/stores/examStore';
 import { useLobbyStore } from '@/features/lobby/stores/lobbyStore';
+import { useExamStartCountdownStore } from '@/features/examinations/stores/examStartCountdownStore';
 import { useExamTimer } from '@/features/examinations/hooks/useExamTimer';
 import { useExamSecurity } from '@/features/examinations/hooks/useExamSecurity';
 import { useExamLock } from '@/features/examinations/hooks/useExamLock';
+import {
+  elapsedStudentExamStartMs,
+  recordStudentExamStartStage,
+} from '@/features/examinations/services/studentExamStartTiming';
 import { useUnpinnedViolationMonitor } from '@/features/examinations/hooks/useUnpinnedViolationMonitor';
 import { useGuidedAccessStatus } from '@/features/examinations/hooks/useGuidedAccessStatus';
 import { useWifiExamGate } from '@/features/monitoring/hooks/useWifiExamGate';
@@ -76,11 +81,16 @@ import { SUBMISSION_RETRY_CONFIG } from '@/features/examinations/services/examSu
 import { OfflineStore } from '@/features/synchronization/services/offlineStore';
 import { ExamLifecycle } from '@/features/examinations/services/examLifecycle';
 import { PeerExamClient } from '@/features/examinations/services/peerExamClient';
-import { parseStartPulse } from '@/features/examinations/services/examStartCoordinator';
+import {
+  hasProctorEndedExam,
+  parseStartPulse,
+} from '@/features/examinations/services/examStartCoordinator';
 import { playExamTimeWarning } from '@/features/examinations/services/examTimeWarning';
 import {
   releaseForExamEnd,
+  releaseKioskForProctorLoss,
   releaseKioskForNetworkRecovery,
+  shouldReleaseKioskForConnectionLoss,
   restoreKioskAfterNetworkRecovery,
 } from '@/features/examinations/services/examSessionRestrictions';
 import {
@@ -92,6 +102,12 @@ import {
   openWifiSettings,
   WIFI_RECOVERY_STARTED_AT_KEY,
 } from '@/features/examinations/services/ExamSecurityService';
+import {
+  clearExpectedBackground,
+  markExpectedBackground,
+  scheduleClearExpectedBackground,
+} from '@/features/examinations/services/expectedBackground';
+import { canBypassRecoveryPhase } from '@/features/examinations/services/unpinRecoveryStateMachine';
 import { recordStudentDisconnect } from '@/features/monitoring/services/studentDisconnectAudit';
 import type { StudentDisconnectReason } from '@/features/monitoring/services/studentDisconnectAudit';
 import { classifyPeerReconnectError } from '@/features/examinations/services/peerReconnectErrors';
@@ -102,6 +118,20 @@ import {
 } from '@/features/examinations/services/submitGate';
 import type { ChoiceKey, ExamAnswer, Question } from '@/shared/types';
 import { resolveClampedJumpIndex, safeScrollToIndex } from '@/features/examinations/utils/questionNavigation';
+import {
+  EXAM_DIAGNOSTICS_ENABLED,
+  installGlobalErrorHandlers,
+  startJsThreadDelayMonitor,
+  logHeartbeat,
+  logAppState,
+  logDiagnostic,
+  logJump,
+  logMountedQuestionCount,
+  getDiagnosticFocusedInput,
+  getDiagnosticsRingBuffer,
+  logSecurityOverlay,
+  logUpdatesInfo,
+} from '@/features/examinations/utils/examDiagnostics';
 import { SecurityRepository } from '@/features/examinations/repositories/SecurityRepository';
 import {
   applyHeartbeatViolationPulse,
@@ -109,12 +139,14 @@ import {
   initialReconnectNoticeState,
   markReconnectNoticeDisconnected,
 } from '@/features/examinations/services/reconnectViolationNotice';
-import { DEFAULT_MAX_VIOLATIONS } from '@/shared/utils/violationLimit';
+import { DEFAULT_MAX_VIOLATIONS, shouldAutoSubmitForViolation } from '@/shared/utils/violationLimit';
+import { createViolationLimitSubmitRetry } from '@/features/examinations/services/violationLimitSubmitRetry';
 
 function categoryKeyOf(question: Question): string {
   return (question.category || question.subjectId || 'General').trim() || 'General';
 }
 
+// TEMPORARY DEBUG-ONLY build identity display; remove after device verification.
 const SHOW_BUILD_STAMP = __DEV__ || process.env.EXPO_PUBLIC_DEBUG_BUILD_STAMP === '1';
 
 interface ExamQuestionItemProps {
@@ -164,20 +196,103 @@ const ExamQuestionItem = React.memo(function ExamQuestionItem({
 });
 
 function ExamScreenInner() {
-  useKeepAwake();
+  // TEMPORARY DEBUG-ONLY ring-buffer export, gated by EXAM_DIAGNOSTICS_ENABLED.
+  const handleShareDiagnostics = useCallback(async () => {
+    if (!EXAM_DIAGNOSTICS_ENABLED) return;
+    try {
+      await Share.share({
+        title: 'Exam diagnostics',
+        message: JSON.stringify(getDiagnosticsRingBuffer(), null, 2),
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      logDiagnostic('EXAM-DIAGNOSTICS-SHARE-ERROR', { message });
+      Alert.alert('Diagnostics export failed', message);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!EXAM_DIAGNOSTICS_ENABLED) return;
+
+    logUpdatesInfo({
+      updateId: Updates.updateId ?? null,
+      channel: Updates.channel ?? null,
+      runtimeVersion: Updates.runtimeVersion ?? null,
+      createdAt: Updates.createdAt?.toISOString() ?? null,
+      buildTime: process.env.EXPO_PUBLIC_BUILD_TIME ?? null,
+      nativeBuildVersion: Constants.nativeBuildVersion ?? null,
+      isEmbeddedLaunch: Updates.isEmbeddedLaunch,
+    });
+
+    const removeErrorHandlers = installGlobalErrorHandlers();
+    const stopJsDelayMonitor = startJsThreadDelayMonitor(100);
+    logAppState(AppState.currentState);
+    const appStateSubscription = AppState.addEventListener('change', logAppState);
+    const focusSubscription = AppState.addEventListener('focus', () => {
+      logDiagnostic('EXAM-APPSTATE-FOCUS', { focused: true });
+    });
+    const blurSubscription = AppState.addEventListener('blur', () => {
+      logDiagnostic('EXAM-APPSTATE-FOCUS', { focused: false });
+    });
+    const memoryWarningSubscription = AppState.addEventListener('memoryWarning', () => {
+      logDiagnostic('EXAM-MEMORY-WARNING', { platform: Platform.OS });
+    });
+
+    return () => {
+      removeErrorHandlers();
+      stopJsDelayMonitor();
+      appStateSubscription.remove();
+      focusSubscription.remove();
+      blurSubscription.remove();
+      memoryWarningSubscription.remove();
+    };
+  }, []);
+
   const router = useRouter();
   const navigation = useNavigation();
   const insets = useSafeAreaInsets();
+  const { width: windowWidth, height: windowHeight, scale: windowScale } = useWindowDimensions();
   const { theme, isDark } = useThemeTokens();
 
-  const flatListRef = useRef<ExamQuestionWorkspaceHandle>(null);
-  const liveViewModeTutorial = useApplicantTutorialTarget('live-tutorial-view-mode');
-  const liveNextTutorial = useApplicantTutorialTarget('live-tutorial-next');
-  const liveQuestionsTutorial = useApplicantTutorialTarget('live-tutorial-open-questions');
-  const liveQuestionNumberTutorial = useApplicantTutorialTarget('live-tutorial-question-number', 'modal');
-  const liveSubmitTutorial = useApplicantTutorialTarget('live-tutorial-submit');
-  const tutorialPreviousNavMode = useRef<ExamNavMode | null>(null);
+  // TEMPORARY DEBUG-ONLY IME and window measurements; all output is flag-gated.
+  useEffect(() => {
+    if (!EXAM_DIAGNOSTICS_ENABLED) return;
+    logDiagnostic('EXAM-WINDOW-METRICS', {
+      width: windowWidth,
+      height: windowHeight,
+      scale: windowScale,
+      insets,
+      at: Date.now(),
+    });
+  }, [insets.bottom, insets.left, insets.right, insets.top, windowHeight, windowScale, windowWidth]);
 
+  useEffect(() => {
+    if (!EXAM_DIAGNOSTICS_ENABLED) return;
+    const events = [
+      'keyboardWillShow',
+      'keyboardDidShow',
+      'keyboardWillHide',
+      'keyboardDidHide',
+    ] as const;
+    const subscriptions = events.map((eventName) =>
+      Keyboard.addListener(eventName, (event) => {
+        const focusedInput = TextInput.State.currentlyFocusedInput();
+        logDiagnostic('EXAM-KEYBOARD', {
+          event: eventName,
+          focused: Boolean(focusedInput),
+          focusedInput: focusedInput ? getDiagnosticFocusedInput() ?? 'unidentified' : null,
+          keyboardHeight: event.endCoordinates?.height ?? null,
+          windowWidth,
+          windowHeight,
+          insets,
+          at: Date.now(),
+        });
+      }),
+    );
+    return () => subscriptions.forEach((subscription) => subscription.remove());
+  }, [insets.bottom, insets.left, insets.right, insets.top, windowHeight, windowWidth]);
+
+  const flatListRef = useRef<ExamQuestionWorkspaceHandle>(null);
   // Modals & Navigation state
   const [navigatorOpen, setNavigatorOpen] = useState(false);
   const [submitConfirmOpen, setSubmitConfirmOpen] = useState(false);
@@ -235,7 +350,6 @@ function ExamScreenInner() {
   const selectAnswer = useExamStore((s) => s.selectAnswer);
   const markAutoSaved = useExamStore((s) => s.markAutoSaved);
   const autoSavedAt = useExamStore((s) => s.autoSavedAt);
-  const unansweredCount = useExamStore((s) => s.unansweredCount);
   const answeredCount = useExamStore((s) => s.answeredCount);
   const setPaused = useExamStore((s) => s.setPaused);
   const markSubmitting = useExamStore((s) => s.markSubmitting);
@@ -251,12 +365,20 @@ function ExamScreenInner() {
   const autoSubmittedRef = useRef(false);
   const forceEndSubmissionStarted = useRef(false);
   const maxViolationSubmitStartedRef = useRef(false);
+  const violationSubmitRetryRef = useRef(
+    createViolationLimitSubmitRetry({
+      onRetry: (error) =>
+        console.error('[SUBMIT] Violation-limit finalization failed; exam remains blocked and will retry.', {
+          errorName: error instanceof Error ? error.name : 'StorageError',
+        }),
+    }),
+  );
   const exitStartedRef = useRef(false);
   const isEndingExamRef = useRef(false);
-  const recoveryReleaseAttemptRef = useRef<string | null>(null);
   const violationPulseHandlerRef = useRef<
     ((pulse: StudentHeartbeat, showNotice: boolean) => Promise<void>) | null
   >(null);
+  const forceSubmitForViolationLimitRef = useRef<(() => void) | null>(null);
   const violationReconnectNoticeStateRef = useRef(initialReconnectNoticeState());
   const wasDisconnectedForViolationNoticeRef = useRef(false);
   const violationResumeNoticeCheckedRef = useRef(false);
@@ -266,6 +388,19 @@ function ExamScreenInner() {
   const verifiedStudent = useStudentStore((s) => s.verifiedStudent);
   const securityEnabled = questions.length > 0;
   const [guidedAccess] = useGuidedAccessStatus();
+
+  const markExamEndedByProctor = useCallback(async () => {
+    if (exitStartedRef.current) return;
+    isEndingExamRef.current = true;
+    setRoomEnded(true);
+    try {
+      await ExamLifecycle.applyFromServer('ended');
+    } catch (error) {
+      console.warn('[EXAM] Could not sync proctor-ended state:', {
+        errorName: error instanceof Error ? error.name : 'LifecycleError',
+      });
+    }
+  }, []);
 
   const persistLocalCheckpoint = useCallback(async () => {
     if (checkpointRecoveryBlocked.current) return false;
@@ -332,26 +467,6 @@ function ExamScreenInner() {
     [setNavMode],
   );
 
-  useEffect(() => {
-    if (!liveViewModeTutorial.active && tutorialPreviousNavMode.current) {
-      setNavMode(tutorialPreviousNavMode.current);
-      tutorialPreviousNavMode.current = null;
-    }
-  }, [liveViewModeTutorial.active, setNavMode]);
-
-  useEffect(() => () => {
-    if (tutorialPreviousNavMode.current) setNavMode(tutorialPreviousNavMode.current);
-  }, [setNavMode]);
-
-  const handleTutorialViewModePress = useCallback((_toggle: () => void) => {
-    if (!liveViewModeTutorial.isActive) {
-      handleSetNavMode(navMode === 'scroll' ? 'one_at_a_time' : 'scroll');
-      return;
-    }
-    if (!tutorialPreviousNavMode.current) tutorialPreviousNavMode.current = navMode;
-    liveViewModeTutorial.run(() => setNavMode('one_at_a_time'));
-  }, [liveViewModeTutorial.isActive, liveViewModeTutorial.run, handleSetNavMode, navMode, setNavMode]);
-
   // Compute categories
   const categories = useMemo(() => buildCategoryProgress(questions, answers), [questions, answers]);
 
@@ -366,19 +481,49 @@ function ExamScreenInner() {
 
   const answered = answeredCount();
   const total = questions.length;
-  const unanswered = unansweredCount();
   const flaggedCount = useMemo(() => Object.values(flags).filter(Boolean).length, [flags]);
 
   const safeIndex = Math.min(Math.max(0, currentIndex), Math.max(0, questions.length - 1));
   const activeQuestion = questions[safeIndex] ?? null;
-  const tutorialQuestionNumber = questions[safeIndex] && Number.isFinite(questions[safeIndex].number)
-    ? questions[safeIndex].number
-    : safeIndex + 1;
+  const firstTimerLoggedRef = useRef(false);
 
   useEffect(() => {
     console.log('[STUDENT] Exam Screen Opened');
+    const student = useStudentStore.getState().verifiedStudent;
+    const examState = useExamStore.getState();
+    const studentId = String(student?.id ?? student?.studentId ?? examState.sessionId ?? 'unknown');
+    recordStudentExamStartStage(examState.startedAt, 'examMountedAtMs');
+    console.log('[TRACE]', {
+      ts: new Date().toISOString(),
+      event: 'exam-screen-mount',
+      studentId,
+      startedAt: examState.startedAt,
+      deadline: examState.deadline,
+      remainingSeconds: examState.remainingSeconds,
+      signalToMountMs: elapsedStudentExamStartMs(examState.startedAt, 'signalReceivedAtMs', 'examMountedAtMs'),
+      countdownEndToMountMs: elapsedStudentExamStartMs(examState.startedAt, 'countdownEndedAtMs', 'examMountedAtMs'),
+      preparationToMountMs: elapsedStudentExamStartMs(examState.startedAt, 'preparationCompletedAtMs', 'examMountedAtMs'),
+    });
+  }, []);
+
+  useEffect(() => {
     if (!questions.length) return;
-    void ExamLifecycle.apply('ACTIVE');
+    const examState = useExamStore.getState();
+    const student = useStudentStore.getState().verifiedStudent;
+    const studentId = String(student?.id ?? student?.studentId ?? examState.sessionId ?? 'unknown');
+    if (!firstTimerLoggedRef.current) {
+      firstTimerLoggedRef.current = true;
+      const startMs = examState.startedAt ? Date.parse(examState.startedAt) : Number.NaN;
+      console.log('[TRACE]', {
+        ts: new Date().toISOString(),
+        event: 'first-timer-shown',
+        studentId,
+        remainingSeconds,
+        startedAt: examState.startedAt,
+        gapFromStartAtMs: Number.isFinite(startMs) ? Date.now() - startMs : null,
+      });
+    }
+    void ExamLifecycle.apply('ACTIVE', { sessionId: examState.sessionId ?? undefined });
     void LobbyRepository.acknowledgeStart('entered');
   }, [questions.length]);
 
@@ -524,6 +669,7 @@ function ExamScreenInner() {
       }
       // iOS does not expose a supported public Wi-Fi settings intent. Open the
       // app settings as the supported fallback and keep the attempt intact.
+      markExpectedBackground('system_settings');
       await Linking.openSettings().catch(() => undefined);
     } finally {
       changingWifiRef.current = false;
@@ -594,17 +740,8 @@ function ExamScreenInner() {
     enabled: securityEnabled && !isLeavingExam && !isSubmitting && !roomEnded,
     onReconnected: async (pulse) => {
       if (exitStartedRef.current) return;
-      const roomEnded =
-        pulse.roomStatus === 'ended' ||
-        pulse.roomStatus === 'idle' ||
-        (!pulse.roomStatus && ExamLifecycle.peek().status === 'ENDED');
-      if (
-        roomEnded
-      ) {
-        await exitToLandingRef.current?.(
-          'session_ended',
-          'This examination session has ended. The app has been unlocked.',
-        );
+      if (hasProctorEndedExam(pulse, ExamLifecycle.peek().status === 'ENDED')) {
+        await markExamEndedByProctor();
         return;
       }
       void SecurityRepository.flushPending().catch(() => undefined);
@@ -737,10 +874,7 @@ function ExamScreenInner() {
       await exitToLandingRef.current?.('proctor_removed', 'The proctor removed you from this examination.');
     },
     onSessionEnded: async () => {
-      await exitToLandingRef.current?.(
-        'session_ended',
-        'This examination session has ended. The app has been unlocked.',
-      );
+      await markExamEndedByProctor();
     },
   });
   const connectionInterrupted = wifiLocked || reconnecting || recoveryPending || kioskRecoveryPending;
@@ -770,17 +904,21 @@ function ExamScreenInner() {
     setSubmitConfirmOpen(false);
   }, [reconnectState]);
 
-  const releaseKioskForRecovery = useCallback(async () => {
+  const releaseKioskForRecovery = useCallback(async (): Promise<boolean> => {
     setRecoveryReleaseAuthorized(true);
     setKioskReleaseError(null);
     try {
-      const released = await releaseKioskForNetworkRecovery();
-      if (released) return;
+      const released = await releaseKioskForProctorLoss('connection_interrupted');
+      if (released) {
+        setAutoUnpinnedByGrace(true);
+        return true;
+      }
       setKioskReleaseError(
         Platform.OS === 'ios'
           ? 'Guided Access cannot be stopped automatically on this device. Use the iOS accessibility shortcut to open Wi-Fi settings; your exam progress will remain saved.'
           : 'Screen pinning could not be released. Use the Android system unpin gesture, then reconnect; your exam progress will remain saved.',
       );
+      return false;
     } catch (error) {
       console.warn('[EXAM RECOVERY] Kiosk release failed:', {
         errorName: error instanceof Error ? error.name : 'UnknownError',
@@ -790,110 +928,74 @@ function ExamScreenInner() {
           ? 'Guided Access could not be released automatically. Use the iOS accessibility shortcut to open Wi-Fi settings.'
           : 'Screen pinning could not be released. Use the Android system unpin gesture, then reconnect.',
       );
+      return false;
     }
   }, []);
   useEffect(() => {
     if (!connectionInterrupted) {
-      recoveryReleaseAttemptRef.current = null;
       setRecoveryReleaseAuthorized(false);
       setKioskReleaseError(null);
       return;
     }
 
-    // Auto-unpin on ANY proctor disconnect so the student is not left stuck
-    // pinned inside kiosk mode while the proctor is unreachable. On reconnect,
-    // handleContinueAfterProctorReconnect will require re-pinning before the
-    // exam can resume. Wrong-network (student's fault) is excluded — the
-    // student must fix their own Wi-Fi.
-    if (
-      (Platform.OS !== 'android' && Platform.OS !== 'ios') ||
-      !wifiLocked ||
-      disconnectReason === 'wrong_network' ||
-      isLeavingExam ||
-      isSubmitting
-    ) {
+    // Saving is best-effort; losing the proctor must never leave the student
+    // trapped in Lock Task while a checkpoint write is pending or unavailable.
+    if (!shouldReleaseKioskForConnectionLoss({
+      platform: Platform.OS,
+      connectionInterrupted,
+    })) {
       return;
     }
 
-    const attemptKey = sessionId ?? 'active-exam';
-    if (recoveryReleaseAttemptRef.current === attemptKey) return;
-    recoveryReleaseAttemptRef.current = attemptKey;
-    let cancelled = false;
-    void (async () => {
-      const saved = await persistLocalCheckpoint();
-      if (cancelled || !saved) return;
-      await releaseKioskForRecovery();
-      if (!cancelled) {
-        setAutoUnpinnedByGrace(true);
-      }
-    })();
-
-    return () => {
-      cancelled = true;
-    };
+    void persistLocalCheckpoint();
+    void releaseKioskForRecovery();
   }, [
     connectionInterrupted,
-    disconnectReason,
     isLeavingExam,
     isSubmitting,
     persistLocalCheckpoint,
     releaseKioskForRecovery,
-    sessionId,
-    wifiLocked,
   ]);
 
   const handleContinueAfterProctorReconnect = useCallback(async () => {
-    if (!pinVerifiedAfterReconnect) {
+    markExpectedBackground('app_pin_prompt');
+    let actuallyPinned: boolean;
+    if (Platform.OS === 'ios') {
+      actuallyPinned = await restoreKioskAfterNetworkRecovery('ios').catch(() => false);
+    } else if (Platform.OS === 'android') {
       await pin().catch(() => undefined);
-      const actuallyPinned = Platform.OS === 'android'
-        ? await isPinned().catch(() => false)
-        : true;
-      if (!actuallyPinned) {
-        setPinPromptError('You must pin the app to continue the exam');
-        return;
+      const deadline = Date.now() + 3000;
+      actuallyPinned = await isPinned().catch(() => false);
+      while (!actuallyPinned && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        actuallyPinned = await isPinned().catch(() => false);
       }
-      clearExpectedUnpin();
-      setPinPromptError(null);
-      setPinVerifiedAfterReconnect(true);
-      setReconnectCountdown(3);
-      void LobbyRepository.sendHeartbeat().catch(() => undefined);
+    } else {
+      actuallyPinned = true;
+    }
+    if (!actuallyPinned) {
+      scheduleClearExpectedBackground();
+      setPinPromptError('You must pin the app to continue the exam');
       return;
     }
-    setProctorConnectedState(false);
-    setPinVerifiedAfterReconnect(false);
-    setAutoUnpinnedByGrace(false);
+    clearExpectedUnpin();
+    clearExpectedBackground();
     setPinPromptError(null);
-  }, [pinVerifiedAfterReconnect]);
-
-  useEffect(() => {
-    if (!proctorConnectedState || !pinVerifiedAfterReconnect) return;
-    if (reconnectCountdown <= 0) {
-      void handleContinueAfterProctorReconnect();
-      return;
-    }
-    const timer = setTimeout(() => {
-      setReconnectCountdown((c) => c - 1);
-    }, 1000);
-    return () => clearTimeout(timer);
-  }, [proctorConnectedState, pinVerifiedAfterReconnect, reconnectCountdown, handleContinueAfterProctorReconnect]);
+    setPinVerifiedAfterReconnect(false);
+    setProctorConnectedState(false);
+    setAutoUnpinnedByGrace(false);
+    void LobbyRepository.sendHeartbeat().catch(() => undefined);
+  }, []);
 
   const retryRecoveryCheckpoint = useCallback(async () => {
-    const saved = await persistLocalCheckpoint();
-    if (!saved) return;
-    if (
-      wifiLocked &&
-      disconnectReason === 'proctor_network_change' &&
-      proctorDisconnectConfirmed
-    ) {
-      recoveryReleaseAttemptRef.current = null;
+    void persistLocalCheckpoint();
+    if (connectionInterrupted) {
       await releaseKioskForRecovery();
     }
   }, [
-    disconnectReason,
-    persistLocalCheckpoint,
-    proctorDisconnectConfirmed,
+    connectionInterrupted,
     releaseKioskForRecovery,
-    wifiLocked,
+    persistLocalCheckpoint,
   ]);
 
   useEffect(() => {
@@ -949,6 +1051,7 @@ function ExamScreenInner() {
   useEffect(() => {
     if (Platform.OS !== 'ios') return;
     const sub = AppState.addEventListener('change', (state) => {
+      logAppState(state);
       setIsInactiveOrBackground(state !== 'active');
     });
     return () => sub.remove();
@@ -1149,7 +1252,24 @@ function ExamScreenInner() {
     if (!securityEnabled) return;
     let cancelled = false;
     const beat = async () => {
-      const pulse = await LobbyRepository.sendHeartbeat();
+      const sendAt = Date.now();
+      let pulse: StudentHeartbeat;
+      let ackAt: number | null = null;
+      let ok = false;
+      let error: string | undefined;
+      try {
+        pulse = await LobbyRepository.sendHeartbeat();
+        ackAt = Date.now();
+        ok = Boolean(pulse.ok);
+      } catch (err) {
+        ackAt = Date.now();
+        ok = false;
+        error = err instanceof Error ? err.message : String(err);
+        logHeartbeat(sendAt, ackAt, ok, error);
+        return;
+      }
+      if (!pulse.ok) error = pulse.message ?? `heartbeat returned ok=false (status=${pulse.status ?? 'unknown'})`;
+      logHeartbeat(sendAt, ackAt, ok, error);
       await violationPulseHandlerRef.current?.(pulse, false);
       if (isEndingExamRef.current || exitStartedRef.current) return;
       if (typeof pulse.emergencySuspended === 'boolean') {
@@ -1159,6 +1279,16 @@ function ExamScreenInner() {
       if (pulse.transferred || pulse.myStatus === 'transferred') {
         cancelled = true;
         await exitToLanding('proctor_removed', 'This examination was moved to another device.');
+        return;
+      }
+      const isPolicyViolationTermination =
+        pulse.myStatus === 'terminated' &&
+        (pulse.terminationReason === 'policy_violation' ||
+          (Number.isInteger(pulse.violationCount) &&
+            shouldAutoSubmitForViolation(pulse.violationCount as number, pulse.violationLimit)));
+      if (isPolicyViolationTermination) {
+        cancelled = true;
+        forceSubmitForViolationLimitRef.current?.();
         return;
       }
       if (
@@ -1179,10 +1309,7 @@ function ExamScreenInner() {
       }
       if (pulse.sessionNotFound) {
         cancelled = true;
-        await exitToLanding(
-          'session_ended',
-          'This examination session has ended or is no longer available. The app has been unlocked.',
-        );
+        await markExamEndedByProctor();
         return;
       }
       const parsed = parseStartPulse(pulse);
@@ -1192,9 +1319,8 @@ function ExamScreenInner() {
         await exitToLanding('proctor_removed', 'The proctor removed you from this examination.');
         return;
       }
-      if (parsed?.roomStatus === 'ended') {
-        await ExamLifecycle.applyFromServer('ended');
-        setRoomEnded(true);
+      if (hasProctorEndedExam(parsed)) {
+        await markExamEndedByProctor();
         return;
       }
       if (pulse.serverTime || typeof pulse.remainingSeconds === 'number') {
@@ -1212,22 +1338,14 @@ function ExamScreenInner() {
       if (!pulse.ok) {
         setConsecutiveHeartbeatFailures((c) => c + 1);
         const global = await PeerExamClient.getGlobalStatus();
-        if (!cancelled && global?.roomStatus === 'ended') {
-          await ExamLifecycle.applyFromServer('ended');
-          setRoomEnded(true);
+        if (!cancelled && hasProctorEndedExam(global)) {
+          await markExamEndedByProctor();
           return;
         }
         const health = await PeerExamClient.probeHealth();
-        if (!cancelled && health === 'ended') {
-          await ExamLifecycle.applyFromServer('ended');
-          setRoomEnded(true);
+        if (!cancelled && hasProctorEndedExam({ roomStatus: health })) {
+          await markExamEndedByProctor();
           return;
-        }
-        if (!cancelled && health === 'idle') {
-          await exitToLanding(
-            'session_ended',
-            'This examination session is closed or no longer available. The app has been unlocked.',
-          );
         }
       }
     };
@@ -1236,6 +1354,7 @@ function ExamScreenInner() {
       void beat();
     }, 10000);
     const appStateSubscription = AppState.addEventListener('change', (state) => {
+      logAppState(state);
       if (state === 'active') void beat();
     });
     void beat();
@@ -1244,7 +1363,7 @@ function ExamScreenInner() {
       clearInterval(interval);
       appStateSubscription.remove();
     };
-  }, [securityEnabled, exitToLanding]);
+  }, [securityEnabled, exitToLanding, markExamEndedByProctor]);
 
   // Track online status for the reconnect state machine.
   useEffect(() => {
@@ -1315,7 +1434,9 @@ function ExamScreenInner() {
         console.warn('[SUBMIT] Finalized submission could not be saved:', {
           errorName: error instanceof Error ? error.name : 'StorageError',
         });
-        markSubmitting(false);
+        if (reason !== 'violation_limit') {
+          markSubmitting(false);
+        }
         if (reason === 'proctor_ended') {
           await releaseForExamEnd('proctor_end').catch((releaseError) => {
             console.error('[EXAM SECURITY] Could not release restrictions after proctor force-end:', {
@@ -1389,15 +1510,24 @@ function ExamScreenInner() {
   const forceSubmitForViolationLimit = useCallback(() => {
     if (maxViolationSubmitStartedRef.current) return;
     maxViolationSubmitStartedRef.current = true;
-    void (async () => {
-      const limit = await SecurityRepository.getMaxViolations().catch(() => DEFAULT_MAX_VIOLATIONS);
-      await Promise.allSettled([
+    isEndingExamRef.current = true;
+    markSubmitting(true);
+    setSubmitConfirmOpen(false);
+    setNavigatorOpen(false);
+    Keyboard.dismiss();
+    void SecurityRepository.getMaxViolations()
+      .then((value) => Number.isFinite(value) && value > 0 ? value : DEFAULT_MAX_VIOLATIONS)
+      .catch(() => DEFAULT_MAX_VIOLATIONS)
+      .then((limit) => Promise.allSettled([
         appStorage.setItem('tcc.student.max_violation_notice_limit', String(limit)),
         appStorage.setItem('tcc.student.max_violation_notice_pending', '1'),
-      ]);
-      requestSubmit('violation_limit');
-    })();
-  }, [requestSubmit]);
+      ]))
+      .catch((error) => console.warn('[SUBMIT] Could not save violation notice metadata.', error));
+    violationSubmitRetryRef.current.start(async () => {
+      await finalizeSubmissionRef.current('violation_limit');
+    });
+  }, [markSubmitting]);
+  forceSubmitForViolationLimitRef.current = forceSubmitForViolationLimit;
 
   useEffect(() => {
     if (!roomEnded || forceEndSubmissionStarted.current) return;
@@ -1412,7 +1542,7 @@ function ExamScreenInner() {
     [requestSubmit],
   );
   // Android Kiosk Pinning
-  const { isKioskActive, requestLock } = useExamLock({
+  const { isKioskActive, hasConfirmedPin, examLockError, isRequestingLock, requestLock } = useExamLock({
     enabled:
       securityEnabled &&
       !roomEnded &&
@@ -1420,16 +1550,25 @@ function ExamScreenInner() {
       !isEndingExamRef.current &&
       !isSubmitting &&
       remainingSeconds > 0,
+    suspendAutoRepin: connectionInterrupted,
+    recoveryOverlayOpenRef: unpinnedWarningOpenRef,
   });
 
+  useEffect(() => {
+    useExamStartCountdownStore.getState().completeExamHandoff();
+  }, []);
+
   const isIosUnguided = Platform.OS === 'ios' && guidedAccess !== 'enabled' && !isSubmitting;
+  const isAndroidUnpinned = Platform.OS === 'android' && securityEnabled && !isKioskActive && !isSubmitting;
   const paused =
     connectionInterrupted ||
     emergencySuspended ||
     isIosUnguided ||
+    isAndroidUnpinned ||
     roomEnded ||
     isLeavingExam ||
     isEndingExamRef.current ||
+    isSubmitting ||
     remainingSeconds <= 0 ||
     isReconciling;
 
@@ -1446,8 +1585,18 @@ function ExamScreenInner() {
       !isSubmitting &&
       remainingSeconds > 0,
     sessionId,
-    studentId: verifiedStudent?.id ?? null,
-    studentName: verifiedStudent?.fullName ?? null,
+    studentId:
+      String(
+        verifiedStudent?.id ||
+          verifiedStudent?.studentId ||
+          verifiedStudent?.registration_id ||
+          '',
+      ).trim() || null,
+    studentName:
+      verifiedStudent?.fullName?.trim() ||
+      verifiedStudent?.studentId ||
+      verifiedStudent?.id ||
+      'Student',
     isEndingExamRef,
     unpinnedWarningVisibleRef: unpinnedWarningOpenRef,
     lastViolationRecordedAtRef,
@@ -1546,7 +1695,9 @@ function ExamScreenInner() {
       !isEndingExamRef.current &&
       !isSubmitting &&
       remainingSeconds > 0,
-    pinConfirmed: isKioskActive,
+    sessionId,
+    reconnectCode: useLobbyStore.getState().snapshot?.examinationCode ?? null,
+    pinConfirmed: hasConfirmedPin,
     isEndingExamRef,
     warningOpenRef: unpinnedWarningOpenRef,
     lastViolationRecordedAtRef,
@@ -1554,7 +1705,14 @@ function ExamScreenInner() {
     maxViolations: examSecurity.maxViolations,
     recordViolation: examSecurity.recordViolation,
     onForceSubmit: forceSubmitForViolationLimit,
+    onResumedToExam: () => {
+      setPaused(paused);
+    },
   });
+
+  useEffect(() => {
+    setPaused(paused || unpinnedMonitor.phase !== 'EXAM');
+  }, [paused, setPaused, unpinnedMonitor.phase]);
 
   const handleReconnect = useCallback(
     async (code: string) => {
@@ -1591,6 +1749,15 @@ function ExamScreenInner() {
         const pulse = await LobbyRepository.sendHeartbeat();
         await violationPulseHandlerRef.current?.(pulse, true);
         if (isEndingExamRef.current || exitStartedRef.current) return;
+        const isPolicyViolationTermination =
+          pulse.myStatus === 'terminated' &&
+          (pulse.terminationReason === 'policy_violation' ||
+            (Number.isInteger(pulse.violationCount) &&
+              shouldAutoSubmitForViolation(pulse.violationCount as number, pulse.violationLimit)));
+        if (isPolicyViolationTermination) {
+          forceSubmitForViolationLimitRef.current?.();
+          return;
+        }
         if (
           pulse.isDeclined ||
           pulse.approvalStatus === 'declined' ||
@@ -1628,6 +1795,7 @@ function ExamScreenInner() {
           setManualReconnectFailed(true);
           return;
         }
+        clearExpectedUnpin();
         const unlocked = await unlockAfterReconnect(true);
         if (!unlocked) {
           setReconnectError('Cannot reach the proctor. Check the exam Wi-Fi and try again.');
@@ -1672,13 +1840,22 @@ function ExamScreenInner() {
     });
 
     const unsubscribe = navigation.addListener('beforeRemove', (event) => {
+      if (
+        !canBypassRecoveryPhase(unpinnedMonitor.phase) &&
+        !isEndingExamRef.current &&
+        !isLeavingExam &&
+        !isSubmitting
+      ) {
+        event.preventDefault();
+        return;
+      }
       const actionType = event.data.action.type;
       if (actionType === 'REPLACE' || actionType === 'RESET') return;
       event.preventDefault();
     });
 
     return unsubscribe;
-  }, [navigation]);
+  }, [isLeavingExam, isSubmitting, navigation, unpinnedMonitor.phase]);
 
   useEffect(() => {
     return navigation.addListener('focus', () => {
@@ -1740,7 +1917,22 @@ function ExamScreenInner() {
   const handleJumpToQuestion = useCallback(
     (questionNumber: number) => {
       const index = resolveClampedJumpIndex(questionNumber, questions.length);
-      if (index === null) return;
+      if (index === null) {
+        logJump({
+          targetIndex: questionNumber - 1,
+          questionNumber,
+          mode: navMode,
+          status: 'dropped',
+          reason: 'invalid-question-number',
+        });
+        return;
+      }
+      logDiagnostic('EXAM-JUMP-HANDLER', {
+        stage: 'before-store-update',
+        questionNumber,
+        targetIndex: index,
+        mode: navMode,
+      });
       if (__DEV__) {
         console.info('[ExamScreen] jump callback received', {
           questionNumber,
@@ -1751,6 +1943,12 @@ function ExamScreenInner() {
         });
       }
       setCurrentIndex(index);
+      logDiagnostic('EXAM-JUMP-HANDLER', {
+        stage: 'before-scroll-request',
+        questionNumber,
+        targetIndex: index,
+        mode: navMode,
+      });
       safeScrollToIndex(flatListRef.current, index, questions.length, false);
     },
     [navMode, questions.length, setCurrentIndex],
@@ -1817,6 +2015,96 @@ function ExamScreenInner() {
     void persistLocalCheckpoint();
   }, [persistLocalCheckpoint]);
 
+  const reconnectModalVisible = reconnectState !== null && !reconnectScannerOpen;
+  const navigatorModalVisible = navigatorOpen && reconnectState === null;
+  const securityOverlayVisible =
+    examSecurity.warningVisible &&
+    examSecurity.violationCount < examSecurity.maxViolations &&
+    !isSubmitting &&
+    !isEndingExamRef.current;
+  const unpinnedOverlayVisible =
+    unpinnedMonitor.warningOpen &&
+    unpinnedMonitor.warningCount < unpinnedMonitor.warningMax &&
+    reconnectState === null &&
+    !roomEnded &&
+    !isLeavingExam &&
+    !isSubmitting;
+  const submitSheetVisible = submitConfirmOpen && reconnectState === null && !roomEnded;
+  const iosPrivacyShieldVisible =
+    Platform.OS === 'ios' && isInactiveOrBackground && reconnectState === null;
+  const pinningShieldVisible =
+    Platform.OS === 'android' &&
+    !isKioskActive &&
+    !connectionInterrupted &&
+    !roomEnded &&
+    !isLeavingExam &&
+    !isSubmitting &&
+    remainingSeconds > 0;
+
+  useEffect(() => {
+    if (!EXAM_DIAGNOSTICS_ENABLED) return;
+    const securityReason = examSecurity.warningVisible
+      ? securityOverlayVisible
+        ? 'violation-warning-visible'
+        : 'violation-warning-suppressed-by-visibility-conditions'
+      : 'no-violation-warning-requested';
+    logSecurityOverlay(securityOverlayVisible, securityReason);
+    logDiagnostic('EXAM-OVERLAY-STATES', {
+      navigatorModalVisible,
+      reconnectModalVisible,
+      securityOverlayVisible,
+      unpinnedOverlayVisible,
+      submitSheetVisible,
+      iosPrivacyShieldVisible,
+      pinningShieldVisible,
+      causes: {
+        navigatorOpen,
+        reconnectState,
+        reconnectScannerOpen,
+        securityWarningRequested: examSecurity.warningVisible,
+        violationCount: examSecurity.violationCount,
+        maxViolations: examSecurity.maxViolations,
+        unpinnedWarningRequested: unpinnedMonitor.warningOpen,
+        isKioskActive,
+        connectionInterrupted,
+        roomEnded,
+        isLeavingExam,
+        isSubmitting,
+        isInactiveOrBackground,
+      },
+    });
+  }, [
+    connectionInterrupted,
+    examSecurity.maxViolations,
+    examSecurity.violationCount,
+    examSecurity.warningVisible,
+    isInactiveOrBackground,
+    isKioskActive,
+    isLeavingExam,
+    isSubmitting,
+    iosPrivacyShieldVisible,
+    navigatorModalVisible,
+    navigatorOpen,
+    pinningShieldVisible,
+    reconnectModalVisible,
+    reconnectScannerOpen,
+    reconnectState,
+    roomEnded,
+    securityOverlayVisible,
+    submitSheetVisible,
+    unpinnedMonitor.warningOpen,
+    unpinnedMonitor.warningCount,
+    unpinnedMonitor.warningMax,
+    unpinnedOverlayVisible,
+  ]);
+
+  const handleGoToLandingPageFromReconnect = useCallback(() => {
+    void exitToLanding(
+      'proctor_unreachable_exit',
+      'You returned to the landing page.',
+    );
+  }, [exitToLanding]);
+
   const reconnectModal = reconnectState !== null && !reconnectScannerOpen ? (
     <Modal
       visible
@@ -1845,6 +2133,7 @@ function ExamScreenInner() {
         onContinueExam={handleContinueAfterProctorReconnect}
         onContactProctor={leaveEndedExam}
         onErrorAction={handleProctorNetworkRetry}
+        onGoToLandingPage={handleGoToLandingPageFromReconnect}
       />
     </Modal>
   ) : null;
@@ -1884,7 +2173,14 @@ function ExamScreenInner() {
       <StatusBar hidden={true} />
 
       {SHOW_BUILD_STAMP ? (
-        <Text style={[styles.buildStamp, { color: theme.textMuted }]}>build 2026-09-28-A</Text>
+        <Text
+          accessibilityRole={EXAM_DIAGNOSTICS_ENABLED ? 'button' : undefined}
+          accessibilityHint={EXAM_DIAGNOSTICS_ENABLED ? 'Long press to share exam diagnostics.' : undefined}
+          onLongPress={EXAM_DIAGNOSTICS_ENABLED ? () => { void handleShareDiagnostics(); } : undefined}
+          style={[styles.buildStamp, { color: theme.textMuted }]}
+        >
+          {`update=${Updates.updateId ?? 'embedded'} · build=${process.env.EXPO_PUBLIC_BUILD_TIME ?? 'UNSET'} · updateCreated=${Updates.createdAt?.toISOString() ?? 'unknown'} · runtime=${Updates.runtimeVersion ?? 'unknown'} · native=${Constants.nativeBuildVersion ?? 'unknown'}`}
+        </Text>
       ) : null}
 
       {/* iOS Privacy Blackout Shield */}
@@ -1922,18 +2218,31 @@ function ExamScreenInner() {
             </View>
             <Text style={[styles.pinRequiredTitle, { color: theme.text }]}>App Pinning Required</Text>
             <Text style={[styles.pinRequiredSubtitle, { color: theme.textSecondary }]}>
-              You must approve App Pinning to continue answering the examination.
+              To continue the examination, you must pin this application. Once pinned, the examination will automatically resume.
             </Text>
             <Text style={[styles.pinRequiredInstruction, { color: theme.textMuted }]}>
-              If you tap &quot;No thanks&quot;, you cannot continue the examination. Please tap &quot;Got it&quot; on the system prompt to proceed.
+              Leaving or switching away from the application without pinning will record a security violation. Tap &quot;Got it&quot; on the system prompt to proceed.
             </Text>
+            {examLockError ? (
+              <Text style={[styles.pinRequiredInstruction, { color: '#DC2626', fontFamily: 'Poppins_500Medium' }]}>
+                {examLockError}
+              </Text>
+            ) : null}
             <Pressable
-              style={[styles.pinRequiredBtn, { backgroundColor: theme.accent, borderColor: theme.accent }]}
+              style={[
+                styles.pinRequiredBtn,
+                { backgroundColor: theme.accent, borderColor: theme.accent },
+                isRequestingLock && { opacity: 0.6 },
+              ]}
+              disabled={isRequestingLock}
               onPress={() => void requestLock()}
               accessibilityRole="button"
+              accessibilityState={{ disabled: isRequestingLock, busy: isRequestingLock }}
               accessibilityLabel="Pin Screen & Continue"
             >
-              <Text style={[styles.pinRequiredBtnText, { color: theme.onAccent }]}>Pin Screen &amp; Continue</Text>
+              <Text style={[styles.pinRequiredBtnText, { color: theme.onAccent }]}>
+                {isRequestingLock ? 'Requesting Pin…' : 'Pin Screen & Continue'}
+              </Text>
             </Pressable>
           </View>
         </View>
@@ -2070,8 +2379,6 @@ function ExamScreenInner() {
       {/* 2. Info Row: "X of 100 answered" on left, "Scroll | One by one" on right */}
       <Row style={styles.infoRow}>
         <Text
-          numberOfLines={1}
-          ellipsizeMode="tail"
           style={[styles.infoAnsweredText, { color: theme.textSecondary }]}
         >
           <Text style={[styles.infoAnsweredBold, { color: theme.text }]}>{answered}</Text>
@@ -2081,9 +2388,6 @@ function ExamScreenInner() {
         <ExamViewToggle
           mode={navMode}
           onToggle={() => handleSetNavMode(navMode === 'scroll' ? 'one_at_a_time' : 'scroll')}
-          testID="live-tutorial-view-mode"
-          tutorialRef={liveViewModeTutorial.ref}
-          onTutorialPress={liveViewModeTutorial.active ? handleTutorialViewModePress : undefined}
           disabled={paused}
         />
       </Row>
@@ -2095,8 +2399,6 @@ function ExamScreenInner() {
         currentIndex={safeIndex}
         navMode={navMode}
         disabled={paused}
-        nextTutorialRef={liveNextTutorial.ref}
-        onNextTutorialPress={liveNextTutorial.run}
         onCurrentIndexChange={setCurrentIndex}
         onVisibleIndexChange={(index) => useExamStore.getState().setCurrentIndex(index)}
         renderQuestion={(question, index) => (
@@ -2118,26 +2420,19 @@ function ExamScreenInner() {
         flaggedCount={flaggedCount}
         onOpenQuestions={openNavigator}
         onSubmit={openSubmitConfirmation}
-        questionsTutorialRef={liveQuestionsTutorial.ref}
-        onQuestionsTutorialPress={liveQuestionsTutorial.run}
-        submitTutorialRef={liveSubmitTutorial.ref}
-        onSubmitTutorialPress={liveSubmitTutorial.run}
         disabled={paused}
       />
 
       {/* Question Navigator Sheet ("Jump to question") */}
       <QuestionNavigatorSheet
         visible={navigatorOpen && reconnectState === null}
+        mode={navMode}
         onClose={closeNavigator}
         questions={questions}
         answers={answers}
         flags={flags}
         currentIndex={safeIndex}
-        onJumpToQuestion={(questionNumber) => liveQuestionNumberTutorial.run(() => handleJumpToQuestion(questionNumber))}
-        tutorialQuestionNumber={tutorialQuestionNumber}
-        tutorialQuestionRef={liveQuestionNumberTutorial.ref}
-        tutorialOverlay={<ApplicantTutorialModalHost />}
-        tutorialOnScroll={liveQuestionNumberTutorial.remeasure}
+        onJumpToQuestion={handleJumpToQuestion}
       />
 
       {/* Unified Reconnecting Overlay — full-screen Modal so it covers the exam behind it */}
@@ -2166,12 +2461,17 @@ function ExamScreenInner() {
           !isLeavingExam &&
           !isSubmitting
         }
+        phase={unpinnedMonitor.phase}
         current={unpinnedMonitor.warningCount}
         max={unpinnedMonitor.warningMax}
         message={unpinnedMonitor.violationMessage}
-        error={unpinnedMonitor.pinError}
-        isRepinning={unpinnedMonitor.isRepinning}
+        reconnectError={unpinnedMonitor.reconnectError}
+        pinError={unpinnedMonitor.pinError}
+        isBusy={unpinnedMonitor.isRepinning}
         onReturn={() => void unpinnedMonitor.returnToExam()}
+        onRetryReconnect={() => void unpinnedMonitor.retryReconnect()}
+        onOpenWifiSettings={() => void unpinnedMonitor.openWifiFromRecovery()}
+        onAgreePin={() => void unpinnedMonitor.agreeToAppPin()}
       />
 
       {/* Submit confirmation must be last so it covers the footer and exam overlays. */}
@@ -2211,8 +2511,10 @@ const styles = StyleSheet.create({
   },
   infoRow: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     alignItems: 'center',
     justifyContent: 'space-between',
+    gap: 8,
     paddingHorizontal: 16,
     paddingTop: 12,
     paddingBottom: 10,
@@ -2267,7 +2569,7 @@ const styles = StyleSheet.create({
     marginTop: 12,
   },
   oneByOneNavBtn: {
-    height: 44,
+    minHeight: 44,
     borderRadius: 12,
     borderWidth: 1,
     minWidth: 110,
@@ -2277,6 +2579,7 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     gap: 6,
     paddingHorizontal: 14,
+    paddingVertical: 8,
   },
   oneByOneNavBtnText: {
     fontSize: 14,
@@ -2360,14 +2663,14 @@ const styles = StyleSheet.create({
   },
   pinRequiredBtn: {
     width: '100%',
-    height: 44,
+    minHeight: 52,
     borderRadius: 12,
     borderWidth: 1,
     alignItems: 'center',
     justifyContent: 'center',
   },
   pinRequiredBtnText: {
-    fontSize: 15,
-    fontWeight: '600',
+    fontSize: 16,
+    fontFamily: 'Poppins_600SemiBold',
   },
 });

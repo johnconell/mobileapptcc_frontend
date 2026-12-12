@@ -162,10 +162,17 @@ export default function RoomsScreen() {
 
     const targetRoute = `/(proctor)/lobby?${query}`;
 
-    // Ended room: view-only mode for results and sync (no new lobby required)
-    if (isEnded && !isOpen) {
+    // Ended room: locked and cannot be reopened.
+    if (isEnded) {
       setModalVisible(false);
-      router.push(targetRoute as any);
+      Alert.alert(
+        'Examination Room Locked',
+        'This examination room has already ended and is locked. It cannot be opened again.',
+        [
+          { text: 'OK', style: 'cancel' },
+          { text: 'View Results', onPress: () => router.push('/(proctor)/(tabs)/results') },
+        ],
+      );
       return;
     }
 
@@ -314,6 +321,17 @@ export default function RoomsScreen() {
   };
 
   const handleSelectRoom = (item: ExamRoom) => {
+    if (item.status === 'ended') {
+      Alert.alert(
+        'Examination Room Locked',
+        'This examination room has already ended and is locked. It cannot be opened again.',
+        [
+          { text: 'OK', style: 'cancel' },
+          { text: 'View Results', onPress: () => router.push('/(proctor)/(tabs)/results') },
+        ],
+      );
+      return;
+    }
     const presentation = getRoomPresentation(item);
     if (presentation.isAssignedToOther || (!item.canOpen && item.assignedProctorName && !item.canControl)) {
       Alert.alert(
@@ -478,15 +496,21 @@ export default function RoomsScreen() {
           let indicatorLabel = 'Unassigned — Claim Room';
           let chipTone: 'success' | 'warning' | 'danger' | 'default' = 'default';
 
-          if (hasNoStudents) {
+          if (item.status === 'ended') {
+            indicatorLabel = 'Ended — Locked';
+            chipTone = 'danger';
+          } else if (hasNoStudents) {
             indicatorLabel = 'No Students — Unavailable';
             chipTone = 'danger';
           } else if (isAssignedToOther) {
             indicatorLabel = 'Assigned to Another Proctor — Locked';
             chipTone = 'danger';
           } else if (isAssignedToYou) {
-            if (isOpen) {
-              indicatorLabel = 'Assigned to You — Lobby Open';
+            if (item.status === 'in_progress') {
+              indicatorLabel = 'In Progress — Locked to You';
+              chipTone = 'success';
+            } else if (isOpen) {
+              indicatorLabel = 'Lobby Open — Locked to You';
               chipTone = 'success';
             } else {
               indicatorLabel = 'Assigned to You — Open Room';
@@ -965,13 +989,21 @@ function RoomsRedesign({
   onOpenRoom: (claimConfirmed?: boolean) => void;
 }) {
   const otherRoomCount = Math.max(0, rooms.length - (assignedRoomId ? 1 : 0));
+  const hasEndedRoomInBatch = rooms.some((item) => item.status === 'ended');
+  const selectedIsBatchLocked = Boolean(
+    selectedRoom &&
+    hasEndedRoomInBatch &&
+    selectedRoom.status !== 'lobby_open' &&
+    selectedRoom.status !== 'in_progress',
+  );
   const actionDisabled = Boolean(
     busy ||
+    selectedRoom?.status === 'ended' ||
+    selectedIsBatchLocked ||
     (selectedRoom &&
-      selectedRoom.status !== 'ended' &&
       selectedRoom.status !== 'lobby_open' &&
       selectedRoom.status !== 'in_progress' &&
-      scheduleAvailability !== 'available'),
+      (!selectedRoom.canOpen || scheduleAvailability !== 'available')),
   );
 
   if (loading) {
@@ -1010,7 +1042,9 @@ function RoomsRedesign({
               {assignedRoomId ? 'YOUR ROOM' : `AVAILABLE ROOMS · ${rooms.length}`}
             </Text>
             <Text style={[roomRedesignStyles.actionHint, { color: theme.secondaryText }]}>
-              Tap Claim Room or Open Room to enter the examination lobby.
+              {hasEndedRoomInBatch
+                ? 'You have already finished proctoring a room in this batch.'
+                : 'Tap Claim Room or Open Room to enter the examination lobby.'}
             </Text>
           </View>
         }
@@ -1020,20 +1054,31 @@ function RoomsRedesign({
         renderItem={({ item, index }) => {
           const presentation = getRoomPresentation(item);
           const isYourRoom = item.id === assignedRoomId;
-          const canShowRoomAction = item.canOpen && !presentation.hasNoStudents && !presentation.isAssignedToOther;
-          const roomActionDisabled = busy || (
-            item.status !== 'ended' &&
+          const batchCompletedByProctor =
+            hasEndedRoomInBatch &&
             item.status !== 'lobby_open' &&
-            item.status !== 'in_progress' &&
-            scheduleAvailability !== 'available'
-          );
+            item.status !== 'in_progress';
+          const canShowRoomAction =
+            !presentation.hasNoStudents &&
+            !presentation.isAssignedToOther &&
+            (item.canOpen || item.status === 'ended' || batchCompletedByProctor);
+          const roomActionDisabled =
+            busy ||
+            item.status === 'ended' ||
+            batchCompletedByProctor ||
+            !item.canOpen ||
+            (item.status !== 'lobby_open' &&
+              item.status !== 'in_progress' &&
+              scheduleAvailability !== 'available');
           const roomActionLabel = item.status === 'lobby_open' || item.status === 'in_progress'
             ? 'Enter Lobby'
             : item.status === 'ended'
-              ? 'View Results'
-              : item.claimRequired
-                ? 'Claim Room'
-                : 'Open Room';
+              ? 'Ended — Locked'
+              : batchCompletedByProctor
+                ? 'Open Room'
+                : item.claimRequired
+                  ? 'Claim Room'
+                  : 'Open Room';
           return (
             <View style={roomRedesignStyles.roomItemWrap}>
               {assignedRoomId && index === 1 ? (
@@ -1082,6 +1127,7 @@ function RoomsRedesign({
                 {canShowRoomAction ? (
                   <Pressable
                     accessibilityRole="button"
+                    accessibilityState={{ disabled: roomActionDisabled }}
                     accessibilityLabel={`${roomActionLabel} for ${item.roomName}`}
                     disabled={roomActionDisabled}
                     onPress={() => onSelectRoom(item)}

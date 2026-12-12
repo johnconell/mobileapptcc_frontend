@@ -2,10 +2,12 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { MutableRefObject } from 'react';
 import { AppState, Platform, ToastAndroid } from 'react-native';
 import * as Network from 'expo-network';
+import * as ScreenCapture from 'expo-screen-capture';
 import {
-  consumeExpectedUnpin,
   ExamSecurityService,
+  isExpectedUnpinActive,
   isPinned,
+  isScreenInteractive,
 } from '@/features/examinations/services/ExamSecurityService';
 import { ExamLifecycle } from '@/features/examinations/services/examLifecycle';
 import { SecurityRepository } from '@/features/examinations/repositories/SecurityRepository';
@@ -17,6 +19,10 @@ import {
   shouldIgnoreBlockedBackPress,
   VIOLATION_DEDUPE_WINDOW_MS,
 } from '@/features/examinations/services/unpinnedViolation';
+import {
+  isExpectedBackground,
+  scheduleClearExpectedBackground,
+} from '@/features/examinations/services/expectedBackground';
 import {
   clampViolationLimit,
   shouldAutoSubmitForViolation,
@@ -100,6 +106,7 @@ export function useExamSecurity(options: UseExamSecurityOptions) {
   }, [paused]);
 
   const handleExitAttempt = useCallback(() => {
+    if (isExpectedBackground()) return;
     const now = Date.now();
     if (
       !canRecordExitAttempt({
@@ -113,7 +120,7 @@ export function useExamSecurity(options: UseExamSecurityOptions) {
           warningVisibleRef.current || pausedRef.current || Boolean(unpinnedWarningVisibleRef?.current),
         now,
         suppressUntil: suppressUntilRef.current,
-        lastExitRecordedAt: lastViolationAtRef.current,
+        lastExitRecordedAt: localLastExitRecordedAtRef.current,
         dedupeMs: VIOLATION_DEDUPE_WINDOW_MS,
       })
     ) {
@@ -121,38 +128,21 @@ export function useExamSecurity(options: UseExamSecurityOptions) {
     }
 
     exitInFlightRef.current = true;
-    lastViolationAtRef.current = now;
+    localLastExitRecordedAtRef.current = now;
     void (async () => {
       try {
-        const result = await recordViolation(
+        // Log exit/backgrounding anomaly for monitoring only (contributes 0 official violations).
+        await recordViolation(
           'EXIT_EXAMINATION',
-          'The examinee left the examination app.',
+          'Monitoring log: examinee attempted to exit or background the examination screen.',
         );
-        if (!result || !enabled || maxViolationsHandledRef.current) return;
-
-        if (shouldAutoSubmitForViolation(result.violationCount, result.maxViolations)) {
-          maxViolationsHandledRef.current = true;
-          armedRef.current = false;
-          warningVisibleRef.current = false;
-          pausedRef.current = true;
-          setPaused(true);
-          setWarningVisible(false);
-          onMaxViolations?.();
-          return;
-        }
-
-        pausedRef.current = true;
-        warningVisibleRef.current = true;
-        setPaused(true);
-        setWarningVisible(true);
-        setWarningMessage('Your attempt to leave the examination was recorded and sent to your proctor.');
       } catch (error) {
-        console.error('[SECURITY INCIDENT] Could not record exit event.', error);
+        console.error('[SECURITY INCIDENT] Could not record exit monitoring event.', error);
       } finally {
         exitInFlightRef.current = false;
       }
     })();
-  }, [enabled, isEndingExamRef, lastViolationAtRef, onMaxViolations, recordViolation, unpinnedWarningVisibleRef]);
+  }, [enabled, isEndingExamRef, recordViolation, unpinnedWarningVisibleRef]);
 
   const handleBackAttempt = useCallback(() => {
     if (!enabled || isEndingExamRef?.current || ExamLifecycle.peek().status !== 'ACTIVE') return;
@@ -170,8 +160,8 @@ export function useExamSecurity(options: UseExamSecurityOptions) {
         }
         return;
       }
-      // Only record if the app is no longer active/pinned and no expected unpin is in flight.
-      if (Platform.OS === 'android' && consumeExpectedUnpin()) return;
+      // Only log monitoring event if no expected unpin is in flight.
+      if (Platform.OS === 'android' && isExpectedUnpinActive()) return;
       handleExitAttempt();
     })();
   }, [enabled, handleExitAttempt, isEndingExamRef]);
@@ -187,6 +177,13 @@ export function useExamSecurity(options: UseExamSecurityOptions) {
     enabled,
     onBackAttempt: () => {
       handleBackAttempt();
+    },
+    onMultiWindow: () => {
+      if (!enabled || isEndingExamRef?.current || ExamLifecycle.peek().status !== 'ACTIVE') return;
+      void recordViolation(
+        'MULTI_WINDOW',
+        'Monitoring log: multi-window or split-screen layout detected.',
+      ).catch(() => undefined);
     },
   });
 
@@ -241,16 +238,39 @@ export function useExamSecurity(options: UseExamSecurityOptions) {
       }
     };
 
+    let screenshotSub: { remove?: () => void } | null = null;
+    if (typeof (ScreenCapture as any).addScreenshotListener === 'function') {
+      try {
+        screenshotSub = (ScreenCapture as any).addScreenshotListener(() => {
+          if (
+            cancelled ||
+            !enabled ||
+            isEndingExamRef?.current ||
+            ExamLifecycle.peek().status !== 'ACTIVE'
+          ) {
+            return;
+          }
+          void recordViolation(
+            'SCREENSHOT_ATTEMPT',
+            'Monitoring log: screenshot attempt detected during examination.',
+          ).catch(() => undefined);
+        });
+      } catch {
+        screenshotSub = null;
+      }
+    }
+
     const appStateSub = AppState.addEventListener('change', (state) => {
       if (state === 'active') {
         clearBackgroundGrace();
+        scheduleClearExpectedBackground();
         handleReturnToExam();
         return;
       }
 
       // Transient 'inactive' states (system gesture hint, notification shade,
       // keyboard, dialogs) must never count as a violation.
-      if (state !== 'background') {
+      if (state !== 'background' || isExpectedBackground()) {
         return;
       }
 
@@ -263,15 +283,22 @@ export function useExamSecurity(options: UseExamSecurityOptions) {
               !enabled ||
               isEndingExamRef?.current ||
               ExamLifecycle.peek().status !== 'ACTIVE' ||
-              AppState.currentState !== 'background'
+              AppState.currentState !== 'background' ||
+              isExpectedBackground()
             ) {
               return;
             }
             if (Platform.OS === 'android') {
               const pinned = await isPinned().catch(() => false);
-              if (pinned || consumeExpectedUnpin()) return;
+              if (pinned || isExpectedUnpinActive()) return;
+              // Power button / screen timeout: already logged once as SCREEN_OFF
+              // by useUnpinnedViolationMonitor. Do not double-log it here.
+              if ((await isScreenInteractive()) === false) return;
             }
-            handleExitAttempt();
+            void recordViolation(
+              'APP_BACKGROUND',
+              'Monitoring log: application backgrounded or switched while examination was active.',
+            ).catch(() => undefined);
           })();
         }, BACKGROUND_EXIT_GRACE_MS);
       }
@@ -281,9 +308,10 @@ export function useExamSecurity(options: UseExamSecurityOptions) {
       cancelled = true;
       armedRef.current = false;
       clearBackgroundGrace();
+      screenshotSub?.remove?.();
       appStateSub.remove();
     };
-  }, [enabled, handleExitAttempt, handleReturnToExam, isEndingExamRef]);
+  }, [enabled, handleExitAttempt, handleReturnToExam, isEndingExamRef, recordViolation]);
 
   const acknowledgeWarning = useCallback(() => {
     warningVisibleRef.current = false;

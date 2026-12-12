@@ -764,6 +764,7 @@ export const OfflineExamRepository = {
     reason: 'reschedule' | 'questions' | 'fingerprint' | 'stale_day' | null;
     message: string;
     contentFingerprint?: string;
+    sessionExpired?: boolean;
   }> {
     const todayCheck = await OfflineStore.isPackDownloadedToday();
     if (!todayCheck.downloadedToday) {
@@ -889,7 +890,8 @@ export const OfflineExamRepository = {
         message,
         contentFingerprint: data.content_fingerprint,
       };
-    } catch {
+    } catch (error) {
+      const is401 = error instanceof ApiError && error.status === 401;
       return {
         checked: false,
         updateRequired: false,
@@ -900,7 +902,10 @@ export const OfflineExamRepository = {
         questionsChangedToday: 0,
         registrationCount: 0,
         reason: null,
-        message: 'Could not reach the server to check for pack updates.',
+        sessionExpired: is401,
+        message: is401
+          ? 'Your session expired. Please sign in again.'
+          : 'Could not reach the server to check for pack updates.',
       };
     }
   },
@@ -1551,6 +1556,7 @@ export const OfflineExamRepository = {
           examination_room_id: result.examination_room_id ?? null,
           question_bank_id: result.question_bank_id ?? resolvePackQuestionBankId(pack),
           exam_set: result.exam_set || null,
+          violation_count: result.violation_count ?? 0,
           submitted_at: result.submitted_at,
           answers: result.answers.map(({ exam_question_id, selected_answer }) => ({
             exam_question_id,

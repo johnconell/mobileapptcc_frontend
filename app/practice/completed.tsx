@@ -1,6 +1,6 @@
 import React from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
-import { useRouter } from 'expo-router';
+import { useRootNavigation, useRouter } from 'expo-router';
 import Animated, { FadeInDown } from 'react-native-reanimated';
 import { Check, Mail, RotateCcw, Home } from 'lucide-react-native';
 import { ExamineeRedesignChrome } from '@/features/examinations/components/ExamineeRedesignChrome';
@@ -11,9 +11,11 @@ import {
   examineeRedesignLayout,
   useExamineeRedesignTheme,
 } from '@/shared/theme/examineeRedesign';
+import { resetRootToLanding } from '@/features/examinations/services/studentNavigation';
 
 export default function PracticeCompletedScreen() {
   const router = useRouter();
+  const rootNavigation = useRootNavigation();
   const theme = useExamineeRedesignTheme();
   const answers = usePracticeStore((s) => s.answers);
   const questions = usePracticeStore((s) => s.questions);
@@ -34,7 +36,7 @@ export default function PracticeCompletedScreen() {
 
   const handleReturnHome = () => {
     resetPractice();
-    router.replace('/' as any);
+    if (!resetRootToLanding(rootNavigation)) router.replace('/' as any);
   };
 
   const handleReplayTutorial = () => {

@@ -335,6 +335,51 @@ test('scenario: expired authentication - 401 Unauthorized halts immediately at a
   }
 });
 
+test('third violation while connected immediately submits with policy_violation', async (context) => {
+  const { PeerExamClient } = await import('./peerExamClient');
+  const { appStorage } = await import('@/shared/services/storage');
+  const { STORAGE_KEYS } = await import('@/shared/constants');
+  const { shouldAutoSubmitForViolation } = await import('@/shared/utils/violationLimit');
+  await appStorage.setItem(STORAGE_KEYS.participationToken, 'token-connected-policy-test');
+  const calls: Array<{ path: string; body: Record<string, unknown> }> = [];
+  context.mock.method(PeerExamClient, 'isActive', async () => true);
+  context.mock.method(
+    PeerExamClient,
+    'request',
+    async <T>(path: string, options?: { body?: unknown }): Promise<T> => {
+      calls.push({ path, body: (options?.body ?? {}) as Record<string, unknown> });
+      return { submitted: true, alreadySubmitted: false, items_total: 3 } as T;
+    },
+  );
+  assert.equal(shouldAutoSubmitForViolation(3, 3), true);
+  await ExamSubmissionStore.save({ ...dummySubmission, finalReason: 'policy_violation', status: 'pending' });
+
+  const result = await ExamSubmissionCoordinator.deliver();
+  assert.equal(result?.status, 'confirmed');
+  assert.equal(calls.filter((call) => call.path === '/submit').length, 1);
+  assert.equal(calls.find((call) => call.path === '/submit')?.body.final_reason, 'policy_violation');
+});
+
+test('policy-violation submission stays retrying after terminal server responses and beyond max attempts', async (context) => {
+  const { PeerExamClient } = await import('./peerExamClient');
+  context.mock.method(PeerExamClient, 'isActive', async () => true);
+  context.mock.method(PeerExamClient, 'request', async () => {
+    throw Object.assign(new Error('server temporarily refuses submit'), { status: 403 });
+  });
+  await ExamSubmissionStore.save({
+    ...dummySubmission,
+    finalReason: 'policy_violation',
+    status: 'pending',
+    attemptCount: dummySubmission.maxAttempts - 1,
+  });
+
+  const result = await ExamSubmissionCoordinator.deliver();
+  assert.equal(result?.status, 'retrying');
+  assert.equal(result?.attemptCount, dummySubmission.maxAttempts);
+  assert.ok(result?.nextRetryAt);
+  ExamSubmissionCoordinator.cancelScheduledRetry();
+});
+
 test('scenario: repeated taps - concurrent delivery calls acquire lock and execute exactly once', async () => {
   await ExamSubmissionStore.save(dummySubmission);
 
@@ -425,7 +470,7 @@ test('max violations reached sends final_reason = policy_violation and flushes q
   const { STORAGE_KEYS } = await import('@/shared/constants');
 
   await appStorage.deleteItem('tcc.security.incidents.enc');
-  await appStorage.deleteItem('tcc.security.violation-counts.v1');
+  await appStorage.deleteItem('tcc.security.violation-counts.v2');
   await appStorage.setItem(STORAGE_KEYS.participationToken, 'token-policy-test');
 
   let online = false;
@@ -450,16 +495,21 @@ test('max violations reached sends final_reason = policy_violation and flushes q
     },
   );
 
-  // Record Nth violation while offline; delivery is deferred in encrypted queue
-  const recorded = await SecurityRepository.recordViolation({
-    sessionId: 'sess-policy-1',
-    studentId: 'stud-policy-1',
-    studentName: 'Policy Student',
-    type: 'UNPINNED',
-    message: 'The examinee unpinned the app during the examination.',
-  });
+  // Reach the third strike offline; all three incidents stay in the encrypted queue.
+  let recorded: Awaited<ReturnType<typeof SecurityRepository.recordViolation>> | null = null;
+  for (let index = 0; index < 3; index += 1) {
+    recorded = await SecurityRepository.recordViolation({
+      sessionId: 'sess-policy-1',
+      studentId: 'stud-policy-1',
+      studentName: 'Policy Student',
+      type: 'UNPINNED',
+      message: `The examinee unpinned the app (${index + 1}).`,
+      eventId: `7336dd0${index}-f354-41de-9c57-d7c2a4f1d02${index}`,
+    });
+  }
   await SecurityRepository.flushPending();
-  assert.equal(recorded.violation.type, 'UNPINNED');
+  assert.equal(recorded?.violation.type, 'UNPINNED');
+  assert.equal(recorded?.violationCount, 3);
 
   // Save finalized submission triggered by reaching violation limit
   await ExamSubmissionStore.save({

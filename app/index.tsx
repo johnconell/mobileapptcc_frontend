@@ -1,6 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
 import {
-  Animated,
   Pressable,
   Text,
   View,
@@ -12,7 +11,7 @@ import {
 } from 'react-native';
 import { Redirect, useRouter, useLocalSearchParams } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { ArrowDown, LogIn, Mail, RefreshCw, Sparkles } from 'lucide-react-native';
+import { LogIn, Mail, RefreshCw, Sparkles } from 'lucide-react-native';
 import { APP_NAME, SCHOOL_NAME } from '@/shared/constants';
 import { typography } from '@/shared/theme';
 import { Button } from '@/shared/components/ui/Button';
@@ -25,6 +24,7 @@ import {
 } from '@/features/authentication/services/proctorSessionBootstrap';
 import { useSettingsStore } from '@/features/settings/stores/settingsStore';
 import { usePracticeStore } from '@/features/practice/practiceStore';
+import { TryExaminationCallout } from '@/features/practice/components/TryExaminationCallout';
 import { VersionInfo } from '@/shared/components/VersionInfo';
 import { clearApplicantExamMaterial } from '@/features/applicants/services/applicantExamCleanup';
 import { useAppTheme } from '@/shared/hooks/useAppTheme';
@@ -67,31 +67,9 @@ export default function HomeScreen() {
   const [showLogoutCleanupWarning, setShowLogoutCleanupWarning] = useState(false);
   const handledExitNoticeRef = useRef<string | null>(null);
 
-  // Gentle bouncing animation for the "Try Examination" pointing arrow
-  const arrowBounce = useRef(new Animated.Value(0)).current;
-
   useEffect(() => {
     console.info('[LANDING] first render', { from: params.from ?? null, stay: params.stay ?? null });
   }, []);
-
-  useEffect(() => {
-    const animation = Animated.loop(
-      Animated.sequence([
-        Animated.timing(arrowBounce, {
-          toValue: 6,
-          duration: 650,
-          useNativeDriver: true,
-        }),
-        Animated.timing(arrowBounce, {
-          toValue: 0,
-          duration: 650,
-          useNativeDriver: true,
-        }),
-      ]),
-    );
-    animation.start();
-    return () => animation.stop();
-  }, [arrowBounce]);
 
   const showPendingExitNotice = React.useCallback(async () => {
     const { appStorage } = await import('@/shared/services/storage');
@@ -388,29 +366,7 @@ export default function HomeScreen() {
           />
         </View>
 
-        {/* Animated Pointing Arrow & Callout */}
-        <Animated.View
-          style={[
-            styles.tryExamPointerWrap,
-            { transform: [{ translateY: arrowBounce }] },
-          ]}
-        >
-          <View
-            style={[
-              styles.tryExamCallout,
-              {
-                backgroundColor: designTheme.warningBackground,
-                borderColor: designTheme.warningBorder,
-              },
-            ]}
-          >
-            <Sparkles size={14} color={designTheme.gold} />
-            <Text style={[styles.tryExamCalloutText, { color: designTheme.text }]}>
-              First time? Tap below to try Practice Mode!
-            </Text>
-            <ArrowDown size={15} color={designTheme.gold} strokeWidth={2.5} />
-          </View>
-        </Animated.View>
+        <TryExaminationCallout message="First time? Tap below to try Practice Mode!" />
 
         <Pressable
           accessibilityRole="button"
@@ -720,30 +676,6 @@ const styles = StyleSheet.create({
   primaryButtonText: {
     fontSize: 16,
     fontFamily: typography.subtitle.fontFamily,
-  },
-  tryExamPointerWrap: {
-    alignItems: 'center',
-    marginBottom: 8,
-    marginTop: 6,
-  },
-  tryExamCallout: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingHorizontal: 14,
-    paddingVertical: 7,
-    borderRadius: 20,
-    borderWidth: 1.5,
-    gap: 6,
-    elevation: 3,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.12,
-    shadowRadius: 4,
-  },
-  tryExamCalloutText: {
-    fontSize: 12,
-    fontFamily: typography.subtitle.fontFamily,
-    fontWeight: '700',
   },
   practiceButton: {
     minHeight: examineeRedesignLayout.buttonHeight,

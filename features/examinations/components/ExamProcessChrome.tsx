@@ -23,6 +23,7 @@ type ExamProcessChromeProps = {
   stepLabel?: string;
   children: React.ReactNode;
   footer?: React.ReactNode;
+  stickyFooter?: boolean;
   scroll?: boolean;
   contentStyle?: StyleProp<ViewStyle>;
   onBack?: () => void;
@@ -35,6 +36,7 @@ export function ExamProcessChrome({
   stepLabel,
   children,
   footer,
+  stickyFooter = false,
   scroll = true,
   contentStyle,
   onBack,
@@ -83,14 +85,18 @@ export function ExamProcessChrome({
         <View style={styles.topSpacer} />
       )}
       {scroll ? (
-        <ScrollView
-          contentContainerStyle={styles.scrollContent}
-          keyboardShouldPersistTaps="handled"
-          showsVerticalScrollIndicator={false}
-        >
-          {body}
-          {footer}
-        </ScrollView>
+        <>
+          <ScrollView
+            style={styles.scroll}
+            contentContainerStyle={styles.scrollContent}
+            keyboardShouldPersistTaps="handled"
+            showsVerticalScrollIndicator={false}
+          >
+            {body}
+            {!stickyFooter ? footer : null}
+          </ScrollView>
+          {stickyFooter && footer ? <View style={styles.stickyFooter}>{footer}</View> : null}
+        </>
       ) : (
         <View style={styles.fill}>
           {body}
@@ -202,12 +208,20 @@ const styles = StyleSheet.create({
     fontFamily: 'Poppins_500Medium',
   },
   topSpacer: { height: 8 },
+  scroll: { flex: 1 },
   scrollContent: {
     flexGrow: 1,
     alignItems: 'center',
     paddingBottom: 24,
   },
   fill: { flex: 1, alignItems: 'center' },
+  stickyFooter: {
+    paddingHorizontal: 4,
+    paddingTop: 12,
+    paddingBottom: 4,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: '#7A1F2B33',
+  },
   card: {
     borderWidth: 1,
     borderRadius: 16,

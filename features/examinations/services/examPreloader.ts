@@ -39,7 +39,7 @@ export type ExamScheduleMetadata = {
   endTime?: string;
 };
 
-type ExaminationSettings = {
+export type ExaminationSettings = {
   duration_minutes?: number;
   max_violations?: number;
   disconnect_grace_seconds?: number;
@@ -47,6 +47,13 @@ type ExaminationSettings = {
   shuffle_questions?: boolean;
   shuffle_categories?: boolean;
   shuffle_both?: boolean;
+};
+
+export type VerifiedPreloadedExamPackage = {
+  sessionId: string;
+  questions: Question[];
+  durationMinutes?: number;
+  examinationSettings?: ExaminationSettings | null;
 };
 
 type PreloadEncryptedPayload = {
@@ -482,11 +489,32 @@ export const ExamPreloader = {
     }
   },
 
-  async getPreloadedQuestions(): Promise<Question[]> {
+  async getVerifiedPreloadedPackage(
+    expectedSessionId?: string,
+    allowLegacyUpgrade = true,
+  ): Promise<VerifiedPreloadedExamPackage | null> {
+    const startedAt = Date.now();
     const decrypted = await this.getPreloadedPayload();
     if (!decrypted || !decrypted.questions?.length) {
       console.log('[STARTUP] Exam Pack Missing');
-      return [];
+      console.log('[TRACE]', {
+        ts: new Date().toISOString(),
+        event: 'exam-package-cache-check',
+        result: 'missing',
+        elapsedMs: Date.now() - startedAt,
+      });
+      return null;
+    }
+
+    if (expectedSessionId && decrypted.sessionId !== expectedSessionId) {
+      console.warn('[STARTUP] Cached exam package does not match the current session.');
+      console.log('[TRACE]', {
+        ts: new Date().toISOString(),
+        event: 'exam-package-cache-check',
+        result: 'session-mismatch',
+        elapsedMs: Date.now() - startedAt,
+      });
+      return null;
     }
 
     const currentHash = await computeQuestionPackHash(decrypted.questions);
@@ -496,33 +524,62 @@ export const ExamPreloader = {
       const legacyHash = await computeLegacyQuestionHash(decrypted.questions);
       if (legacyHash === decrypted.hash) {
         hashVerified = true;
-        decrypted.hash = currentHash;
-        try {
-          const encryptedBlob = await encryptJson(decrypted);
-          if (Platform.OS === 'web' || !FileSystem.documentDirectory) {
-            await appStorage.setItem(WEB_PRELOAD_KEY, encryptedBlob);
-          } else {
-            await FileSystem.writeAsStringAsync(PRELOAD_FILE, encryptedBlob);
+        if (allowLegacyUpgrade) {
+          decrypted.hash = currentHash;
+          try {
+            const encryptedBlob = await encryptJson(decrypted);
+            if (Platform.OS === 'web' || !FileSystem.documentDirectory) {
+              await appStorage.setItem(WEB_PRELOAD_KEY, encryptedBlob);
+            } else {
+              await FileSystem.writeAsStringAsync(PRELOAD_FILE, encryptedBlob);
+            }
+            await appStorage.setItem(PRELOAD_HASH_KEY, currentHash);
+          } catch {
+            /* keep questions even if re-persist fails */
           }
-          await appStorage.setItem(PRELOAD_HASH_KEY, currentHash);
-        } catch {
-          /* keep questions even if re-persist fails */
         }
-        console.log('[STARTUP] Hash Verified (legacy payload upgraded)');
+        console.log(
+          allowLegacyUpgrade
+            ? '[STARTUP] Hash Verified (legacy payload upgraded)'
+            : '[STARTUP] Hash Verified (legacy payload)',
+        );
       }
     }
 
     if (!hashVerified) {
       console.error('[STARTUP] Hash verification failed — pack kept, exam will not open until re-download');
       emitProgress(progressFromPayload(decrypted, false));
-      return [];
+      console.log('[TRACE]', {
+        ts: new Date().toISOString(),
+        event: 'exam-package-cache-check',
+        result: 'invalid',
+        elapsedMs: Date.now() - startedAt,
+      });
+      return null;
     }
 
     emitProgress(progressFromPayload(decrypted, true));
     console.log('[STARTUP] Exam Pack Found');
     console.log(`[STARTUP] Questions Loaded ${decrypted.questions.length}`);
     console.log('[STARTUP] Hash Verified');
-    return decrypted.questions;
+    console.log('[TRACE]', {
+      ts: new Date().toISOString(),
+      event: 'exam-package-cache-check',
+      result: 'verified',
+      elapsedMs: Date.now() - startedAt,
+      questionCount: decrypted.questions.length,
+    });
+    return {
+      sessionId: decrypted.sessionId,
+      questions: decrypted.questions,
+      durationMinutes: decrypted.durationMinutes,
+      examinationSettings: decrypted.examinationSettings,
+    };
+  },
+
+  async getPreloadedQuestions(expectedSessionId?: string): Promise<Question[]> {
+    const preloaded = await this.getVerifiedPreloadedPackage(expectedSessionId);
+    return preloaded?.questions ?? [];
   },
 
   async getReadinessSnapshot(): Promise<ExamPackProgress> {
@@ -540,10 +597,10 @@ export const ExamPreloader = {
     return currentProgress;
   },
 
-  async verifyIntegrity(): Promise<boolean> {
+  async verifyIntegrity(expectedSessionId?: string): Promise<boolean> {
     try {
-      const questions = await this.getPreloadedQuestions();
-      return Boolean(questions && questions.length > 0 && currentProgress.hashVerified);
+      const preloaded = await this.getVerifiedPreloadedPackage(expectedSessionId);
+      return Boolean(preloaded?.questions.length && currentProgress.hashVerified);
     } catch {
       return false;
     }

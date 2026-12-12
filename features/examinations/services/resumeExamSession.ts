@@ -1,3 +1,5 @@
+import { Platform } from 'react-native';
+import * as Crypto from 'expo-crypto';
 import { STORAGE_KEYS } from '@/shared/constants';
 import { appStorage } from '@/shared/services/storage';
 import type { Question, StudentRecord } from '@/shared/types';
@@ -16,6 +18,11 @@ import { clearApplicantExamMaterial } from '@/features/applicants/services/appli
 import { isExamLocked, stopExamLock } from '@/features/examinations/services/ExamSecurityService';
 import { hasValidLocalStudentParticipation } from '@/features/monitoring/services/reconnectExitPolicy';
 import { ExamSubmissionStore } from '@/features/examinations/services/examSubmissionStore';
+import {
+  loadUnpinRecoveryState,
+  saveUnpinRecoveryState,
+} from '@/features/examinations/services/unpinRecoveryStateMachine';
+import { clampViolationLimit } from '@/shared/utils/violationLimit';
 
 type StoredStudentProgress = {
   registrationId?: number;
@@ -295,18 +302,25 @@ export async function tryResumeStudentExam(): Promise<ResumeExamResult> {
           ? 'lobby_open'
           : roomStatus;
 
-  // Only restore the exam UI when the proctor still has this room running.
-  // Never trust stale local ACTIVE alone — that traps disconnected students
-  // after the exam has already ended.
-  if (effectiveRoomStatus === 'in_progress') {
-    await ExamLifecycle.applyFromServer('in_progress', { sessionId });
+  const checkpoint = await ExamProgressStore.load();
+  const wasExamActive = ExamLifecycle.peek().status === 'ACTIVE';
+  const hasLocalExamCheckpoint = Boolean(checkpoint && checkpoint.sessionId === sessionId);
+  const shouldResumeIntoExam =
+    effectiveRoomStatus === 'in_progress' ||
+    (effectiveRoomStatus === 'unreachable' && (wasExamActive || hasLocalExamCheckpoint));
+
+  // Restore the exam UI when the proctor has the room running, or when the
+  // examinee's phone restarted mid-exam and needs to reconnect on the exam screen.
+  if (shouldResumeIntoExam) {
+    if (effectiveRoomStatus === 'in_progress') {
+      await ExamLifecycle.applyFromServer('in_progress', { sessionId });
+    }
 
     const questions = await ExamPreloader.getPreloadedQuestions();
     if (!questions.length) {
       return { ok: true, route: '/(student)/lobby' };
     }
 
-    const checkpoint = await ExamProgressStore.load();
     const duration =
       (await ExamPreloader.getCachedDuration()) ||
       Math.max(1, Math.ceil((checkpoint?.remainingSeconds ?? 5400) / 60));
@@ -395,17 +409,37 @@ export async function tryResumeStudentExam(): Promise<ResumeExamResult> {
       });
     }
 
+    const wasActiveBeforeResume = ExamLifecycle.peek().status === 'ACTIVE';
+    let currentViolationCount = 0;
     if (Number.isInteger(heartbeat?.violationCount)) {
       const { SecurityRepository } = await import('@/features/examinations/repositories/SecurityRepository');
       const studentKey = String(student.id || student.studentId);
-      const syncedCount = await SecurityRepository.syncViolationCount(
+      currentViolationCount = await SecurityRepository.syncViolationCount(
         sessionId,
         studentKey,
         heartbeat!.violationCount as number,
         heartbeat!.violationLimit,
       ).catch(() => heartbeat!.violationCount as number);
-      if (syncedCount > 0) {
+      if (currentViolationCount > 0) {
         await appStorage.setItem('tcc.student.violation_resume_notice_pending', '1').catch(() => undefined);
+      }
+    }
+
+    if (Platform.OS === 'android' && wasActiveBeforeResume && effectiveRoomStatus === 'in_progress') {
+      const stillPinned = await isExamLocked().catch(() => false);
+      if (!stillPinned) {
+        const existingRecovery = await loadUnpinRecoveryState(sessionId).catch(() => null);
+        if (!existingRecovery) {
+          await saveUnpinRecoveryState(sessionId, {
+            phase: 'VIOLATION',
+            violationRecorded: false,
+            violationCount: currentViolationCount,
+            maxViolations: clampViolationLimit(heartbeat?.violationLimit),
+            reconnectError: null,
+            pinError: null,
+            unpinEventId: Crypto.randomUUID(),
+          });
+        }
       }
     }
 

@@ -27,6 +27,45 @@ export function parseStartPulse(raw: unknown): StartPulse | null {
   };
 }
 
+export function hasProctorEndedExam(
+  pulse: {
+    roomStatus?: string | null;
+    status?: string | null;
+    authorityStatus?: string | null;
+  } | null,
+  lifecycleEnded = false,
+): boolean {
+  if (lifecycleEnded) return true;
+  const roomStatus = String(pulse?.roomStatus ?? pulse?.status ?? '').trim().toLowerCase();
+  return (
+    roomStatus === 'ended' ||
+    roomStatus === 'idle' ||
+    String(pulse?.authorityStatus ?? '').trim().toUpperCase() === 'ENDED'
+  );
+}
+
+export function resolveStartSignal(
+  pulse: StartPulse | null,
+): { startAt: string; serverTime?: string } | null {
+  if (!pulse) return null;
+  const roomStatus = pulse.roomStatus.toLowerCase();
+  if (
+    roomStatus === 'ended' ||
+    (roomStatus !== 'in_progress' && pulse.authorityStatus?.toUpperCase() !== 'ACTIVE')
+  ) {
+    return null;
+  }
+  const startAt = [pulse.startAt, pulse.startedAt].find(
+    (value): value is string => Boolean(value && Number.isFinite(Date.parse(value))),
+  );
+  if (!startAt) return null;
+  const serverTime =
+    pulse.serverTime && Number.isFinite(Date.parse(pulse.serverTime))
+      ? pulse.serverTime
+      : undefined;
+  return { startAt, ...(serverTime ? { serverTime } : {}) };
+}
+
 export function shouldNavigateToExam(input: {
   authority: AuthorityStatus;
   moduleReady: boolean;
@@ -83,5 +122,66 @@ export function simulateStartPropagation(input: {
   return { navigated, authority };
 }
 
+export const START_COUNTDOWN_SECONDS = 10;
+export const EXAM_START_COUNTDOWN_SECONDS = START_COUNTDOWN_SECONDS;
 export const STUDENT_MONITOR_INTERVAL_MS = 2000;
 export const MAX_SUPPORTED_STUDENTS = 60;
+
+export function resolveStartCountdownDisplay(input: {
+  startAt: string | null;
+  clockOffsetMs: number;
+  clockOffsetReady: boolean;
+  now: number;
+  pathname: string;
+  isPracticeMode: boolean;
+  handoffPending: boolean;
+  hasHandoffError: boolean;
+}): {
+  inPractice: boolean;
+  alreadyOnExam: boolean;
+  remainingMs: number | null;
+  countingDown: boolean;
+  shouldHandoff: boolean;
+  showCountdownOverlay: boolean;
+  visible: boolean;
+  count: number;
+} {
+  const normalizedPath = (input.pathname || '').trim();
+  const isPracticeRoute =
+    normalizedPath === '/practice' || normalizedPath.startsWith('/practice/');
+  const isExplicitNonPracticeRoute = normalizedPath.length > 0 && !isPracticeRoute;
+  const inPractice = isPracticeRoute || (Boolean(input.isPracticeMode) && !isExplicitNonPracticeRoute);
+  const alreadyOnExam = !inPractice && normalizedPath.includes('/exam');
+  const remainingMs =
+    input.startAt && input.clockOffsetReady
+      ? Date.parse(input.startAt) - (input.now + input.clockOffsetMs)
+      : null;
+  const countingDown = Boolean(input.startAt && remainingMs !== null && remainingMs > 0);
+  const shouldHandoff = Boolean(
+    input.startAt &&
+      input.clockOffsetReady &&
+      remainingMs !== null &&
+      remainingMs <= 0 &&
+      !alreadyOnExam,
+  );
+  const showCountdownOverlay = Boolean(countingDown && !alreadyOnExam);
+  const visible = Boolean(
+    (showCountdownOverlay || input.handoffPending || input.hasHandoffError) &&
+      !alreadyOnExam,
+  );
+  const count =
+    remainingMs === null
+      ? START_COUNTDOWN_SECONDS
+      : Math.min(START_COUNTDOWN_SECONDS, Math.max(1, Math.ceil(remainingMs / 1000)));
+
+  return {
+    inPractice,
+    alreadyOnExam,
+    remainingMs,
+    countingDown,
+    shouldHandoff,
+    showCountdownOverlay,
+    visible,
+    count,
+  };
+}

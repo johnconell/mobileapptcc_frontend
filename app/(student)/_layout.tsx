@@ -42,48 +42,48 @@ export default function StudentLayout() {
   );
   return (
     <View style={{ flex: 1, backgroundColor: theme.surface0 }}>
-    <Stack
-      screenOptions={{
-        headerShown: false,
-        contentStyle: { backgroundColor: theme.surface0 },
-        animation: 'slide_from_right',
-      }}
-    >
-      <Stack.Screen name="scan" />
-      <Stack.Screen name="enter-code" />
-      <Stack.Screen name="passkey" />
-      <Stack.Screen name="verify" />
-      <Stack.Screen name="confirmation" />
-      <Stack.Screen
-        name="lobby"
-        options={{
-          gestureEnabled: false,
-          fullScreenGestureEnabled: false,
-          animation: 'fade',
-        }}
-      />
-      <Stack.Screen
-        name="exam"
-        options={{
-          gestureEnabled: false,
-          fullScreenGestureEnabled: false,
-          animation: 'none',
-          headerShown: false,
-        }}
-      />
-      <Stack.Screen
-        name="submitting"
-        options={{
-          gestureEnabled: false,
-          fullScreenGestureEnabled: false,
-          animation: 'fade',
-        }}
-      />
-      <Stack.Screen name="completed" />
-    </Stack>
-    {Platform.OS === 'ios' && protectedRoute && guidedAccess !== 'enabled' ? (
-      <GuidedAccessBlocked status={guidedAccess} onCheck={refreshGuidedAccess} inExam={route === 'exam'} />
-    ) : null}
+        <Stack
+          screenOptions={{
+            headerShown: false,
+            contentStyle: { backgroundColor: theme.surface0 },
+            animation: 'slide_from_right',
+          }}
+        >
+          <Stack.Screen name="scan" />
+          <Stack.Screen name="enter-code" />
+          <Stack.Screen name="passkey" />
+          <Stack.Screen name="verify" />
+          <Stack.Screen name="confirmation" />
+          <Stack.Screen
+            name="lobby"
+            options={{
+              gestureEnabled: false,
+              fullScreenGestureEnabled: false,
+              animation: 'fade',
+            }}
+          />
+          <Stack.Screen
+            name="exam"
+            options={{
+              gestureEnabled: false,
+              fullScreenGestureEnabled: false,
+              animation: 'none',
+              headerShown: false,
+            }}
+          />
+          <Stack.Screen
+            name="submitting"
+            options={{
+              gestureEnabled: false,
+              fullScreenGestureEnabled: false,
+              animation: 'fade',
+            }}
+          />
+          <Stack.Screen name="completed" />
+        </Stack>
+        {Platform.OS === 'ios' && protectedRoute && guidedAccess !== 'enabled' ? (
+          <GuidedAccessBlocked status={guidedAccess} onCheck={refreshGuidedAccess} inExam={route === 'exam'} />
+        ) : null}
     </View>
   );
 }

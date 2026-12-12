@@ -54,12 +54,36 @@ export class ErrorBoundary extends Component<Props, State> {
   };
 
   private handleGoHome = async () => {
-    this.setState({ hasError: false });
     try {
+      const { useProctorStore } = await import('@/features/proctors/stores/proctorStore');
+      if (useProctorStore.getState().profile) {
+        if (typeof __DEV__ !== 'undefined' && __DEV__) {
+          console.info('[ERROR BOUNDARY] starting safe proctor teardown before home reset');
+        }
+        const { AuthRepository } = await import('@/features/authentication/repositories/AuthRepository');
+        await AuthRepository.logout().catch((error) => {
+          if (typeof __DEV__ !== 'undefined' && __DEV__) {
+            console.warn('[ERROR BOUNDARY] proctor teardown reported a cleanup failure', {
+              errorName: error instanceof Error ? error.name : 'UnknownError',
+            });
+          }
+        });
+      }
+
+      const { resetRootToPublicLanding } = await import('@/shared/utils/rootNavigation');
+      if (resetRootToPublicLanding()) return;
+
       const { router } = await import('expo-router');
+      router.dismissAll();
       router.replace('/');
     } catch {
-      // ignore
+      try {
+        const { router } = await import('expo-router');
+        router.dismissAll();
+        router.replace('/');
+      } catch {
+        // Keep the visible fallback if navigation cannot be recovered.
+      }
     }
   };
 
@@ -94,7 +118,7 @@ export class ErrorBoundary extends Component<Props, State> {
 
           <View style={styles.buttonRow}>
             <TouchableOpacity style={styles.secondaryButton} onPress={this.handleGoHome}>
-              <Text style={styles.secondaryButtonText}>Return to Home</Text>
+              <Text style={styles.secondaryButtonText}>Back to Home</Text>
             </TouchableOpacity>
 
             <TouchableOpacity style={styles.button} onPress={this.handleReset}>

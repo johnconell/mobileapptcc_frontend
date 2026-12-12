@@ -25,6 +25,7 @@ import { ExamSecurityService } from '@/features/examinations/services/ExamSecuri
 import { RESULTS_CHANGED_EVENT } from '@/features/synchronization/services/offlineStore';
 
 import { useAppTheme } from '@/shared/hooks/useAppTheme';
+import { useProctorStore } from '@/features/proctors/stores/proctorStore';
 
 const BRAND = '#7A1F2B';
 const FAB_SIZE = 62;
@@ -332,6 +333,13 @@ export default function ProctorTabsLayout() {
   useEffect(() => {
     if (Platform.OS !== 'android') return;
     const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
+      // A logout resets auth immediately, but this listener can remain mounted
+      // briefly while the nested navigator changes from tabs to Login. Never
+      // route a stale back event to a protected tab during that transition.
+      if (!useProctorStore.getState().profile) {
+        console.info('[PROCTOR NAVIGATION] Ignoring tab back after logout');
+        return true;
+      }
       const currentTab = segments[segments.length - 1];
       if (currentTab && currentTab !== 'dashboard') {
         router.replace('/(proctor)/(tabs)/dashboard');

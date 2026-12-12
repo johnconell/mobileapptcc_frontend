@@ -33,6 +33,7 @@ export type PracticeTutorialStepId =
   | 'done';
 
 export interface PracticeState {
+  isPracticeMode: boolean;
   returnRoute: '/' | '/(student)/lobby';
 
   // Session details
@@ -68,6 +69,7 @@ export interface PracticeState {
   hasAnsweredCurrent: boolean;
 
   // Actions
+  setPracticeMode: (active: boolean) => void;
   setPasskey: (key: string) => void;
   setAgreed: (agreed: boolean) => void;
   selectAnswer: (questionId: string, choice: ChoiceKey) => void;

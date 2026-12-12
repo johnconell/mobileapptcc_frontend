@@ -3,6 +3,7 @@ import { describe, it } from 'node:test';
 import {
   MAX_SUPPORTED_STUDENTS,
   STUDENT_MONITOR_INTERVAL_MS,
+  hasProctorEndedExam,
   parseStartPulse,
   resolveRouteUuid,
   shouldNavigateToExam,
@@ -44,6 +45,14 @@ describe('examination start signal', () => {
       authorityStatus: 'ACTIVE',
       startSeq: undefined,
     });
+  });
+
+  it('recognizes ended and closed proctor sessions as an exam end signal', () => {
+    assert.equal(hasProctorEndedExam({ roomStatus: 'ended' }), true);
+    assert.equal(hasProctorEndedExam({ status: 'idle' }), true);
+    assert.equal(hasProctorEndedExam({ authorityStatus: 'ENDED' }), true);
+    assert.equal(hasProctorEndedExam({ roomStatus: 'in_progress' }), false);
+    assert.equal(hasProctorEndedExam(null, true), true);
   });
 
   it('parses the scheduled start timestamp and server clock reference', () => {

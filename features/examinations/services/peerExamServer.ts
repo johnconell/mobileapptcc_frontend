@@ -41,6 +41,7 @@ import {
   validateOfflineHostRoom,
   validateOfflineProctorRoom,
 } from '@/features/examinations/services/offlineRoomAssignment';
+import { EXAM_START_COUNTDOWN_SECONDS } from '@/features/examinations/services/examStartCoordinator';
 import type {
   ExamTerminationReason,
   LobbySnapshot,
@@ -56,7 +57,20 @@ import {
 export const PEER_PORT = 9777;
 export const PEER_PATH_PREFIX = '/p2p';
 export const MAX_ROOM_CAPACITY = 30;
-const COUNTED_VIOLATION_TYPES = new Set(['UNPINNED', 'EXIT_EXAMINATION']);
+const COUNTED_VIOLATION_TYPES = new Set(['UNPINNED']);
+const ALLOWED_SECURITY_INCIDENT_TYPES = new Set([
+  'UNPINNED',
+  'EXIT_EXAMINATION',
+  'APP_BACKGROUND',
+  'SCREEN_OFF',
+  'SCREEN_ON',
+  'SCREENSHOT_ATTEMPT',
+  'SCREEN_RECORDING_ATTEMPT',
+  'APP_SWITCH',
+  'WIFI_DISCONNECT',
+  'MULTI_WINDOW',
+  'ANOMALY',
+]);
 /** A missed heartbeat is reflected in the proctor roster without changing
  * the persisted attempt or deleting the student's seat. */
 export const PEER_HEARTBEAT_TIMEOUT_MS = STUDENT_HEARTBEAT_TIMEOUT_MS;
@@ -213,6 +227,7 @@ type JsonResponse = {
 };
 
 let session: PeerSessionState | null = null;
+let proctorAppForeground = true;
 let routesRegistered = false;
 let running = false;
 export type PeerListenerState = 'live' | 'reconnecting' | 'unavailable' | 'stopped';
@@ -613,6 +628,32 @@ function waitForPeerListenerLive(timeoutMs = 1500): Promise<boolean> {
   });
 }
 
+async function ensurePeerListenerBound(
+  mod: HttpServerModule,
+  options: { timeoutMs?: number; forceRebind?: boolean } = {},
+): Promise<boolean> {
+  const timeoutMs = options.timeoutMs ?? 2000;
+  const forceRebind = Boolean(options.forceRebind);
+  if (!forceRebind && running && listenerState === 'live') return true;
+  if (!forceRebind && listenerState === 'reconnecting') {
+    const becameLive = await waitForPeerListenerLive(1500);
+    if (becameLive) return true;
+  }
+  const shouldStopFirst = forceRebind || listenerState !== 'stopped';
+  if (shouldStopFirst) {
+    try {
+      mod.stop();
+    } catch {
+      // Listener may already be stopped or closed.
+    }
+    // Give Android's ExpoHttpServerModule a brief tick to close the old socket
+    // and deliver its async STOPPED event before binding the new listener.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  bindPeerListener(mod);
+  return waitForPeerListenerLive(timeoutMs);
+}
+
 function persist(): Promise<void> {
   // Network rebinding, heartbeats, and answer checkpoints can arrive at the
   // same time. Serialize encrypted writes so a network metadata write cannot
@@ -869,7 +910,7 @@ function statusPayload(student: PeerStudentState | null, token?: string) {
     startSeq: session.startSeq ?? 0,
     startedAt: session.startedAt,
     startAt: session.startAt ?? session.startedAt,
-    serverTime: Date.now(),
+    serverTime: new Date().toISOString(),
     v: session.startSeq ?? (session.status === 'in_progress' ? 2 : 1),
   };
 }
@@ -902,7 +943,7 @@ function restoreStudentPresenceOnRequest(
       return true;
     }
     if (state.status === 'in_progress' && (student.approvalStatus ?? 'approved') === 'approved') {
-      student.status = 'taking_exam';
+      student.status = student.startPhase === 'entered' ? 'taking_exam' : 'waiting';
       return true;
     }
   }
@@ -971,7 +1012,7 @@ function startExamWatchdog() {
         console.log('[SERVER] Auto-ending examination — time expired.');
         endingExam = true;
         try {
-          await PeerExamServer.endExam();
+          await PeerExamServer.endExam('time_expired');
         } catch (err) {
           console.warn('[SERVER] Auto-end on time failed:', err);
         } finally {
@@ -1081,7 +1122,10 @@ async function buildSnapshot(state: PeerSessionState): Promise<LobbySnapshot> {
         warning++;
         taking++;
     }
-    else if (student.status === 'terminated') terminated++;
+    else if (student.status === 'terminated') {
+      terminated++;
+      if (s.submittedAt || s.submissionConfirmed) finished++;
+    }
     else if (student.status === 'disconnected') disconnected++;
   }
 
@@ -1403,6 +1447,7 @@ function registerRoutes(mod: HttpServerModule) {
       mode: 'offline',
       status: session ? 'ready' : 'idle',
       session_status: session?.status ?? null,
+      proctor_active: proctorAppForeground,
     });
   };
   secureRoute(p('/health'), 'GET', handleHealth);
@@ -2848,6 +2893,7 @@ function registerRoutes(mod: HttpServerModule) {
       applicant_name: student.fullName,
       attendance_status: 'present',
       exam_set: assignedExamSet,
+      violation_count: student.violationCount ?? 0,
       ...graded,
       submitted_at: now,
       synced: false,
@@ -2902,7 +2948,7 @@ function registerRoutes(mod: HttpServerModule) {
     const rawAttemptRef = body.attempt_ref;
     const rawDeviceId = body.device_id;
     const rawOccurredAt = body.occurred_at;
-    const validTypes = COUNTED_VIOLATION_TYPES;
+    const validTypes = ALLOWED_SECURITY_INCIDENT_TYPES;
     if (
       !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(clientEventId) ||
       !validTypes.has(type) ||
@@ -2928,10 +2974,21 @@ function registerRoutes(mod: HttpServerModule) {
       ) {
         return fail(409, 'This incident ID was already used with different incident data.');
       }
+      if (
+        existing.kind !== 'audit' &&
+        COUNTED_VIOLATION_TYPES.has(existing.type) &&
+        student.violationCount >= clampViolationLimit(session.violationLimit)
+      ) {
+        student.status = 'terminated';
+        student.terminationReason = 'policy_violation';
+        await forcePersist();
+        notify();
+      }
       return ok({
         acknowledged: true,
         violation_id: existing.id,
-        violation_count: existing.violationCount,
+        violation_count: student.violationCount,
+        counts_as_violation: existing.kind !== 'audit' && COUNTED_VIOLATION_TYPES.has(existing.type),
         duplicate: true,
         lobby_status: student.status,
       });
@@ -2941,7 +2998,12 @@ function registerRoutes(mod: HttpServerModule) {
       return fail(403, 'Security incident device does not match the joined device.');
     }
 
-    const violationCount = student.violationCount + 1;
+    const isOfficialViolation =
+      COUNTED_VIOLATION_TYPES.has(type) &&
+      session.status === 'in_progress' &&
+      !student.submittedAt &&
+      student.violationCount < clampViolationLimit(session.violationLimit);
+    const violationCount = isOfficialViolation ? student.violationCount + 1 : student.violationCount;
     const violation: PeerViolation = {
       id: ++session.violationSeq,
       clientEventId,
@@ -2949,7 +3011,7 @@ function registerRoutes(mod: HttpServerModule) {
       studentName: student.fullName,
       studentId: student.applicantCode,
       type,
-      kind: 'violation',
+      kind: isOfficialViolation ? 'violation' : 'audit',
       message,
       attemptRef,
       deviceId: providedDeviceId || student.deviceId || null,
@@ -2957,6 +3019,13 @@ function registerRoutes(mod: HttpServerModule) {
       occurredAt,
     };
     student.violationCount = violationCount;
+    if (isOfficialViolation && violationCount >= clampViolationLimit(session.violationLimit)) {
+      // The proctor is authoritative for the LAN exam: lock this student out
+      // as soon as the third distinct unpin is durably recorded.
+      student.status = 'terminated';
+      student.terminationReason = 'policy_violation';
+      student.lastActivityAt = violation.occurredAt;
+    }
     student.lastActivityAt = violation.occurredAt;
     session.violations.push(violation);
     invalidateSnapshot();
@@ -2967,6 +3036,7 @@ function registerRoutes(mod: HttpServerModule) {
       acknowledged: true,
       violation_id: violation.id,
       violation_count: violationCount,
+      counts_as_violation: isOfficialViolation,
       duplicate: false,
       lobby_status: student.status,
     });
@@ -3081,6 +3151,7 @@ function registerRoutes(mod: HttpServerModule) {
       startPhase: student.startPhase,
       startSeq: session.startSeq ?? 0,
       myStatus: student.status,
+      terminationReason: student.terminationReason ?? null,
       approvalStatus: student.approvalStatus ?? 'approved',
       violationCount: student.violationCount,
       violationLimit: clampViolationLimit(session.violationLimit),
@@ -3456,6 +3527,10 @@ export function resolveNumericScheduleId(
 export const PeerExamServer = {
   isSupported: isPeerHostingSupported,
 
+  setProctorForeground(isForeground: boolean): void {
+    proctorAppForeground = isForeground;
+  },
+
   subscribe(listener: () => void): () => void {
     listeners.push(listener);
     return () => {
@@ -3496,7 +3571,9 @@ export const PeerExamServer = {
       session.students = session.students ?? {};
       session.violations = session.violations ?? [];
       session.violations = session.violations.filter(
-        (violation) => violation.kind === 'audit' || COUNTED_VIOLATION_TYPES.has(violation.type),
+        (violation) =>
+          violation.kind === 'audit' ||
+          ALLOWED_SECURITY_INCIDENT_TYPES.has(violation.type),
       );
       session.violationSeq = Math.max(
         Number(session.violationSeq ?? 0),
@@ -3505,13 +3582,14 @@ export const PeerExamServer = {
       session.tokenMap = Object.fromEntries(
         Object.values(session.students).map((student) => [student.token, student.registrationId]),
       );
+      const sessionLimit = clampViolationLimit(session.violationLimit);
       for (const student of Object.values(session.students || {})) {
-        student.violationCount = session.violations.filter(
+        student.violationCount = Math.min(sessionLimit, session.violations.filter(
           (violation) =>
             violation.kind !== 'audit' &&
             COUNTED_VIOLATION_TYPES.has(violation.type) &&
             violation.registration_id === student.registrationId,
-        ).length;
+        ).length);
         student.answers = student.answers ?? {};
         student.flags = student.flags ?? {};
         student.currentIndex = Number.isInteger(student.currentIndex) ? student.currentIndex : 0;
@@ -3542,23 +3620,18 @@ export const PeerExamServer = {
     hostNetworkKey = restoredNetwork.key;
     session.wifiSsid = restoredNetwork.wifiSsid;
     session.wifiBssid = restoredNetwork.wifiBssid;
-    if (listenerState === 'stopped') {
-      try {
-        bindPeerListener(mod);
-      } catch (error) {
-        running = false;
-        listenerState = 'stopped';
-        routesRegistered = false;
-        notify();
-        console.error('[PEER RESTORE] Failed to rebind the LAN listener:', error);
-        return false;
-      }
+    let listenerLive = false;
+    try {
+      listenerLive = await ensurePeerListenerBound(mod);
+    } catch (error) {
+      running = false;
+      listenerState = 'stopped';
+      routesRegistered = false;
+      notify();
+      console.error('[PEER RESTORE] Failed to rebind the LAN listener:', error);
+      return false;
     }
 
-    // expo-http-server reports STARTED asynchronously. Wait briefly so the
-    // restored lobby can offer a truthful LAN status and students do not race
-    // the listener during the first cold-start render.
-    const listenerLive = await waitForPeerListenerLive();
     if (!listenerLive) {
       listenerState = 'unavailable';
       running = false;
@@ -3827,16 +3900,20 @@ export const PeerExamServer = {
       activePeerSessions.clear();
     }
 
-    if (listenerState === 'stopped') {
-      try {
-        bindPeerListener(mod);
-      } catch (err) {
-        running = false;
-        listenerState = 'stopped';
-        routesRegistered = false;
-        notify();
-        console.warn('[SERVER] Could not start server (may be already running):', err);
+    const networkChanged = lan.ip !== previousHost || lan.key !== previousNetworkKey;
+    try {
+      const listenerLive = await ensurePeerListenerBound(mod, {
+        forceRebind: !reopening || networkChanged,
+      });
+      if (!listenerLive) {
+        console.warn('[SERVER] Native HTTP listener did not report live within startup window.');
       }
+    } catch (err) {
+      running = false;
+      listenerState = 'stopped';
+      routesRegistered = false;
+      notify();
+      console.warn('[SERVER] Could not start server (may be already running):', err);
     }
 
     await ExamSecurityService.startExamHostKeepAlive();
@@ -3868,7 +3945,7 @@ export const PeerExamServer = {
     }
     console.log('[PROCTOR] Examination Started');
     const now = new Date();
-    const startAtIso = new Date(now.getTime() + 5_000).toISOString();
+    const startAtIso = new Date(now.getTime() + EXAM_START_COUNTDOWN_SECONDS * 1000).toISOString();
     // Requests still waiting for a proctor decision cannot become late
     // admissions once the examination starts. Keep the record for audit and
     // let the student receive a clear declined/blocked result.
@@ -3951,7 +4028,9 @@ export const PeerExamServer = {
     return buildSnapshot(session);
   },
 
-  async endExam(): Promise<LobbySnapshot> {
+  async endExam(
+    terminationReason: 'time_expired' | 'proctor_terminated' = 'proctor_terminated',
+  ): Promise<LobbySnapshot> {
     if (!session) throw new Error('Open the room lobby first.');
     if (session.status === 'lobby_open') {
       throw new Error('Examination has not started. Close the lobby instead.');
@@ -3972,7 +4051,7 @@ export const PeerExamServer = {
     for (const student of Object.values(session.students)) {
       if (student.status !== 'terminated') {
         student.status = 'finished';
-        student.terminationReason = student.terminationReason ?? 'time_expired';
+        student.terminationReason = student.terminationReason ?? terminationReason;
       }
 
       // Auto-grade in-flight answers for students who didn't explicitly submit
@@ -3991,6 +4070,7 @@ export const PeerExamServer = {
           applicant_name: student.fullName,
           attendance_status: 'present',
           exam_set: assignedExamSet,
+          violation_count: student.violationCount ?? 0,
           ...graded,
           submitted_at: now,
           synced: false,
@@ -4037,10 +4117,11 @@ export const PeerExamServer = {
     if (session.status === 'in_progress') {
       throw new Error('Examination has started. Use End Examination instead.');
     }
+    const wasEnded = session.status === 'ended';
     const scheduleId = session.scheduleId;
     const roomId = session.roomId;
     await this.reset();
-    if (roomId != null) {
+    if (roomId != null && !wasEnded) {
       await OfflineStore.clearOpenedRoom(scheduleId, roomId);
     }
   },

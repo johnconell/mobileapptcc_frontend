@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react';
+import { AppState } from 'react-native';
 import { ExamSecurityService } from '@/features/examinations/services/ExamSecurityService';
 
 interface UseKioskModeOptions {
@@ -51,8 +52,17 @@ export function useKioskMode(options: UseKioskModeOptions) {
 
     void start();
 
+    // Display off/on (power button) or any return to foreground: restore the
+    // window-level protections that Android may drop behind the keyguard.
+    const appStateSub = AppState.addEventListener('change', (state) => {
+      if (state === 'active' && !cancelled) {
+        void ExamSecurityService.restoreExamModeAfterResume();
+      }
+    });
+
     return () => {
       cancelled = true;
+      appStateSub.remove();
       backLock?.remove();
       multiWindowSub?.remove();
       void ExamSecurityService.disableSecureExamMode();

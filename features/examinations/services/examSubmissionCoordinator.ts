@@ -370,7 +370,8 @@ export const ExamSubmissionCoordinator = {
 
       // Case: Terminal Non-Transient Failure (401, 403, 404, 422)
       // Do NOT retry automatically. Switch to action_required.
-      if (!classified.isTransient) {
+      const mustKeepViolationLimitBlocked = current.finalReason === 'policy_violation';
+      if (!classified.isTransient && !mustKeepViolationLimitBlocked) {
         current.status = 'action_required';
         current.nextRetryAt = null;
         await ExamSubmissionStore.save(current);
@@ -380,7 +381,7 @@ export const ExamSubmissionCoordinator = {
 
       // Case: Transient failure (Network / Server 5xx)
       current.attemptCount += 1;
-      if (current.attemptCount >= current.maxAttempts) {
+      if (!mustKeepViolationLimitBlocked && current.attemptCount >= current.maxAttempts) {
         // Bounded limit reached without response
         current.status = 'action_required';
         current.nextRetryAt = null;

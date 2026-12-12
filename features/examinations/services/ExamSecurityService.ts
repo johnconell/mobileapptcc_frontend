@@ -1,19 +1,19 @@
-import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake';
 import Constants from 'expo-constants';
 import * as ScreenCapture from 'expo-screen-capture';
 import * as ScreenOrientation from 'expo-screen-orientation';
 import { BackHandler, Dimensions, NativeEventEmitter, NativeModules, Platform } from 'react-native';
 import type { ExamSecurityCapabilities } from '@/shared/types';
+import { logDiagnostic, logPinningState } from '@/features/examinations/utils/examDiagnostics';
 import { appStorage } from '@/shared/services/storage';
 import {
   WIFI_RECOVERY_RETURN_LIMIT_MS,
   WIFI_RECOVERY_STARTED_AT_KEY,
   wifiRecoveryExceededReturnLimit,
 } from './wifiRecoveryPolicy';
+import { markExpectedBackground } from './expectedBackground';
 export { WIFI_RECOVERY_RETURN_LIMIT_MS, WIFI_RECOVERY_STARTED_AT_KEY } from './wifiRecoveryPolicy';
 
 const EXAM_MODE_KEY = 'tcc-exam-kiosk';
-const KEEP_AWAKE_TAG = 'tcc-exam-kiosk-awake';
 
 export type ExamSecurityListener = {
   remove: () => void;
@@ -25,6 +25,7 @@ export type ExpectedUnpinReason =
   | 'auto_submit'
   | 'proctor_ended'
   | 'proctor_kicked'
+  | 'proctor_disconnect'
   | 'wifi_recovery'
   | 'max_notice_closed';
 
@@ -37,6 +38,7 @@ type NativeKioskBridge = {
   setImmersiveMode?: (enabled: boolean) => Promise<void>;
   blockMultiWindow?: (enabled: boolean) => Promise<void>;
   isLocked?: () => Promise<boolean>;
+  getLockTaskModeState?: () => Promise<number>;
   startExamHostService?: () => Promise<void>;
   stopExamHostService?: () => Promise<void>;
   startStudentExamService?: () => Promise<void>;
@@ -52,14 +54,71 @@ type NativeKioskBridge = {
   getPreferredLanIp?: () => Promise<string | null>;
   startLockTaskMonitoring?: () => Promise<void>;
   stopLockTaskMonitoring?: () => Promise<void>;
+  isInteractive?: () => Promise<boolean>;
 };
 
 const EXPECTED_UNPIN_TTL_MS = 2000;
 let expectedUnpinReason: { reason: ExpectedUnpinReason; expiresAt: number } | null = null;
 let wifiRecoveryReturnCheck: Promise<{ found: boolean; exceededLimit: boolean }> | null = null;
+let examImmersiveEnabled = false;
+let examKeyboardVisible = false;
+let submitInputFocused = false;
+let immersiveReapplyPending = false;
+
+function reapplyImmersiveModeWhenSafe(): void {
+  // TEMPORARY DEBUG-ONLY immersive state tracing; no decision depends on logs.
+  const canReapply =
+    immersiveReapplyPending &&
+    examImmersiveEnabled &&
+    !examKeyboardVisible &&
+    !submitInputFocused;
+  logDiagnostic('EXAM-IMMERSIVE-REAPPLY-CHECK', {
+    pending: immersiveReapplyPending,
+    enabled: examImmersiveEnabled,
+    keyboardVisible: examKeyboardVisible,
+    inputFocused: submitInputFocused,
+    canReapply,
+  });
+  if (!canReapply) return;
+  immersiveReapplyPending = false;
+  logDiagnostic('EXAM-IMMERSIVE-SET', { enabled: true, cause: 'keyboard-hidden' });
+  void getNativeBridge()?.setImmersiveMode?.(true).catch((error) => {
+    logDiagnostic('EXAM-IMMERSIVE-ERROR', {
+      cause: 'keyboard-hidden',
+      error: error instanceof Error ? error.message : String(error),
+    });
+    // The native kiosk bridge is unavailable in Expo Go.
+  });
+}
+
+/** Keep immersive bars hidden around the submit keyboard without changing pinning state. */
+export function setExamKeyboardInteractionState(state: {
+  keyboardVisible?: boolean;
+  inputFocused?: boolean;
+}): void {
+  const wasKeyboardVisible = examKeyboardVisible;
+  if (state.keyboardVisible !== undefined) examKeyboardVisible = state.keyboardVisible;
+  if (state.inputFocused !== undefined) submitInputFocused = state.inputFocused;
+  if (wasKeyboardVisible && !examKeyboardVisible) immersiveReapplyPending = true;
+  logDiagnostic('EXAM-IMMERSIVE-KEYBOARD-STATE', {
+    incoming: state,
+    wasKeyboardVisible,
+    keyboardVisible: examKeyboardVisible,
+    inputFocused: submitInputFocused,
+    reapplyPending: immersiveReapplyPending,
+  });
+  reapplyImmersiveModeWhenSafe();
+}
+
+const PROCTOR_DISCONNECT_UNPIN_TTL_MS = 15_000;
 
 export function expectProgrammaticUnpin(reason: ExpectedUnpinReason): void {
-  expectedUnpinReason = { reason, expiresAt: Date.now() + EXPECTED_UNPIN_TTL_MS };
+  expectedUnpinReason = {
+    reason,
+    expiresAt: Date.now() + (reason === 'proctor_disconnect'
+      ? PROCTOR_DISCONNECT_UNPIN_TTL_MS
+      : EXPECTED_UNPIN_TTL_MS),
+  };
 }
 
 export function isExpectedUnpinActive(): boolean {
@@ -93,8 +152,10 @@ export async function consumeWifiRecoveryReturn(): Promise<{ found: boolean; exc
   return wifiRecoveryReturnCheck;
 }
 
+let activePinListenerCount = 0;
+
 export function addPinStateListener(
-  listener: (event: { pinned: boolean; initial?: boolean }) => void,
+  listener: (event: { pinned: boolean; initial?: boolean; interactive?: boolean; cause?: string }) => void,
 ): { remove: () => void } | null {
   if (Platform.OS !== 'android') return null;
   const bridge = getNativeBridge();
@@ -104,15 +165,76 @@ export function addPinStateListener(
     const reason = event?.reason;
     if (isExpectedUnpinReason(reason)) expectProgrammaticUnpin(reason);
   });
-  const subscription = emitter.addListener('onLockTaskModeChanged', listener);
-  void bridge.startLockTaskMonitoring().catch(() => undefined);
+  const subscription = emitter.addListener(
+    'onLockTaskModeChanged',
+    (event: { pinned: boolean; initial?: boolean }) => {
+      logPinningState(
+        event.pinned,
+        event.initial ? 'native-lock-task-initial-state' : 'native-lock-task-mode-changed',
+        Boolean(event.initial),
+      );
+      listener(event);
+    },
+  );
+  const focusLostSubscription = emitter.addListener('onWindowFocusLost', () => {
+    logDiagnostic('EXAM-KIOSK-FOCUS', { focused: false, cause: 'native-window-focus-lost' });
+  });
+  const focusGainedSubscription = emitter.addListener('onWindowFocusGained', () => {
+    logDiagnostic('EXAM-KIOSK-FOCUS', { focused: true, cause: 'native-window-focus-gained' });
+    void ExamSecurityService.restoreExamModeAfterResume();
+  });
+  const screenOffAttemptSubscription = emitter.addListener(
+    'onScreenOffAttempt',
+    (event: { timestamp?: number } | undefined) => {
+      logDiagnostic('EXAM-KIOSK-SCREEN-OFF-ATTEMPT', {
+        timestamp: event?.timestamp ?? Date.now(),
+      });
+    },
+  );
+  const stateCheckSubscription = emitter.addListener(
+    'onLockTaskStateCheck',
+    (event: { pinned: boolean; state?: number; cause?: string; interactive?: boolean }) => {
+      logPinningState(event.pinned, `native-${event.cause ?? 'state-check'}`);
+      listener({ pinned: event.pinned, interactive: event.interactive, cause: event.cause });
+    },
+  );
+  activePinListenerCount += 1;
+  if (activePinListenerCount === 1) {
+    void bridge.startLockTaskMonitoring().catch(() => undefined);
+  }
+  let removed = false;
   return {
     remove: () => {
+      if (removed) return;
+      removed = true;
       subscription.remove();
       expectedSubscription.remove();
-      void bridge.stopLockTaskMonitoring?.().catch(() => undefined);
+      focusLostSubscription.remove();
+      focusGainedSubscription.remove();
+      screenOffAttemptSubscription.remove();
+      stateCheckSubscription.remove();
+      activePinListenerCount = Math.max(0, activePinListenerCount - 1);
+      if (activePinListenerCount === 0) {
+        void bridge.stopLockTaskMonitoring?.().catch(() => undefined);
+      }
     },
   };
+}
+
+export function addScreenOffAttemptListener(
+  listener: (event: { timestamp?: number }) => void,
+): { remove: () => void } | null {
+  if (Platform.OS !== 'android') return null;
+  const bridge = getNativeBridge();
+  if (!bridge) return null;
+  const emitter = new NativeEventEmitter(NativeModules.ExamKioskModule);
+  const sub = emitter.addListener(
+    'onScreenOffAttempt',
+    (event: { timestamp?: number } | undefined) => {
+      listener({ timestamp: event?.timestamp ?? Date.now() });
+    },
+  );
+  return { remove: () => sub.remove() };
 }
 
 function isExpectedUnpinReason(reason: unknown): reason is ExpectedUnpinReason {
@@ -121,6 +243,7 @@ function isExpectedUnpinReason(reason: unknown): reason is ExpectedUnpinReason {
     reason === 'auto_submit' ||
     reason === 'proctor_ended' ||
     reason === 'proctor_kicked' ||
+    reason === 'proctor_disconnect' ||
     reason === 'wifi_recovery' ||
     reason === 'max_notice_closed';
 }
@@ -206,6 +329,7 @@ export async function stopExamLock(reason: ExpectedUnpinReason = 'student_submit
 export async function openWifiSettings(): Promise<boolean> {
   if (Platform.OS !== 'android') return false;
   try {
+    markExpectedBackground('wifi_settings');
     expectProgrammaticUnpin('wifi_recovery');
     return (await getNativeBridge()?.openWifiSettings?.()) === true;
   } catch {
@@ -220,27 +344,80 @@ export async function openWifiSettings(): Promise<boolean> {
 export async function isPinned(): Promise<boolean> {
   if (Platform.OS !== 'android') return false;
   try {
-    const bridge = getNativeBridge();
-    const readLockState = (bridge?.isPinned ?? bridge?.isLocked)?.bind(bridge);
-    if (!readLockState) return false;
-    let timeout: ReturnType<typeof setTimeout> | undefined;
-    try {
-      return await Promise.race([
-        readLockState(),
-        new Promise<never>((_, reject) => {
-          timeout = setTimeout(() => reject(new Error('Lock state query timed out.')), LOCK_TASK_TIMEOUT_MS);
-        }),
-      ]);
-    } finally {
-      if (timeout) clearTimeout(timeout);
-    }
+    return await readLockTaskPinnedState();
   } catch {
     return false;
   }
 }
 
+export async function readLockTaskPinnedState(): Promise<boolean> {
+  if (Platform.OS !== 'android') return false;
+  const bridge = getNativeBridge();
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    if (bridge?.getLockTaskModeState) {
+      const state = await Promise.race([
+        bridge.getLockTaskModeState(),
+        new Promise<never>((_, reject) => {
+          timeout = setTimeout(() => reject(new Error('Lock state query timed out.')), LOCK_TASK_TIMEOUT_MS);
+        }),
+      ]);
+      if (state !== 0 && state !== 1 && state !== 2) {
+        throw new Error(`Unknown Android lock-task state: ${state}`);
+      }
+      return state === 1 || state === 2;
+    }
+
+    const readLockState = (bridge?.isPinned ?? bridge?.isLocked)?.bind(bridge);
+    if (!readLockState) throw new Error('Android lock-task state is unavailable.');
+    return await Promise.race([
+      readLockState(),
+      new Promise<never>((_, reject) => {
+        timeout = setTimeout(() => reject(new Error('Lock state query timed out.')), LOCK_TASK_TIMEOUT_MS);
+      }),
+    ]);
+  } finally {
+    if (timeout) clearTimeout(timeout);
+  }
+}
+
 export async function isExamLocked(): Promise<boolean> {
   return isPinned();
+}
+
+/**
+ * Android only: whether the display is on (PowerManager.isInteractive).
+ * Returns null when unknown (iOS, Expo Go, or a native build without the
+ * method) so callers can keep their previous behaviour.
+ */
+export async function isScreenInteractive(): Promise<boolean | null> {
+  if (Platform.OS !== 'android') return null;
+  const read = getNativeBridge()?.isInteractive;
+  if (typeof read !== 'function') return null;
+  try {
+    return (await read()) === true;
+  } catch {
+    return null;
+  }
+}
+
+export async function readRawLockTaskModeState(): Promise<{ raw: string; pinned: boolean }> {
+  if (Platform.OS !== 'android') return { raw: 'non-android', pinned: false };
+  const bridge = getNativeBridge();
+  try {
+    if (typeof bridge?.getLockTaskModeState === 'function') {
+      const state = await bridge.getLockTaskModeState();
+      return { raw: String(state), pinned: state === 1 || state === 2 };
+    }
+    const readLockState = (bridge?.isPinned ?? bridge?.isLocked)?.bind(bridge);
+    if (readLockState) {
+      const pinned = Boolean(await readLockState());
+      return { raw: pinned ? 'pinned(bool)' : '0(bool)', pinned };
+    }
+    return { raw: 'no-bridge', pinned: false };
+  } catch {
+    return { raw: 'err', pinned: false };
+  }
 }
 
 /** Android-only interface scan used when the OS primary route is cellular. */
@@ -362,6 +539,7 @@ export const ExamSecurityService = {
   async requestBatteryOptimizationExemption(): Promise<boolean> {
     if (Platform.OS !== 'android') return false;
     try {
+      markExpectedBackground('battery_optimization');
       return (await getNativeBridge()?.requestBatteryOptimizationExemption?.()) ?? false;
     } catch {
       return false;
@@ -404,12 +582,7 @@ export const ExamSecurityService = {
   async enableExamMode(): Promise<ExamSecurityCapabilities> {
     const capabilities = await this.getCapabilities();
     const native = getNativeBridge();
-
-    try {
-      await activateKeepAwakeAsync(KEEP_AWAKE_TAG);
-    } catch {
-      // unsupported
-    }
+    examImmersiveEnabled = true;
 
     try {
       await ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.PORTRAIT_UP);
@@ -445,7 +618,12 @@ export const ExamSecurityService = {
     // (useExamLock) so transient AppState/network changes cannot start and stop
     // screen pinning twice.
     try {
-      await native?.setImmersiveMode?.(true);
+      if (examKeyboardVisible || submitInputFocused) {
+        immersiveReapplyPending = true;
+      } else {
+        logDiagnostic('EXAM-IMMERSIVE-SET', { enabled: true, cause: 'exam-mode-enabled' });
+        await native?.setImmersiveMode?.(true);
+      }
       await native?.blockMultiWindow?.(true);
     } catch {
       // Expo Go: native kiosk unavailable — AppState monitoring still applies
@@ -454,18 +632,38 @@ export const ExamSecurityService = {
     return capabilities;
   },
 
+  /**
+   * Re-applies window-level exam protections after the app becomes active
+   * again (e.g. display turned back on after the power button). Android may
+   * re-show system bars after the keyguard. FLAG_SECURE, overlay hiding and
+   * the orientation lock live on the window and survive screen-off. Lock Task
+   * keeps its own owner (useExamLock / unpin recovery) and is not touched here.
+   */
+  async restoreExamModeAfterResume(): Promise<void> {
+    if (!examImmersiveEnabled) return;
+    const native = getNativeBridge();
+    try {
+      if (examKeyboardVisible || submitInputFocused) {
+        immersiveReapplyPending = true;
+      } else {
+        logDiagnostic('EXAM-IMMERSIVE-SET', { enabled: true, cause: 'app-resumed' });
+        await native?.setImmersiveMode?.(true);
+      }
+      await native?.blockMultiWindow?.(true);
+    } catch {
+      // Native kiosk bridge unavailable (Expo Go).
+    }
+  },
+
   async disableExamMode(): Promise<void> {
     const native = getNativeBridge();
+    examImmersiveEnabled = false;
+    immersiveReapplyPending = false;
 
     try {
+      logDiagnostic('EXAM-IMMERSIVE-SET', { enabled: false, cause: 'exam-mode-disabled' });
       await native?.setImmersiveMode?.(false);
       await native?.blockMultiWindow?.(false);
-    } catch {
-      // ignore
-    }
-
-    try {
-      deactivateKeepAwake(KEEP_AWAKE_TAG);
     } catch {
       // ignore
     }

@@ -11,7 +11,7 @@ import {
   Pressable,
   Alert,
 } from 'react-native';
-import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
+import { useFocusEffect, useLocalSearchParams, useRootNavigation, useRouter } from 'expo-router';
 import { useForm, Controller } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { ArrowLeft, Eye, EyeOff } from 'lucide-react-native';
@@ -28,11 +28,13 @@ import { colors } from '@/shared/theme';
 import { useAppTheme } from '@/shared/hooks/useAppTheme';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { userFacingError } from '@/shared/utils/userFacingError';
+import { resetRootToPublicLanding } from '@/shared/utils/rootNavigation';
 
 export default function ProctorLoginScreen() {
   const { colors: themeColors, isDark } = useAppTheme();
   const insets = useSafeAreaInsets();
   const router = useRouter();
+  const rootNavigation = useRootNavigation();
   const params = useLocalSearchParams<{ from?: string }>();
   const profile = useProctorStore((s) => s.profile);
   const setProfile = useProctorStore((s) => s.setProfile);
@@ -71,6 +73,14 @@ export default function ProctorLoginScreen() {
   useFocusEffect(
     useCallback(() => {
       setShowPassword(false);
+      void import('@/features/authentication/services/proctorSessionBootstrap').then(
+        ({ consumeProctorSessionExpiredMessage }) => {
+          const expiredMessage = consumeProctorSessionExpiredMessage();
+          if (expiredMessage) {
+            setFormError(expiredMessage);
+          }
+        },
+      );
     }, []),
   );
 
@@ -82,9 +92,18 @@ export default function ProctorLoginScreen() {
       return;
     }
 
-    // Support a direct link to Login where there is no landing screen to pop to.
+    // After logout or direct navigation to Login, reset the root stack cleanly
+    // to the public landing screen so native screens do not duplicate `index`.
+    try {
+      if (resetRootToPublicLanding(rootNavigation)) {
+        return;
+      }
+    } catch {
+      // Fall back to router.replace if root reset is unavailable.
+    }
+
     router.replace({ pathname: '/', params: { stay: '1', from: 'login' } });
-  }, [params.from, router]);
+  }, [params.from, rootNavigation, router]);
 
   useHardwareBack(() => {
     goToLanding();

@@ -14,6 +14,7 @@ import type { CategoryItem } from './CategoryDropdown';
 import { Row } from './primitives';
 
 export interface ExamHeaderProps {
+  title?: string;
   remainingSeconds: number;
   totalDurationSeconds?: number;
   categories?: CategoryItem[];
@@ -27,6 +28,7 @@ export interface ExamHeaderProps {
 }
 
 function ExamHeaderComponent({
+  title = 'Final Examination',
   remainingSeconds,
   totalDurationSeconds = 3600,
   disabled = false,
@@ -78,7 +80,7 @@ function ExamHeaderComponent({
       <Row style={styles.row1}>
         <View style={styles.titleColumn}>
           <Text numberOfLines={1} ellipsizeMode="tail" style={[styles.mainTitle, { color: theme.text }]}>
-            Final Examination
+            {title}
           </Text>
           <Text numberOfLines={1} ellipsizeMode="tail" style={[styles.subTitle, { color: theme.textMuted }]}>
             College Entrance Test

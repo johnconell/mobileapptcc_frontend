@@ -4,6 +4,20 @@ export type OpenedRoomStatus = 'lobby_open' | 'in_progress' | 'ended';
 
 export type ExamWindowHint = 'upcoming' | 'today' | 'window_passed' | null;
 
+export function isProctorEntryLocked(input: {
+  roomStatus?: string | null;
+  historyStatus?: string | null;
+  scheduleStatus?: string | null;
+}): boolean {
+  return (
+    input.roomStatus === 'lobby_open' ||
+    input.roomStatus === 'in_progress' ||
+    input.roomStatus === 'ended' ||
+    input.historyStatus === 'completed' ||
+    input.scheduleStatus === 'completed'
+  );
+}
+
 export const EXAM_STATUS_LABELS: Record<ExamSlotVisualStatus, string> = {
   not_opened: 'Not opened',
   open: 'Lobby open',
@@ -146,7 +160,14 @@ export function matchOpenedRoom<T extends { status?: string }>(
     const [sid] = key.split(':');
     return Number(sid) === scheduleId;
   });
-  return matches.length === 1 ? matches[0][1] : null;
+  if (matches.length === 0) return null;
+  if (matches.length === 1) return matches[0][1];
+  const active = matches.find(
+    ([, item]) => item.status === 'in_progress' || item.status === 'lobby_open',
+  );
+  if (active) return active[1];
+  const ended = matches.find(([, item]) => item.status === 'ended');
+  return ended ? ended[1] : null;
 }
 
 export function examWindowHint(input: {

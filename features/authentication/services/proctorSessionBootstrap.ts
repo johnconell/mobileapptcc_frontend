@@ -1,4 +1,5 @@
 import type { ProctorProfile } from '@/shared/types';
+import type { NavigationState, PartialState } from '@react-navigation/native';
 
 type StoredSessionExpiry = {
   exp?: unknown;
@@ -45,6 +46,8 @@ let logoutFlight: Promise<unknown> | null = null;
 let logoutUiFlight: Promise<void> | null = null;
 let logoutSessionWasCleared = false;
 const logoutSessionClearedCallbacks = new Set<() => void>();
+let sessionExpiryFlight: Promise<void> | null = null;
+let sessionExpiredMessage: string | null = null;
 
 /** Return the active logout result to every caller until it settles. */
 export function runSingleFlightProctorLogout<T>(
@@ -92,12 +95,12 @@ export function runSingleFlightProctorLogout<T>(
   return flight;
 }
 
-/** Run the UI logout flow once, navigate as soon as auth is cleared, and
- * report cleanup failures only after the signed-out route is active. */
+/** Run logout once, navigate immediately after local auth clears, and always
+ * leave the proctor screens if auth cleanup or teardown fails. */
 export function runProctorLogoutFlow(
   logout: (onSessionCleared: () => void) => Promise<void>,
   isSessionCleared: () => boolean,
-  navigateToPublicLanding: () => void,
+  navigateToLogin: () => void,
   showCleanupFailure: (error: unknown) => void,
 ): Promise<void> {
   if (logoutUiFlight) return logoutUiFlight;
@@ -106,24 +109,25 @@ export function runProctorLogoutFlow(
   const navigateOnce = () => {
     if (navigationStarted) return;
     navigationStarted = true;
-    navigateToPublicLanding();
+    navigateToLogin();
   };
   const flight = (async () => {
     let failure: unknown;
     try {
-      await logout(navigateOnce);
+      await logout(() => {
+        // Leave the proctor screens as soon as local credentials are cleared.
+        // Service teardown may be slow or unavailable and must not hold navigation.
+        navigateOnce();
+      });
     } catch (error) {
       failure = error;
     } finally {
-      if (isSessionCleared()) navigateOnce();
+      navigateOnce();
     }
 
-    if (failure !== undefined) {
-      if (isSessionCleared()) {
-        showCleanupFailure(failure);
-      } else {
-        throw failure;
-      }
+    if (failure) {
+      console.error('[PROCTOR LOGOUT] logout operation failed:', failure);
+      if (!isSessionCleared()) showCleanupFailure(failure);
     }
   })();
   logoutUiFlight = flight;
@@ -131,6 +135,110 @@ export function runProctorLogoutFlow(
     if (logoutUiFlight === flight) logoutUiFlight = null;
   }).catch(() => undefined);
   return flight;
+}
+
+export type ProctorLogoutStep = {
+  label: string;
+  run: () => Promise<unknown> | unknown;
+};
+
+type RootNavigationLike = {
+  resetRoot: (state: PartialState<NavigationState>) => void;
+  getRootState?: () => NavigationState | undefined;
+};
+
+export function resetProctorNavigationToLogin(
+  rootNavigation: RootNavigationLike | null,
+  fallback: () => void,
+): void {
+  if (typeof __DEV__ !== 'undefined' && __DEV__) {
+    console.info('[PROCTOR LOGOUT TRACE] navigation-reset-to-login:start');
+  }
+  try {
+    if (!rootNavigation) {
+      fallback();
+      if (typeof __DEV__ !== 'undefined' && __DEV__) {
+        console.info('[PROCTOR LOGOUT TRACE] navigation-reset-to-login:fallback-complete');
+      }
+      return;
+    }
+    const proctorLoginStack: PartialState<NavigationState> = {
+      index: 1,
+      routes: [
+        { name: 'index', params: { stay: '1', from: 'logout' } },
+        {
+          name: '(proctor)',
+          state: { index: 0, routes: [{ name: 'login' }] },
+        },
+      ],
+    };
+    const rootRouteName = rootNavigation.getRootState?.()?.routes?.[0]?.name;
+    const nextState: PartialState<NavigationState> =
+      rootRouteName === '__root'
+        ? {
+            index: 0,
+            routes: [{ name: '__root', state: proctorLoginStack }],
+          }
+        : proctorLoginStack;
+
+    rootNavigation.resetRoot(nextState);
+    if (typeof __DEV__ !== 'undefined' && __DEV__) {
+      console.info('[PROCTOR LOGOUT TRACE] navigation-reset-to-login:complete');
+    }
+  } catch (error) {
+    console.error('[PROCTOR LOGOUT] root navigation reset failed:', {
+      errorName: error instanceof Error ? error.name : 'UnknownError',
+    });
+    fallback();
+    if (typeof __DEV__ !== 'undefined' && __DEV__) {
+      console.info('[PROCTOR LOGOUT TRACE] navigation-reset-to-login:fallback-complete');
+    }
+  }
+}
+
+export type ProctorLogoutPhases = {
+  stopServices: readonly ProctorLogoutStep[];
+  clearRoomState: readonly ProctorLogoutStep[];
+  clearSession: readonly ProctorLogoutStep[];
+};
+
+/** Run logout phases in order; a failed cleanup step never skips later phases. */
+export async function runProctorLogoutPhases(
+  phases: ProctorLogoutPhases,
+  onFailure: (phase: keyof ProctorLogoutPhases, label: string, error: unknown) => void,
+): Promise<Array<{ phase: keyof ProctorLogoutPhases; label: string; error: unknown }>> {
+  const failures: Array<{ phase: keyof ProctorLogoutPhases; label: string; error: unknown }> = [];
+  const ordered: Array<[keyof ProctorLogoutPhases, readonly ProctorLogoutStep[]]> = [
+    ['stopServices', phases.stopServices],
+    ['clearRoomState', phases.clearRoomState],
+    ['clearSession', phases.clearSession],
+  ];
+
+  for (const [phase, steps] of ordered) {
+    for (const step of steps) {
+      if (typeof __DEV__ !== 'undefined' && __DEV__) {
+        console.info('[PROCTOR LOGOUT TRACE] step:start', phase, step.label);
+      }
+      try {
+        await step.run();
+        if (typeof __DEV__ !== 'undefined' && __DEV__) {
+          console.info('[PROCTOR LOGOUT TRACE] step:complete', phase, step.label);
+        }
+      } catch (error) {
+        failures.push({ phase, label: step.label, error });
+        if (typeof __DEV__ !== 'undefined' && __DEV__) {
+          console.info('[PROCTOR LOGOUT TRACE] step:failed', phase, step.label);
+        }
+        try {
+          onFailure(phase, step.label, error);
+        } catch {
+          // Logging/reporting failures must not interrupt logout either.
+        }
+      }
+    }
+  }
+
+  return failures;
 }
 
 export function setProctorStartupDestination(destination: ProctorStartupDestination | null) {
@@ -211,4 +319,34 @@ export function markProctorLoginSucceeded(): void {
   sessionRevision += 1;
   logoutInProgress = false;
   explicitlyLoggedOut = false;
+  sessionExpiredMessage = null;
+}
+
+export function bumpProctorSessionRevision(): void {
+  sessionRevision += 1;
+  startupDestination = null;
+}
+
+export function setProctorSessionExpiredMessage(message: string | null): void {
+  sessionExpiredMessage = message;
+}
+
+export function consumeProctorSessionExpiredMessage(): string | null {
+  const message = sessionExpiredMessage;
+  sessionExpiredMessage = null;
+  return message;
+}
+
+export function runSingleFlightProctorSessionExpiry(
+  operation: () => Promise<void>,
+): Promise<void> {
+  if (sessionExpiryFlight) return sessionExpiryFlight;
+  const flight = Promise.resolve().then(operation);
+  sessionExpiryFlight = flight;
+  void flight.finally(() => {
+    if (sessionExpiryFlight === flight) {
+      sessionExpiryFlight = null;
+    }
+  }).catch(() => undefined);
+  return flight;
 }

@@ -43,7 +43,7 @@ describe('Device Transfer & Reconnection PIN Flow', () => {
       startedAt: new Date().toISOString(),
       endedAt: null,
       durationMinutes: 60,
-      violationLimit: 5,
+      violationLimit: 3,
       startSeq: 1,
       peerIdentityPrivateKey: identity.privateKey,
       peerIdentityPublicKey: identity.publicKey,
@@ -99,7 +99,7 @@ describe('Device Transfer & Reconnection PIN Flow', () => {
     assert.equal(session.students[1001].transferGrant?.failedAttempts, 0);
   });
 
-  it('returns the persisted violation count and configured limit on heartbeat and status', async () => {
+  it('returns the persisted unpin count and fixed three-strike limit on heartbeat and status', async () => {
     const violationRes = await harness.dispatch('POST', '/violation', {
       participation_token: 'old-token-phone1',
       local_event_id: '5e9dc95f-fd1b-4a7c-bef1-b5ac42d15c40',
@@ -116,14 +116,49 @@ describe('Device Transfer & Reconnection PIN Flow', () => {
     });
     assert.equal(heartbeat.status, 200);
     assert.equal(heartbeat.body.data.violationCount, 1);
-    assert.equal(heartbeat.body.data.violationLimit, 5);
+    assert.equal(heartbeat.body.data.violationLimit, 3);
 
     const status = await harness.dispatch('POST', '/status', {
       participation_token: 'old-token-phone1',
     });
     assert.equal(status.status, 200);
     assert.equal(status.body.data.violationCount, 1);
-    assert.equal(status.body.data.violationLimit, 5);
+    assert.equal(status.body.data.violationLimit, 3);
+
+    const monitoringRes = await harness.dispatch('POST', '/violation', {
+      participation_token: 'old-token-phone1',
+      local_event_id: 'c847d7a1-7015-4d2e-90a7-30464e3140bb',
+      type: 'APP_BACKGROUND',
+      message: 'Monitoring only.',
+      device_id: 'phone-1',
+    });
+    assert.equal(monitoringRes.status, 200);
+    assert.equal(monitoringRes.body.data.violation_count, 1);
+    assert.equal(monitoringRes.body.data.counts_as_violation, false);
+  });
+
+  it('caps LAN official unpin counts at three', async () => {
+    for (let index = 0; index < 4; index += 1) {
+      const response = await harness.dispatch('POST', '/violation', {
+        participation_token: 'old-token-phone1',
+        local_event_id: `7fb8d978-31b6-4cae-9e36-b4f1721dad4${index}`,
+        type: 'UNPINNED',
+        message: 'The student unpinned the exam app.',
+        device_id: 'phone-1',
+      });
+      assert.equal(response.status, 200);
+      assert.equal(response.body.data.violation_count, Math.min(index + 1, 3));
+      assert.equal(response.body.data.counts_as_violation, index < 3);
+      if (index === 2) {
+        assert.equal(harness.getSession()?.students[1001].status, 'terminated');
+        assert.equal(harness.getSession()?.students[1001].terminationReason, 'policy_violation');
+        const blockedHeartbeat = await harness.dispatch('POST', '/heartbeat', {
+          participation_token: 'old-token-phone1',
+          device_id: 'phone-1',
+        });
+        assert.equal(blockedHeartbeat.status, 403);
+      }
+    }
   });
 
   it('2. New phone validates 6-digit PIN on /passkey', async () => {

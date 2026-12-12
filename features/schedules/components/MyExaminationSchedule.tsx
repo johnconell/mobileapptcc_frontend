@@ -12,7 +12,7 @@ import {
 import { useAppTheme } from '@/shared/hooks/useAppTheme';
 import type { ScheduleEntry } from '@/features/schedules/components/ProctorScheduleRow';
 import type { OfficialExaminationDay } from '@/features/schedules/repositories/ScheduleRepository';
-import { matchOpenedRoom } from '@/features/schedules/utils/examScheduleStatus';
+import { isProctorEntryLocked, matchOpenedRoom } from '@/features/schedules/utils/examScheduleStatus';
 import {
   formatManilaScheduleDate,
   formatScheduleOpeningTime,
@@ -801,9 +801,43 @@ function TodayScheduleRedesign({
       nowMs,
       todayIso,
     );
+    const alreadyHandled = isProctorEntryLocked({
+      roomStatus: opened?.status,
+      historyStatus: entry.session.historyStatus,
+      scheduleStatus: entry.schedule.status,
+    });
+    const alreadyCompleted =
+      opened?.status === 'ended' ||
+      entry.session.historyStatus === 'completed' ||
+      entry.schedule.status === 'completed';
+    const openingTime = formatScheduleOpeningTime({
+      date: entryDate(entry),
+      startTime: entry.session.startTime,
+      timeLabel: entry.session.timeLabel,
+    });
     return {
-      enabled: Boolean(opened) || availability === 'available',
-      label: opened?.status === 'in_progress' ? 'Enter Exam' : opened ? 'Enter Lobby' : 'Open Room',
+      enabled: !alreadyHandled && availability === 'available',
+      label: alreadyHandled
+        ? alreadyCompleted
+          ? 'Completed'
+          : opened?.status === 'in_progress'
+          ? 'In Progress'
+          : opened?.status === 'lobby_open'
+            ? 'Lobby Open'
+            : 'Already handled'
+        : availability === 'too_early'
+          ? openingTime
+            ? `Opens at ${openingTime}`
+            : 'Not open yet'
+          : availability === 'checking'
+            ? 'Checking time…'
+            : availability === 'not_available'
+              ? 'Not today'
+              : availability === 'invalid'
+                ? 'Unavailable'
+                : availability === 'ended'
+                  ? 'Ended'
+                  : 'Open Room',
       availability,
     };
   };
@@ -872,7 +906,7 @@ function TodayScheduleRedesign({
                   <TodayMetric icon={<MapPin size={20} color={theme.primary} />} value={entryRoomsLabel(activeEntry)} label="Assigned" theme={theme} />
                   <TodayMetric icon={<Users size={20} color={theme.primary} />} value={String(activeEntry.session.registeredStudents ?? 0)} label="Examinees" theme={theme} />
                 </View>
-                <ScheduleOpenButton entry={activeEntry} action={actionFor(activeEntry)} onOpen={onOpen} theme={theme} />
+                <ScheduleOpenButton action={actionFor(activeEntry)} onOpen={() => onOpen(activeEntry)} theme={theme} />
               </View>
             </View>
           ) : null}
@@ -887,7 +921,7 @@ function TodayScheduleRedesign({
                 </View>
                 <Text style={[todayStyles.nextTime, { color: theme.text }]}>{nextEntry.session.timeLabel}</Text>
                 <Text style={[todayStyles.batchMeta, { color: theme.secondaryText }]}>{nextEntry.session.batchNumber} · {schedulePeriod(nextEntry)}</Text>
-                <ScheduleOpenButton entry={nextEntry} action={actionFor(nextEntry)} onOpen={onOpen} theme={theme} compact />
+                <ScheduleOpenButton action={actionFor(nextEntry)} onOpen={() => onOpen(nextEntry)} theme={theme} compact />
               </View>
             </View>
           ) : null}
@@ -954,18 +988,16 @@ function ScheduleSectionLabel({ label, active = false, theme }: { label: string;
   return <View style={todayStyles.sectionLabelRow}>{active ? <View style={[todayStyles.sectionDot, { backgroundColor: theme.primary }]} /> : null}<Text style={[todayStyles.sectionLabel, { color: active ? theme.primary : theme.secondaryText }]}>{label}</Text></View>;
 }
 
-function ScheduleOpenButton({ entry, action, onOpen, theme, compact = false }: { entry: ScheduleEntry; action: { enabled: boolean; label: string; availability: string }; onOpen: (entry: ScheduleEntry) => void; theme: ReturnType<typeof useScheduleRedesignTheme>; compact?: boolean }) {
-  const openingTime = formatScheduleOpeningTime({ date: entryDate(entry), startTime: entry.session.startTime, timeLabel: entry.session.timeLabel });
-  const label = action.enabled ? action.label : openingTime ? `Opens at ${openingTime}` : 'Not open yet';
+function ScheduleOpenButton({ action, onOpen, theme, compact = false }: { action: { enabled: boolean; label: string; availability: string }; onOpen: () => void; theme: ReturnType<typeof useScheduleRedesignTheme>; compact?: boolean }) {
   return (
     <Pressable
       accessibilityRole="button"
       accessibilityState={{ disabled: !action.enabled }}
       disabled={!action.enabled}
-      onPress={() => onOpen(entry)}
+      onPress={onOpen}
       style={[todayStyles.openButton, compact && todayStyles.compactOpenButton, { backgroundColor: action.enabled ? theme.primary : theme.disabledBackground }]}
     >
-      <Text style={[todayStyles.openButtonText, { color: action.enabled ? '#FFFFFF' : theme.secondaryText }]}>{label}</Text>
+      <Text style={[todayStyles.openButtonText, { color: action.enabled ? '#FFFFFF' : theme.secondaryText }]}>{action.label}</Text>
     </Pressable>
   );
 }

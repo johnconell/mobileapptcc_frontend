@@ -1,6 +1,7 @@
 import { OfflineExamRepository } from '@/features/synchronization/services/offlineExamRepository';
 import { OfflineStore } from '@/features/synchronization/services/offlineStore';
 import { ProctorAuthCache } from '@/features/authentication/services/proctorAuthCache';
+import { ApiError, PROCTOR_SESSION_EXPIRED_MESSAGE } from '@/shared/services/api';
 
 export type PackProgress = { percent: number; label: string };
 
@@ -8,6 +9,7 @@ export type EnsurePackResult = {
   ok: boolean;
   message: string;
   fromCache: boolean;
+  sessionExpired?: boolean;
   authAccountsCached?: number;
 };
 
@@ -52,6 +54,35 @@ export async function ensureExamPackCached(options?: {
     const live = useProctorStore.getState().profile;
     if (live?.token) {
       await OfflineStore.bundleProctorSession(live);
+      const proctorId = Number(live.id);
+      if (
+        Number.isInteger(proctorId) &&
+        proctorId > 0 &&
+        !live.token.startsWith('offline-local-') &&
+        !live.offlineSession
+      ) {
+        void (async () => {
+          try {
+            const [{ syncProctorCloudResults }, { getPassingPercentage }, { emitResultsChanged }] =
+              await Promise.all([
+                import('@/features/results/services/proctorCloudResults'),
+                import('@/features/examinations/utils/grading'),
+                import('@/features/synchronization/services/offlineStore'),
+              ]);
+            const latestPack = await OfflineStore.getPack();
+            const { snapshot, fromCache } = await syncProctorCloudResults({
+              proctorId,
+              pack: latestPack,
+              passMark: getPassingPercentage(latestPack),
+            });
+            if (snapshot && !fromCache) {
+              emitResultsChanged();
+            }
+          } catch {
+            // Best-effort background warm; ResultsByDayScreen also refreshes on focus.
+          }
+        })();
+      }
     }
     const authCount = includeAuth ? (await ProctorAuthCache.list()).length : undefined;
     return {
@@ -65,6 +96,15 @@ export async function ensureExamPackCached(options?: {
       authAccountsCached: authCount,
     };
   } catch (error) {
+    if (error instanceof ApiError && error.status === 401) {
+      return {
+        ok: false,
+        sessionExpired: true,
+        message: PROCTOR_SESSION_EXPIRED_MESSAGE,
+        fromCache: false,
+      };
+    }
+
     if (
       error instanceof Error &&
       error.message.includes('This schedule is not in the current academic year')

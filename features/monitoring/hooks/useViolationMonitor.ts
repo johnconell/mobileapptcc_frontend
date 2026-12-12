@@ -73,7 +73,7 @@ export function useViolationMonitor(options?: UseViolationMonitorOptions) {
   }, [enabled, sessionId, studentId]);
 
   const recordViolation = useCallback(
-    async (type?: SecurityViolationType, customMessage?: string) => {
+    async (type?: SecurityViolationType, customMessage?: string, eventId?: string) => {
       if (
         !enabled ||
         !sessionId ||
@@ -93,15 +93,18 @@ export function useViolationMonitor(options?: UseViolationMonitorOptions) {
           studentName,
           type,
           message: customMessage ?? `Detected security event: ${type.replace(/_/g, ' ')}.`,
+          eventId,
         });
         setViolationCount(result.violationCount);
         setMaxViolations(result.maxViolations);
-        setLatestViolation(result.violation);
-        onViolation?.({
-          violation: result.violation,
-          violationCount: result.violationCount,
-          maxViolations: result.maxViolations,
-        });
+        if (type === 'UNPINNED') {
+          setLatestViolation(result.violation);
+          onViolation?.({
+            violation: result.violation,
+            violationCount: result.violationCount,
+            maxViolations: result.maxViolations,
+          });
+        }
         return result;
       } catch (error) {
         console.error('[SECURITY INCIDENT] Could not persist security incident.', error);

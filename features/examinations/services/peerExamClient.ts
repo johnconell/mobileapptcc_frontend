@@ -4,6 +4,7 @@ import { PEER_PATH_PREFIX, PEER_PORT, type PeerQrTarget } from '@/features/exami
 import { appStorage } from '@/shared/services/storage';
 import { Platform } from 'react-native';
 import { debugEvent } from '@/shared/utils/debugDiagnostics';
+import { logDiagnostic } from '@/features/examinations/utils/examDiagnostics';
 import * as Crypto from 'expo-crypto';
 import { bytesToHex } from '@noble/ciphers/utils.js';
 import {
@@ -16,6 +17,7 @@ import {
   type PeerHandshakeResponse,
 } from '@/features/examinations/services/peerTransportCrypto';
 import { updatePeerTargetFromDiscovery } from '@/features/monitoring/services/peerAutoReconnectPolicy';
+import { releaseKioskForProctorLoss } from '@/features/examinations/services/examSessionRestrictions';
 
 export type PeerTarget = {
   host: string;
@@ -49,7 +51,7 @@ function emitConnectionEvent(event: 'drop' | 'restored') {
   });
 }
 
-function isTransportFailure(error: unknown): boolean {
+export function isPeerTransportFailure(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
   const message = error.message.toLowerCase();
   return (
@@ -60,6 +62,13 @@ function isTransportFailure(error: unknown): boolean {
     message.includes('network request failed') ||
     message.includes('failed to fetch')
   );
+}
+
+class ProctorAppInactiveError extends Error {
+  constructor() {
+    super('The proctor app is in the background.');
+    this.name = 'ProctorAppInactiveError';
+  }
 }
 
 function wait(milliseconds: number): Promise<void> {
@@ -143,6 +152,7 @@ async function performSecureRequest<T>(
     body?: unknown;
     query?: Record<string, string | undefined>;
     timeoutMs?: number;
+    allowInactive?: boolean;
   },
 ): Promise<T> {
   const method = (options.method ?? (options.body !== undefined ? 'POST' : 'GET')).toUpperCase();
@@ -229,6 +239,15 @@ async function performSecureRequest<T>(
       (err as any).error_code = json?.error_code ?? json?.code;
       throw err;
     }
+    const responseData = json?.data !== undefined ? json.data : json;
+    if (
+      path === '/health' &&
+      !options.allowInactive &&
+      responseData &&
+      (responseData.proctor_active === false || responseData.proctorActive === false)
+    ) {
+      throw new ProctorAppInactiveError();
+    }
     debugEvent('peer.request.result', {
       url: `${baseUrl(target)}${peerPath}`,
       responseStatus: result.status,
@@ -242,7 +261,14 @@ async function performSecureRequest<T>(
       elapsedMs: Date.now() - requestStartedAt,
       errorName: error instanceof Error ? error.name : 'unknown',
     });
-    if (isTransportFailure(error)) emitConnectionEvent('drop');
+    emitConnectionEvent('drop');
+    void releaseKioskForProctorLoss(
+      error instanceof ProctorAppInactiveError
+        ? 'peer_inactive'
+        : isPeerTransportFailure(error)
+          ? 'peer_transport_failure'
+          : 'connection_interrupted',
+    );
     if (channel === activeChannel) channel = null;
     throw error;
   }
@@ -256,9 +282,21 @@ function queuedSecureRequest<T>(
     body?: unknown;
     query?: Record<string, string | undefined>;
     timeoutMs?: number;
+    allowInactive?: boolean;
   },
 ): Promise<T> {
-  const operation = requestQueue.then(() => performSecureRequest<T>(target, path, options));
+  const queuedAt = Date.now();
+  const operation = requestQueue.then(() => {
+    if (path === '/heartbeat') {
+      const dispatchedAt = Date.now();
+      logDiagnostic('EXAM-PEER-HEARTBEAT-QUEUE', {
+        queuedAt,
+        dispatchedAt,
+        queueWaitMs: dispatchedAt - queuedAt,
+      });
+    }
+    return performSecureRequest<T>(target, path, options);
+  });
   requestQueue = operation.then(() => undefined, () => undefined);
   return operation;
 }
@@ -490,6 +528,9 @@ export const PeerExamClient = {
     roomStatus: string;
     authorityStatus?: 'WAITING' | 'ACTIVE' | 'ENDED' | 'STARTING' | 'PAUSED';
     startSeq?: number;
+    startedAt?: string;
+    startAt?: string;
+    serverTime?: string;
     v: number;
   } | null> {
     if (!(await this.getTarget())) return null;
@@ -504,11 +545,21 @@ export const PeerExamClient = {
       if (!roomStatus && authority === 'ACTIVE') roomStatus = 'in_progress';
       if (!roomStatus && authority === 'ENDED') roomStatus = 'ended';
       if (!roomStatus) return null;
+      const rawServerTime = data.serverTime;
+      const serverTime =
+        typeof rawServerTime === 'number' && Number.isFinite(rawServerTime)
+          ? new Date(rawServerTime).toISOString()
+          : typeof rawServerTime === 'string' && Number.isFinite(Date.parse(rawServerTime))
+            ? rawServerTime
+            : undefined;
       return {
         examStarted: roomStatus === 'in_progress',
         roomStatus,
         authorityStatus: authority,
         startSeq: Number(data.startSeq ?? data.v ?? 0),
+        ...(data.startedAt != null ? { startedAt: String(data.startedAt) } : {}),
+        ...(data.startAt != null ? { startAt: String(data.startAt) } : {}),
+        ...(serverTime ? { serverTime } : {}),
         v: Number(data.v ?? data.startSeq ?? 0),
       };
     };
@@ -563,7 +614,10 @@ export const PeerExamClient = {
   },
 
   /** Reachability probe for the Wi‑Fi gate: is the proctor phone answering? */
-  async ping(target?: PeerTarget | PeerQrTarget): Promise<boolean> {
+  async ping(
+    target?: PeerTarget | PeerQrTarget,
+    options?: { allowInactive?: boolean },
+  ): Promise<boolean> {
     const resolved = target ? normalizeTarget(target) : await this.getTarget();
     if (!resolved) return false;
     try {
@@ -571,9 +625,16 @@ export const PeerExamClient = {
         method: 'POST',
         body: {},
         timeoutMs: 3000,
+        allowInactive: options?.allowInactive,
       });
       return true;
-    } catch {
+    } catch (err) {
+      if (__DEV__) {
+        console.warn('[PEER PING] failed', {
+          url: `${baseUrl(resolved)}/health`,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
       return false;
     }
   },
@@ -581,7 +642,7 @@ export const PeerExamClient = {
   /** Reachability check with one automatic retry for QR/code entry. */
   async ensureReachable(target?: PeerTarget | PeerQrTarget): Promise<boolean> {
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      if (await this.ping(target)) return true;
+      if (await this.ping(target, { allowInactive: true })) return true;
       if (attempt === 0) await wait(150);
     }
     return false;
@@ -682,7 +743,7 @@ export const PeerExamClient = {
       return await queuedSecureRequest<T>(target, path, options);
     } catch (error) {
         let requestError = error;
-        if (isTransportFailure(error)) {
+        if (isPeerTransportFailure(error)) {
           const recovered = await this.refreshHostOnLan();
           const refreshedTarget = recovered ? await this.getTarget() : null;
           if (refreshedTarget) {

@@ -11,6 +11,7 @@ import {
   Animated,
   InteractionManager,
   Modal,
+  Platform,
   Pressable,
   SectionList,
   StyleSheet,
@@ -22,7 +23,13 @@ import { Flag, SkipForward, X } from 'lucide-react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useThemeTokens } from '@/shared/contexts/ThemeContext';
 import type { ExamAnswer, Question } from '@/shared/types';
-import { findNextUnansweredQuestionIndex, isQuestionAnswered } from '@/features/examinations/utils/questionNavigation';
+import {
+  findNextUnansweredQuestionIndex,
+  isQuestionAnswered,
+  runSafeJumpCallback,
+  scheduleAfterModalDismiss,
+} from '@/features/examinations/utils/questionNavigation';
+import { logDiagnostic, logJump, logScrollError } from '@/features/examinations/utils/examDiagnostics';
 
 export interface QuestionNavigatorSheetProps {
   visible: boolean;
@@ -31,6 +38,7 @@ export interface QuestionNavigatorSheetProps {
   answers: Record<string, ExamAnswer>;
   flags: Record<string, boolean>;
   currentIndex: number;
+  mode: 'scroll' | 'one_at_a_time';
   onJumpToQuestion: (questionNumber: number) => void;
   tutorialQuestionNumber?: number;
   tutorialQuestionRef?: React.Ref<View>;
@@ -183,6 +191,7 @@ function QuestionNavigatorSheetComponent({
   answers,
   flags,
   currentIndex,
+  mode,
   onJumpToQuestion,
   tutorialQuestionNumber,
   tutorialQuestionRef,
@@ -200,6 +209,29 @@ function QuestionNavigatorSheetComponent({
   const [statusMessage, setStatusMessage] = useState('Tap any number to jump to it.');
   const [contentWidth, setContentWidth] = useState(windowWidth - 28);
   const [tutorialSheetTop, setTutorialSheetTop] = useState<number | null>(null);
+  const closeInFlightRef = useRef(false);
+  const closeCompletedRef = useRef(false);
+  const pendingCloseActionRef = useRef<{
+    callback: () => void;
+    targetIndex: number;
+  } | null>(null);
+  const pendingIosDismissActionRef = useRef<{
+    callback: () => void;
+    targetIndex: number;
+  } | null>(null);
+  const dismissTimerCleanupRef = useRef<(() => void) | null>(null);
+  const sectionRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      dismissTimerCleanupRef.current?.();
+      dismissTimerCleanupRef.current = null;
+      if (sectionRetryTimerRef.current) {
+        clearTimeout(sectionRetryTimerRef.current);
+        sectionRetryTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const sheetBackground = isDark ? '#222730' : '#F3F5FA';
   const resolvedNavigatorColors = useMemo(() => ({
@@ -271,6 +303,9 @@ function QuestionNavigatorSheetComponent({
 
   useEffect(() => {
     if (visible) {
+      closeCompletedRef.current = false;
+      closeInFlightRef.current = false;
+      pendingCloseActionRef.current = null;
       sheetTranslateY.setValue(windowHeight);
       Animated.timing(sheetTranslateY, {
         toValue: 0,
@@ -280,23 +315,101 @@ function QuestionNavigatorSheetComponent({
     }
   }, [visible, sheetTranslateY, windowHeight]);
 
-  const closeWithAnimation = useCallback((afterClose?: () => void) => {
+  const closeWithAnimation = useCallback((afterClose?: () => void, targetIndex?: number) => {
+    const nextAction = afterClose && targetIndex !== undefined
+      ? { callback: afterClose, targetIndex }
+      : null;
+
+    if (closeCompletedRef.current) {
+      if (nextAction) {
+        logJump({
+          targetIndex: nextAction.targetIndex,
+          questionNumber: nextAction.targetIndex + 1,
+          mode,
+          status: 'dropped',
+          reason: 'sheet-close-already-completed',
+        });
+      }
+      return;
+    }
+
+    // Keep one close animation and one pending jump. Rapid taps replace the
+    // pending destination instead of scheduling competing scroll callbacks.
+    if (closeInFlightRef.current) {
+      const previousAction = pendingCloseActionRef.current;
+      if (previousAction && nextAction) {
+        logJump({
+          targetIndex: previousAction.targetIndex,
+          questionNumber: previousAction.targetIndex + 1,
+          mode,
+          status: 'superseded',
+          reason: 'newer-tap-before-sheet-close',
+        });
+      }
+      pendingCloseActionRef.current = nextAction;
+      return;
+    }
+
     const closeStartedAt = Date.now();
+    closeInFlightRef.current = true;
+    pendingCloseActionRef.current = nextAction;
+    logDiagnostic('EXAM-JUMP-CLOSE', {
+      stage: 'started',
+      visible,
+      durationMs: 180,
+      hasJumpCallback: Boolean(afterClose),
+    });
     if (__DEV__) console.info('[JUMP-DEBUG] sheet close started', { visible, durationMs: 180, hasJumpCallback: Boolean(afterClose), at: closeStartedAt });
     Animated.timing(sheetTranslateY, {
       toValue: windowHeight,
       duration: 180,
       useNativeDriver: true,
     }).start(({ finished }) => {
-      if (__DEV__) console.info('[JUMP-DEBUG] sheet close completed', { finished, elapsedMs: Date.now() - closeStartedAt, hasJumpCallback: Boolean(afterClose), at: Date.now() });
-      if (!finished) return;
-      onClose();
-      if (afterClose) InteractionManager.runAfterInteractions(() => {
-        if (__DEV__) console.info('[JUMP-DEBUG] post-close interaction callback', { elapsedMs: Date.now() - closeStartedAt, at: Date.now() });
-        afterClose();
+      closeInFlightRef.current = false;
+      closeCompletedRef.current = true;
+      logDiagnostic('EXAM-JUMP-CLOSE', {
+        stage: 'animation-completed',
+        finished,
+        elapsedMs: Date.now() - closeStartedAt,
+        hasJumpCallback: Boolean(afterClose),
       });
+      if (__DEV__) console.info('[JUMP-DEBUG] sheet close completed', { finished, elapsedMs: Date.now() - closeStartedAt, hasJumpCallback: Boolean(afterClose), at: Date.now() });
+      // Always run onClose so the sheet is dismissed even if the animation was
+      // cancelled (finished === false) by a newer tap. The jump callback still
+      // runs exactly once for the LAST tapped question.
+      onClose();
+      const pendingAction = pendingCloseActionRef.current;
+      pendingCloseActionRef.current = null;
+      if (pendingAction) {
+        const executeAction = () => {
+          logDiagnostic('EXAM-JUMP-CLOSE', {
+            stage: 'after-interactions',
+            elapsedMs: Date.now() - closeStartedAt,
+          });
+          if (__DEV__) console.info('[JUMP-DEBUG] post-close interaction callback', { elapsedMs: Date.now() - closeStartedAt, at: Date.now() });
+          runSafeJumpCallback(pendingAction.callback, (errorMessage) => {
+            logScrollError({
+              index: pendingAction.targetIndex,
+              total: questions.length,
+              error: `jump-callback-failed: ${errorMessage}`,
+            });
+          });
+        };
+
+        if (Platform.OS === 'ios') {
+          pendingIosDismissActionRef.current = {
+            callback: () => InteractionManager.runAfterInteractions(executeAction),
+            targetIndex: pendingAction.targetIndex,
+          };
+        } else {
+          dismissTimerCleanupRef.current?.();
+          InteractionManager.runAfterInteractions(() => {
+            dismissTimerCleanupRef.current = scheduleAfterModalDismiss(executeAction);
+          });
+        }
+      }
     });
-  }, [onClose, sheetTranslateY, visible, windowHeight]);
+  }, [mode, onClose, questions.length, sheetTranslateY, visible, windowHeight]);
 
   useEffect(() => {
     if (!visible) return;
@@ -318,20 +431,33 @@ function QuestionNavigatorSheetComponent({
     }
     if (sectionIndex >= 0) {
       const timer = setTimeout(() => {
-        sectionListRef.current?.scrollToLocation({
-          sectionIndex,
-          itemIndex,
-          viewPosition: 0.08,
-          animated: false,
-        });
+        try {
+          sectionListRef.current?.scrollToLocation({
+            sectionIndex,
+            itemIndex,
+            viewPosition: 0.08,
+            animated: false,
+          });
+        } catch (error) {
+          logScrollError({
+            index: currentIndex,
+            total: questions.length,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
       }, 80);
       return () => clearTimeout(timer);
     }
-  }, [visible, currentIndex, categoriesData]);
+  }, [visible, currentIndex, categoriesData, questions.length]);
 
   const handleSelectQuestion = useCallback((questionNumber: number) => {
-    closeWithAnimation(() => onJumpToQuestion(questionNumber));
-  }, [closeWithAnimation, onJumpToQuestion]);
+    if (__DEV__) console.info('[QuestionNavigatorSheet] jump tile pressed', {
+      questionNumber,
+      displayedOrderIndex: questions.findIndex((q) => q.number === questionNumber),
+    });
+    logJump({ targetIndex: questionNumber - 1, questionNumber, mode, status: 'tap', reason: 'sheet-tile-pressed' });
+    closeWithAnimation(() => onJumpToQuestion(questionNumber), questionNumber - 1);
+  }, [closeWithAnimation, mode, onJumpToQuestion, questions]);
 
   const handleNextUnanswered = useCallback(() => {
     const index = findNextUnansweredQuestionIndex(
@@ -348,9 +474,16 @@ function QuestionNavigatorSheetComponent({
     const question = questions[index];
     setTargetIndex(index);
     setStatusMessage(`Question ${index + 1} · ${categoryKeyOf(question)}`);
+    logJump({
+      targetIndex: index,
+      questionNumber: index + 1,
+      mode,
+      status: 'tap',
+      reason: 'next-unanswered-pressed',
+    });
 
     if (closeOnNextUnanswered) {
-      closeWithAnimation(() => onJumpToQuestion(index + 1));
+      closeWithAnimation(() => onJumpToQuestion(index + 1), index);
       return;
     }
 
@@ -372,7 +505,7 @@ function QuestionNavigatorSheetComponent({
         animated: true,
       });
     }
-  }, [answers, categoriesData, closeOnNextUnanswered, closeWithAnimation, currentIndex, onJumpToQuestion, questions]);
+  }, [answers, categoriesData, closeOnNextUnanswered, closeWithAnimation, currentIndex, mode, onJumpToQuestion, questions]);
 
   const filterButtons: Array<{ key: Filter; label: string; count: number; swatch?: 'answered' | 'notSure' | 'unanswered' }> = [
     { key: 'all', label: 'All', count: counts.all },
@@ -404,6 +537,19 @@ function QuestionNavigatorSheetComponent({
       animationType="none"
       statusBarTranslucent
       navigationBarTranslucent
+      onDismiss={() => {
+        const pending = pendingIosDismissActionRef.current;
+        pendingIosDismissActionRef.current = null;
+        if (pending) {
+          runSafeJumpCallback(pending.callback, (errorMessage) => {
+            logScrollError({
+              index: pending.targetIndex,
+              total: questions.length,
+              error: `ios-dismiss-callback-failed: ${errorMessage}`,
+            });
+          });
+        }
+      }}
       onRequestClose={() => closeWithAnimation()}
     >
       <View style={[styles.overlay, { backgroundColor: isDark ? 'rgba(0,0,0,0.70)' : 'rgba(26,29,46,0.50)' }]}>
@@ -532,10 +678,32 @@ function QuestionNavigatorSheetComponent({
             contentContainerStyle={styles.scrollContent}
             sections={categoriesData}
             keyExtractor={(row) => String(row[0]?.number ?? 'empty')}
+            initialNumToRender={20}
+            removeClippedSubviews={false}
             stickySectionHeadersEnabled
             showsVerticalScrollIndicator
             scrollEventThrottle={16}
             nestedScrollEnabled
+            onScrollToIndexFailed={(info) => {
+              if (sectionRetryTimerRef.current) clearTimeout(sectionRetryTimerRef.current);
+              sectionRetryTimerRef.current = setTimeout(() => {
+                sectionRetryTimerRef.current = null;
+                try {
+                  sectionListRef.current?.scrollToLocation({
+                    sectionIndex: 0,
+                    itemIndex: Math.max(0, info.index),
+                    viewPosition: 0.08,
+                    animated: false,
+                  });
+                } catch (error) {
+                  logScrollError({
+                    index: info.index,
+                    total: questions.length,
+                    error: error instanceof Error ? error.message : String(error),
+                  });
+                }
+              }, 80);
+            }}
             onScrollEndDrag={tutorialOnScroll}
             onMomentumScrollEnd={tutorialOnScroll}
             renderSectionHeader={({ section }) => {

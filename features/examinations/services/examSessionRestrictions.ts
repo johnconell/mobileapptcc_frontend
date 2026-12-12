@@ -1,5 +1,13 @@
-import { Platform } from 'react-native';
-import { isExamLocked, startExamLock, stopExamLock } from './ExamSecurityService';
+import { AppState, Platform } from 'react-native';
+import {
+  expectProgrammaticUnpin,
+  clearExpectedUnpin,
+  isExamLocked,
+  isScreenInteractive,
+  readLockTaskPinnedState,
+  startExamLock,
+  stopExamLock,
+} from './ExamSecurityService';
 import type { ExpectedUnpinReason } from './ExamSecurityService';
 import {
   readGuidedAccessStatus,
@@ -41,6 +49,169 @@ export type ExamEndPath =
   | 'reconnect_ended'
   | 'max_notice_closed'
   | 'startup_cleanup';
+
+export type ProctorLossSignal =
+  | 'connection_interrupted'
+  | 'peer_transport_failure'
+  | 'peer_inactive'
+  | 'network_offline'
+  | 'network_changed'
+  | 'proctor_backgrounded';
+
+export function shouldReleaseKioskForConnectionLoss(input: {
+  platform: string;
+  connectionInterrupted: boolean;
+}): boolean {
+  return (
+    (input.platform === 'android' || input.platform === 'ios') &&
+    input.connectionInterrupted
+  );
+}
+
+type ProctorLossReleaseDependencies = {
+  isPinned: () => Promise<boolean>;
+  stopLock: () => Promise<void>;
+  wait: (milliseconds: number) => Promise<void>;
+  log: (
+    event: 'retry' | 'released' | 'failed',
+    attempt: number,
+    error?: unknown,
+    signal?: ProctorLossSignal,
+  ) => void;
+};
+
+export function createProctorLossKioskReleaser(
+  dependencies: ProctorLossReleaseDependencies,
+): (signal: ProctorLossSignal) => Promise<boolean> {
+  let inFlight: Promise<boolean> | null = null;
+
+  return (signal) => {
+    if (inFlight) return inFlight;
+
+    const operation = (async () => {
+      for (let attempt = 1; attempt <= 3; attempt += 1) {
+        try {
+          if (!(await dependencies.isPinned())) {
+            return true;
+          }
+        } catch (error) {
+          dependencies.log('retry', attempt, error, signal);
+        }
+
+        try {
+          await dependencies.stopLock();
+        } catch (error) {
+          dependencies.log('retry', attempt, error, signal);
+        }
+
+        try {
+          const stillPinned = await dependencies.isPinned();
+          if (!stillPinned) {
+            dependencies.log('released', attempt, undefined, signal);
+            return true;
+          }
+          dependencies.log('retry', attempt, undefined, signal);
+        } catch (error) {
+          dependencies.log('retry', attempt, error, signal);
+        }
+
+        if (attempt < 3) await dependencies.wait(attempt * 150);
+      }
+
+      dependencies.log('failed', 3, undefined, signal);
+      return false;
+    })();
+
+    inFlight = operation.finally(() => {
+      inFlight = null;
+    });
+    return inFlight;
+  };
+}
+
+const releaseAndroidKioskForProctorLoss = createProctorLossKioskReleaser({
+  isPinned: readLockTaskPinnedState,
+  stopLock: () => stopExamLock('proctor_disconnect'),
+  wait: (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)),
+  log: (event, attempt, error, signal) => {
+    if (event === 'failed') clearExpectedUnpin();
+    const details = {
+      event,
+      attempt,
+      signal,
+      errorName: error instanceof Error ? error.name : undefined,
+      errorMessage: error instanceof Error ? error.message : undefined,
+    };
+    if (event === 'failed' || (event === 'retry' && attempt === 3)) {
+      console.warn('[EXAM RECOVERY] Proctor-loss kiosk release', details);
+    } else {
+      console.info('[EXAM RECOVERY] Proctor-loss kiosk release', details);
+    }
+  },
+});
+
+let releaseIosKioskInFlight: Promise<boolean> | null = null;
+
+/**
+ * Never release Android Lock Task while the app is inactive/background or the
+ * screen is off (power button / sleep). Genuine proctor loss is re-evaluated
+ * once the display is interactive and AppState returns to 'active'.
+ */
+export function shouldAllowAndroidProctorLossUnpin(
+  appState: string,
+  screenInteractive: boolean | null,
+): boolean {
+  if (appState !== 'active') return false;
+  if (screenInteractive === false) return false;
+  return true;
+}
+
+export function releaseKioskForProctorLoss(
+  signal: ProctorLossSignal,
+): Promise<boolean> {
+  if (Platform.OS === 'android') {
+    return (async () => {
+      const interactive = await isScreenInteractive().catch(() => null);
+      if (!shouldAllowAndroidProctorLossUnpin(AppState.currentState, interactive)) {
+        return false;
+      }
+      return releaseAndroidKioskForProctorLoss(signal);
+    })().catch((error) => {
+      clearExpectedUnpin();
+      console.error('[EXAM RECOVERY] Proctor-loss kiosk release failed:', {
+        signal,
+        errorName: error instanceof Error ? error.name : 'UnknownError',
+      });
+      return false;
+    });
+  }
+  if (Platform.OS !== 'ios') return Promise.resolve(true);
+  if (releaseIosKioskInFlight) return releaseIosKioskInFlight;
+
+  expectProgrammaticUnpin('proctor_disconnect');
+  const operation = releaseKioskForNetworkRecovery('ios')
+    .then((released) => {
+      if (!released) clearExpectedUnpin();
+      console.info('[EXAM RECOVERY] Proctor-loss kiosk release', {
+        signal,
+        event: released ? 'released' : 'failed',
+      });
+      return released;
+    })
+    .catch((error) => {
+      clearExpectedUnpin();
+      console.error('[EXAM RECOVERY] Proctor-loss kiosk release failed:', {
+        signal,
+        errorName: error instanceof Error ? error.name : 'UnknownError',
+      });
+      return false;
+    })
+    .finally(() => {
+      releaseIosKioskInFlight = null;
+    });
+  releaseIosKioskInFlight = operation;
+  return operation;
+}
 
 /**
  * Releases only app-owned examination restrictions. Android may still show an
@@ -85,7 +256,7 @@ export async function releaseExamSessionRestrictions(
 export async function releaseKioskForNetworkRecovery(
   platform: 'android' | 'ios' | 'other' =
     Platform.OS === 'android' ? 'android' : Platform.OS === 'ios' ? 'ios' : 'other',
-  releaseLock: () => Promise<void> = () => stopExamLock('wifi_recovery'),
+  releaseLock?: () => Promise<void>,
   readLockState: () => Promise<boolean> = isExamLocked,
   readGuidedStatus: () => GuidedAccessStatus = readGuidedAccessStatus,
   requestGuidedAccess: (enabled: boolean) => Promise<boolean> = requestAutonomousSingleAppMode,
@@ -100,11 +271,17 @@ export async function releaseKioskForNetworkRecovery(
     return false;
   }
   if (platform !== 'android') return true;
+  if (
+    !releaseLock &&
+    readLockState === isExamLocked
+  ) {
+    return releaseKioskForProctorLoss('network_changed');
+  }
 
-  await releaseLock();
+  await (releaseLock ?? (() => stopExamLock('wifi_recovery')))();
   if (!(await readLockState())) return true;
   await new Promise((resolve) => setTimeout(resolve, 100));
-  await releaseLock();
+  await (releaseLock ?? (() => stopExamLock('wifi_recovery')))();
   return !(await readLockState());
 }
 

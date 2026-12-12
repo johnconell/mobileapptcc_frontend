@@ -1,54 +1,40 @@
-import React from 'react';
-import { Stack } from 'expo-router';
-import { Pressable, Text, View } from 'react-native';
-import { useRouter } from 'expo-router';
+import React, { useCallback, useEffect } from 'react';
+import { Stack, useFocusEffect } from 'expo-router';
+import { useIsFocused } from '@react-navigation/native';
+import { View } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { useThemeTokens } from '@/shared/contexts/ThemeContext';
 import { ErrorBoundary } from '@/shared/components/ErrorBoundary';
 import { PracticeTutorialProvider } from '@/features/practice/components/PracticeTutorialProvider';
+import { usePracticeRoomHeartbeat } from '@/features/lobby/hooks/usePracticeRoomHeartbeat';
 import { usePracticeStore } from '@/features/practice/practiceStore';
-import { useExamineeRedesignTheme } from '@/shared/theme/examineeRedesign';
-
-function BackToLobbyAction() {
-  const router = useRouter();
-  const theme = useExamineeRedesignTheme();
-  const resetPractice = usePracticeStore((state) => state.resetPractice);
-  const returnRoute = usePracticeStore((state) => state.returnRoute);
-  const backLabel = returnRoute === '/(student)/lobby' ? 'Back to lobby' : 'Back to landing page';
-
-  return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={backLabel}
-      onPress={() => {
-        const destination = usePracticeStore.getState().returnRoute;
-        resetPractice();
-        router.replace(destination as any);
-      }}
-      style={{
-        position: 'absolute',
-        top: 42,
-        left: 16,
-        zIndex: 20000,
-        elevation: 20,
-        minHeight: 42,
-        justifyContent: 'center',
-        paddingHorizontal: 14,
-        borderRadius: 12,
-        borderWidth: 1,
-        borderColor: theme.cardBorder,
-        backgroundColor: theme.card,
-      }}
-    >
-      <Text style={{ color: theme.text, fontFamily: 'Poppins_600SemiBold', fontSize: 14 }}>
-        {backLabel}
-      </Text>
-    </Pressable>
-  );
-}
+import { useStudentStore } from '@/features/applicants/stores/studentStore';
+import { releasePracticeLobbyNavigation } from '@/features/examinations/services/studentStartTransition';
 
 export default function PracticeLayout() {
   const { theme } = useThemeTokens();
+  const isFocused = useIsFocused();
+  const setPracticeMode = usePracticeStore((s) => s.setPracticeMode);
+  usePracticeRoomHeartbeat(isFocused);
+
+  useFocusEffect(
+    useCallback(() => {
+      setPracticeMode(true);
+      return () => {
+        setPracticeMode(false);
+        const sessionId = useStudentStore.getState().scannedSessionId;
+        if (sessionId) {
+          releasePracticeLobbyNavigation(sessionId);
+        }
+      };
+    }, [setPracticeMode]),
+  );
+
+  useEffect(() => {
+    return () => {
+      setPracticeMode(false);
+    };
+  }, [setPracticeMode]);
 
   return (
     <SafeAreaProvider>
@@ -83,18 +69,10 @@ export default function PracticeLayout() {
                 headerShown: false,
               }}
             />
-            <Stack.Screen
-              name="submitting"
-              options={{
-                gestureEnabled: false,
-                animation: 'fade',
-              }}
-            />
             <Stack.Screen name="completed" />
           </Stack>
         </View>
         </PracticeTutorialProvider>
-        <BackToLobbyAction />
       </ErrorBoundary>
     </SafeAreaProvider>
   );

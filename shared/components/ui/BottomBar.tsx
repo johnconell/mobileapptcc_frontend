@@ -9,6 +9,7 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { LayoutGrid, Send } from 'lucide-react-native';
 import { useThemeTokens } from '@/shared/contexts/ThemeContext';
+import { useReducedMotion } from '@/shared/hooks/useReducedMotion';
 import { AppButton, Row } from './primitives';
 import { PracticePointerArrow } from '@/features/practice/components/PracticePointerArrow';
 
@@ -44,6 +45,7 @@ function BottomBarComponent({
   onSubmitTutorialPress,
 }: BottomBarProps) {
   const { theme, isDark } = useThemeTokens();
+  const reducedMotion = useReducedMotion();
   const insets = useSafeAreaInsets();
   const { width } = useWindowDimensions();
   const compact = width < 320;
@@ -55,12 +57,16 @@ function BottomBarComponent({
   const widthAnim = useRef(new Animated.Value(pct)).current;
 
   useEffect(() => {
+    if (reducedMotion) {
+      widthAnim.setValue(pct);
+      return;
+    }
     Animated.timing(widthAnim, {
       toValue: pct,
       duration: 200,
       useNativeDriver: false,
     }).start();
-  }, [pct, widthAnim]);
+  }, [pct, reducedMotion, widthAnim]);
 
   const animatedWidth = widthAnim.interpolate({
     inputRange: [0, 100],
@@ -83,7 +89,7 @@ function BottomBarComponent({
       {/* Row 1: Progress Meta + Bar */}
       <View style={styles.metaRow}>
         <Text style={[styles.progressLabel, { color: theme.text }]}>Progress</Text>
-        <Text numberOfLines={1} style={[styles.progressStats, { color: theme.textSecondary }]}>
+        <Text style={[styles.progressStats, { color: theme.textSecondary }]}>
           {`${answeredCount} of ${totalQuestions} answered · ${pct}%`}
         </Text>
       </View>
@@ -187,8 +193,10 @@ const styles = StyleSheet.create({
   },
   metaRow: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     alignItems: 'baseline',
     justifyContent: 'space-between',
+    gap: 4,
     marginBottom: 6,
   },
   progressLabel: {
@@ -219,11 +227,12 @@ const styles = StyleSheet.create({
   },
   questionsBtn: {
     flex: 1,
-    height: 48,
+    minHeight: 48,
     alignItems: 'center',
     justifyContent: 'center',
     flexDirection: 'column',
     paddingHorizontal: 6,
+    paddingVertical: 6,
   },
   questionsTopRow: {
     flexDirection: 'row',

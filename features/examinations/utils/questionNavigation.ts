@@ -118,3 +118,52 @@ export function questionMatchesFilter(
   return true;
 }
 
+export const MODAL_DISMISS_DELAY_MS = 180;
+
+/**
+ * Waits for a frame plus the modal dismiss delay before running a post-dismiss
+ * jump callback so Android has finished tearing down the Modal window.
+ */
+export function scheduleAfterModalDismiss(
+  callback: () => void,
+  delayMs = MODAL_DISMISS_DELAY_MS,
+  scheduleFrame: (cb: () => void) => unknown = (cb) =>
+    typeof requestAnimationFrame === 'function' ? requestAnimationFrame(cb) : setTimeout(cb, 0),
+  scheduleTimeout: (cb: () => void, ms: number) => ReturnType<typeof setTimeout> = setTimeout,
+): () => void {
+  let cancelled = false;
+  let timerId: ReturnType<typeof setTimeout> | null = null;
+  scheduleFrame(() => {
+    if (cancelled) return;
+    timerId = scheduleTimeout(() => {
+      timerId = null;
+      if (!cancelled) callback();
+    }, delayMs);
+  });
+  return () => {
+    cancelled = true;
+    if (timerId !== null) {
+      clearTimeout(timerId);
+      timerId = null;
+    }
+  };
+}
+
+/**
+ * Executes a deferred jump callback inside try/catch so errors inside
+ * InteractionManager or timer callbacks are logged instead of crashing the UI.
+ */
+export function runSafeJumpCallback(
+  callback: () => void,
+  onError: (errorMessage: string) => void,
+): boolean {
+  try {
+    callback();
+    return true;
+  } catch (error) {
+    onError(error instanceof Error ? error.message : String(error));
+    return false;
+  }
+}
+
+

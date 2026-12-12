@@ -33,7 +33,6 @@ import { userFacingError } from '@/shared/utils/userFacingError';
 import { PracticeModeChip } from '@/features/practice/components/PracticeModeChip';
 import { usePracticeStore } from '@/features/practice/practiceStore';
 import { usePracticeTutorialTarget } from '@/features/practice/components/PracticeTutorialProvider';
-import { useApplicantTutorialTarget } from '@/features/tutorial/components/ApplicantExamTutorialProvider';
 
 const gmailSchema = z.object({
   email: z
@@ -110,8 +109,6 @@ export function StudentConfirmationScreen({ practiceMode = false }: { practiceMo
   const setPracticeAgreed = usePracticeStore((s) => s.setAgreed);
   const agreeTutorial = usePracticeTutorialTarget('tutorial-agree');
   const continueTutorial = usePracticeTutorialTarget('tutorial-agree-continue');
-  const applicantAgreeTutorial = useApplicantTutorialTarget('live-tutorial-agree');
-  const applicantContinueTutorial = useApplicantTutorialTarget('live-tutorial-continue');
   const [joinError, setJoinError] = React.useState<string | null>(null);
   const [joining, setJoining] = React.useState(false);
   const [statusMessage, setStatusMessage] = React.useState<string | null>(null);
@@ -356,9 +353,9 @@ export function StudentConfirmationScreen({ practiceMode = false }: { practiceMo
                   else setAgreed((value) => !value);
                 };
                 if (practiceMode) agreeTutorial.run(toggle);
-                else applicantAgreeTutorial.run(toggle);
+                else toggle();
               }}
-              agreementRef={practiceMode ? agreeTutorial.ref : applicantAgreeTutorial.ref}
+              agreementRef={practiceMode ? agreeTutorial.ref : undefined}
               theme={theme}
             />
             <View style={styles.actions}>
@@ -376,14 +373,14 @@ export function StudentConfirmationScreen({ practiceMode = false }: { practiceMo
                 <Text style={[styles.secondaryButtonText, { color: theme.text }]}>Not me</Text>
               </Pressable>
               <Pressable
-                ref={practiceMode ? continueTutorial.ref : applicantContinueTutorial.ref}
-                testID={practiceMode ? 'tutorial-agree-continue' : 'live-tutorial-continue'}
+                ref={practiceMode ? continueTutorial.ref : undefined}
+                testID={practiceMode ? 'tutorial-agree-continue' : undefined}
                 accessibilityRole="button"
                 accessibilityLabel="Agree and continue"
                 disabled={submitDisabled}
                 onPress={practiceMode
                   ? () => continueTutorial.run(handleAgreementPress)
-                  : () => applicantContinueTutorial.run(handleAgreementPress)}
+                  : handleAgreementPress}
                 style={[
                   styles.primaryButton,
                   { backgroundColor: theme.primary },
@@ -465,7 +462,7 @@ function AgreementContent({
       <View style={[styles.rulesCard, { backgroundColor: theme.card, borderColor: theme.cardBorder }]}>
         <Text style={[styles.rulesTitle, { color: theme.text }]}>Exam rules</Text>
         <View style={styles.rulesList}>
-          <RuleLine text="Your screen will be pinned. Do not switch apps." theme={theme} />
+          <RuleLine text="Your exam screen will be locked. Do not switch apps." theme={theme} />
           <RuleLine text="No second phones or smartwatches." theme={theme} />
           <RuleLine text="The timer auto-submits at 00:00." theme={theme} />
           <RuleLine text="Results are sent to your Gmail." theme={theme} />
@@ -473,8 +470,8 @@ function AgreementContent({
       </View>
 
       {pinStatusText ? (
-        <View style={[styles.statusCard, { backgroundColor: theme.successBackground, borderColor: theme.cardBorder }]}>
-          <Text style={[styles.statusText, { color: theme.successText }]}>
+        <View style={[styles.statusCard, { backgroundColor: theme.secondaryCard, borderColor: theme.cardBorder }]}>
+          <Text style={[styles.statusText, { color: theme.text }]}>
             {progress.percent > 0
               ? pinStatusText + '\n' + progress.phaseLabel
               : pinStatusText}
@@ -550,21 +547,23 @@ const styles = StyleSheet.create({
   identityRow: {
     minHeight: 54,
     flexDirection: 'row',
+    flexWrap: 'wrap',
     alignItems: 'center',
-    gap: 12,
+    justifyContent: 'space-between',
+    gap: 8,
     paddingVertical: 12,
   },
   identityLabel: {
-    width: 86,
+    minWidth: 86,
     flexShrink: 0,
     fontSize: 14,
     lineHeight: 20,
     fontFamily: 'Poppins_400Regular',
   },
   identityValue: {
-    flex: 1,
-    minWidth: 0,
+    flexGrow: 1,
     flexShrink: 1,
+    minWidth: 140,
     textAlign: 'right',
     fontSize: 16,
     lineHeight: 22,
@@ -646,31 +645,40 @@ const styles = StyleSheet.create({
   },
   actions: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     alignItems: 'stretch',
     gap: 12,
     marginTop: examineeRedesignLayout.gap,
   },
   secondaryButton: {
     flex: 0.9,
+    minWidth: 110,
     minHeight: examineeRedesignLayout.buttonHeight,
     borderRadius: examineeRedesignLayout.buttonRadius,
     alignItems: 'center',
     justifyContent: 'center',
+    paddingHorizontal: 14,
+    paddingVertical: 10,
   },
   primaryButton: {
     flex: 1.8,
+    minWidth: 150,
     minHeight: examineeRedesignLayout.buttonHeight,
     borderRadius: examineeRedesignLayout.buttonRadius,
     alignItems: 'center',
     justifyContent: 'center',
+    paddingHorizontal: 16,
+    paddingVertical: 10,
   },
   secondaryButtonText: {
     fontSize: 16,
     fontFamily: 'Poppins_600SemiBold',
+    textAlign: 'center',
   },
   primaryButtonText: {
     fontSize: 16,
     fontFamily: 'Poppins_600SemiBold',
+    textAlign: 'center',
   },
   disabledButton: {
     opacity: 0.5,

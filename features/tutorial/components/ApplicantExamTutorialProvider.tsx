@@ -120,7 +120,7 @@ export function ApplicantExamTutorialProvider({ children }: { children: React.Re
     finish,
     pause: () => undefined,
     remeasure,
-    active: active && ready && pathname !== '/exam',
+    active: active && ready,
   }), [targetVersion, stepIndex, registerTarget, targetRect, step, runTargetAction, advance, finish, remeasure, active, ready, pathname]);
 
   const backHandler = useCallback(() => {

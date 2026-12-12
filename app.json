@@ -35,6 +35,7 @@
         "android.permission.ACCESS_WIFI_STATE",
         "android.permission.CHANGE_NETWORK_STATE",
         "android.permission.WAKE_LOCK",
+        "android.permission.HIDE_OVERLAY_WINDOWS",
         "android.permission.FOREGROUND_SERVICE",
         "android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE",
         "android.permission.POST_NOTIFICATIONS",

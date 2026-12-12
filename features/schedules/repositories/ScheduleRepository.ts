@@ -489,6 +489,13 @@ export const ScheduleRepository = {
         )
         .map(([key]) => key);
 
+      const hasEndedRoomInBatch = Object.entries(opened).some(([entryKey, entry]) => {
+        const [entrySid] = entryKey.split(':');
+        if (Number(entrySid) !== sid) return false;
+        if (entry?.status !== 'ended') return false;
+        return entry.ownerId == null || Number(entry.ownerId) === actorId;
+      });
+
       return rooms.flatMap((row) => {
         const key = OfflineStore.roomKey(sid, row.id);
         const persisted = opened[key];
@@ -527,6 +534,8 @@ export const ScheduleRepository = {
           return otherLive?.ownerId == null || Number(otherLive.ownerId) === actorId;
         });
 
+        const batchCompletedByProctor = hasEndedRoomInBatch && !isLive && status !== 'ended';
+
         const access = getProctorRoomAccess({
           actorId,
           assignedProctorId,
@@ -540,6 +549,7 @@ export const ScheduleRepository = {
           roomMetadataKnown &&
           studentCount > 0 &&
           access.canOpen &&
+          !batchCompletedByProctor &&
           getProctorScheduleAvailability(
             {
               date: schedule.exam_date || '',
@@ -563,6 +573,10 @@ export const ScheduleRepository = {
           ? 'Room assignment authorization is missing or outdated. Update the examination pack.'
           : studentCount <= 0 && !isLive
             ? 'This room has no assigned students for the selected examination batch.'
+          : status === 'ended'
+            ? 'This examination room has already ended and is locked.'
+          : batchCompletedByProctor
+            ? 'You have already opened and finished proctoring a room in this batch.'
           : assignedToOther
             ? 'This room is assigned to another proctor. Please select your assigned room or an available unassigned room.'
             : hasOtherActiveRoom
@@ -621,8 +635,35 @@ export const ScheduleRepository = {
       // The room list is a schedule preview. Keep empty and other-proctor
       // rooms visible; canOpen/canControl are the authoritative access flags.
       const actorId = Number(useProctorStore.getState().profile?.id) || null;
-      const rooms = (json.data || []).map((row) => {
+      const opened = await OfflineStore.getOpenedRooms();
+      const sid = Number(String(sessionId).replace(/^offline-/, ''));
+      const rawRooms = json.data || [];
+
+      const activeKeysForActor = new Set<string>();
+      for (const row of rawRooms) {
+        const st = String(row.status ?? '').toLowerCase();
+        if (
+          (st === 'lobby_open' || st === 'in_progress') &&
+          actorId != null &&
+          Number(row.owner_id) === actorId
+        ) {
+          activeKeysForActor.add(OfflineStore.roomKey(sid, row.id));
+        }
+      }
+      for (const [key, local] of Object.entries(opened)) {
+        const st = String(local.status ?? '').toLowerCase();
+        if (
+          (st === 'lobby_open' || st === 'in_progress') &&
+          (local.ownerId == null || (actorId != null && Number(local.ownerId) === actorId))
+        ) {
+          activeKeysForActor.add(key);
+        }
+      }
+
+      const rooms = rawRooms.map((row) => {
         const room = toMobileRoom(row, sessionId);
+        const key = OfflineStore.roomKey(sid, row.id);
+        const hasOtherActiveRoom = Array.from(activeKeysForActor).some((activeKey) => activeKey !== key);
         const assignedProctorId = row.assigned_proctor_id ?? row.proctor_id ?? null;
         const access = resolveOnlineProctorRoomAccess({
           actorId,
@@ -633,34 +674,85 @@ export const ScheduleRepository = {
           apiCanOpen: row.can_open,
           authorizationReason: row.authorization_reason,
         });
-        const reason = row.authorization_reason ?? null;
+        const blockedByActiveRoom = hasOtherActiveRoom && access.reason == null && !(
+          (room.status === 'lobby_open' || room.status === 'in_progress') &&
+          actorId != null &&
+          Number(row.owner_id) === actorId
+        );
+        const canOpen = access.canOpen && !blockedByActiveRoom;
+        const reason = blockedByActiveRoom
+          ? 'You already manage another active examination room. Close it before opening this room.'
+          : (row.authorization_reason ?? null);
         return {
           ...room,
-          canOpen: access.canOpen,
-          claimRequired: access.claimRequired,
+          canOpen,
+          claimRequired: access.claimRequired && canOpen,
           canControl: Boolean(row.can_control || (access.kind === 'mine' && row.owner_id != null && Number(row.owner_id) === actorId)),
-          authorizationReason: access.canOpen ? null : reason ?? (
-            access.reason === 'assigned_to_another' || access.reason === 'owned_by_another'
-              ? 'This room is assigned to another proctor.'
-              : null
+          authorizationReason: canOpen ? null : reason ?? (
+            access.reason === 'ended'
+              ? 'This examination room has already ended and is locked.'
+              : access.reason === 'assigned_to_another' || access.reason === 'owned_by_another'
+                ? 'This room is assigned to another proctor.'
+                : null
           ),
         };
       });
 
-      // If we are online, also check for locally opened rooms (opened while offline)
-      // and merge them so the proctor can "Enter Lobby" and resume synchronization.
-      const opened = await OfflineStore.getOpenedRooms();
-      const sid = Number(String(sessionId).replace(/^offline-/, ''));
+      const hasEndedRoomInBatch =
+        Object.entries(opened).some(([entryKey, entry]) => {
+          const [entrySid] = entryKey.split(':');
+          if (Number(entrySid) !== sid) return false;
+          if (entry?.status !== 'ended') return false;
+          return entry.ownerId == null || actorId == null || Number(entry.ownerId) === actorId;
+        }) ||
+        rooms.some(
+          (r) =>
+            r.status === 'ended' &&
+            (r.assignedProctorId == null || (actorId != null && Number(r.assignedProctorId) === actorId)),
+        );
 
       return rooms.map((room) => {
         const key = OfflineStore.roomKey(sid, room.id);
         const local = opened[key];
         // If the server thinks it's idle but we have a local open/started/ended session, prefer local.
         if (local && (room.status === 'idle' || room.status === 'scheduled')) {
+          const isLocalEnded = local.status === 'ended';
+          const ownedByOther =
+            local.ownerId != null && actorId != null && Number(local.ownerId) !== actorId;
+          const ownedByCurrent =
+            !isLocalEnded &&
+            (local.ownerId == null || (actorId != null && Number(local.ownerId) === actorId));
+          const batchLocked = hasEndedRoomInBatch && !isLocalEnded && !ownedByCurrent;
           return {
             ...room,
             status: local.status,
             examinationCode: local.code,
+            ownerName: isLocalEnded
+              ? (local.proctorName ?? room.ownerName)
+              : ownedByCurrent
+                ? (local.proctorName ?? 'You')
+                : (local.proctorName ?? 'Another Proctor'),
+            canControl: ownedByCurrent,
+            canOpen: isLocalEnded || ownedByOther || batchLocked ? false : room.canOpen,
+            canReopen: isLocalEnded || batchLocked ? false : room.canReopen,
+            claimRequired: batchLocked ? false : false,
+            authorizationReason: isLocalEnded
+              ? 'This examination room has already ended and is locked.'
+              : batchLocked
+                ? 'You have already opened and finished proctoring a room in this batch.'
+              : ownedByOther
+                ? 'This room is assigned to another proctor.'
+                : room.authorizationReason,
+          };
+        }
+        const isLive = room.status === 'lobby_open' || room.status === 'in_progress';
+        if (hasEndedRoomInBatch && !isLive && room.status !== 'ended') {
+          return {
+            ...room,
+            canOpen: false,
+            canReopen: false,
+            claimRequired: false,
+            authorizationReason: 'You have already opened and finished proctoring a room in this batch.',
           };
         }
         return room;

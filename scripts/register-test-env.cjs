@@ -1,6 +1,21 @@
 const path = require('path');
 const Module = require('module');
+const os = require('node:os');
 const origResolve = Module._resolveFilename;
+
+try {
+  os.userInfo();
+} catch {
+  // tsx asks for userInfo while creating a temp directory. Some managed
+  // Windows runners deny that OS call; preserve the normal value otherwise.
+  os.userInfo = () => ({
+    username: process.env.USERNAME || process.env.USER || 'test',
+    uid: -1,
+    gid: -1,
+    shell: null,
+    homedir: os.tmpdir(),
+  });
+}
 
 if (typeof process.env.NODE_ENV === 'undefined') {
   process.env.NODE_ENV = 'test';

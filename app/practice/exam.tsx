@@ -23,13 +23,12 @@ import {
   ExamHeader,
   QuestionCard,
   QuestionNavigatorSheet,
-  SubmitConfirmDialog,
+  SubmitExamSheet,
   Row,
   type CategoryItem,
 } from '@/shared/components/ui';
 import { ExamQuestionWorkspace, type ExamQuestionWorkspaceHandle } from '@/features/examinations/components/ExamQuestionWorkspace';
 import { useThemeTokens } from '@/shared/contexts/ThemeContext';
-import { PracticeModeChip } from '@/features/practice/components/PracticeModeChip';
 import {
   PracticeTutorialModalHost,
   usePracticeTutorialTarget,
@@ -127,6 +126,7 @@ function PracticeExamScreenInner() {
   const navMode = usePracticeStore((s) => s.navMode);
   const setNavMode = usePracticeStore((s) => s.setNavMode);
   const submitPractice = usePracticeStore((s) => s.submitPractice);
+  const resetPractice = usePracticeStore((s) => s.resetPractice);
   const submittedAt = usePracticeStore((s) => s.submittedAt);
 
   // Tutorial state
@@ -142,6 +142,15 @@ function PracticeExamScreenInner() {
   const [selectedCategoryFilter, setSelectedCategoryFilter] = useState<string | null | undefined>(undefined);
   const autoSubmitStarted = useRef(false);
 
+  const finishPracticeSubmission = useCallback(() => {
+    completeTutorial();
+    submitPractice();
+
+    const destination = usePracticeStore.getState().returnRoute;
+    resetPractice();
+    router.dismissAll();
+    router.replace(destination as any);
+  }, [completeTutorial, resetPractice, router, submitPractice]);
 
   // Independent practice timer
   useEffect(() => {
@@ -154,10 +163,8 @@ function PracticeExamScreenInner() {
   useEffect(() => {
     if (remainingSeconds > 0 || submittedAt || autoSubmitStarted.current) return;
     autoSubmitStarted.current = true;
-    completeTutorial();
-    submitPractice();
-    router.replace('/practice/submitting' as any);
-  }, [remainingSeconds, submittedAt, completeTutorial, submitPractice, router]);
+    finishPracticeSubmission();
+  }, [remainingSeconds, submittedAt, finishPracticeSubmission]);
 
   // Compute categories
   const categories = useMemo(() => buildCategoryProgress(questions, answers), [questions, answers]);
@@ -175,7 +182,6 @@ function PracticeExamScreenInner() {
     () => Object.values(answers).filter((a) => a && a.selectedAnswer != null).length,
     [answers],
   );
-  const unanswered = Math.max(0, total - answered);
   const flaggedCount = useMemo(() => Object.values(flags).filter(Boolean).length, [flags]);
 
   const safeIndex = Math.min(Math.max(0, currentIndex), Math.max(0, total - 1));
@@ -218,16 +224,8 @@ function PracticeExamScreenInner() {
   const handleConfirmSubmit = (typedPhrase: string) => {
     if (isConfirmPhrase(typedPhrase)) {
       setSubmitConfirmOpen(false);
-      completeTutorial();
-      submitPractice();
-      router.replace('/practice/submitting' as any);
+      finishPracticeSubmission();
     }
-  };
-
-  const handleReviewUnanswered = () => {
-    setSubmitConfirmOpen(false);
-    setNavigatorOpen(true);
-    setTutorialPaused(false);
   };
 
   const openNavigator = () => {
@@ -257,6 +255,7 @@ function PracticeExamScreenInner() {
       {/* 1. Exam Header (Title, Category Dropdown, Timer, Font A-/A+, Light/Dark Switch) */}
       <View style={{ paddingTop: Math.max(insets.top, 8) }}>
         <ExamHeader
+          title="Practice Examination"
           remainingSeconds={remainingSeconds}
           totalDurationSeconds={totalDurationSeconds}
           timerTestID="tutorial-timer"
@@ -273,8 +272,6 @@ function PracticeExamScreenInner() {
           disabled={false}
         />
       </View>
-
-      <View style={{ paddingHorizontal: 16, paddingTop: 6 }}><PracticeModeChip /></View>
 
       {/* 2. Info Row: "X of 25 answered" on left, "Scroll | One by one" on right */}
       <Row style={styles.infoRow}>
@@ -342,6 +339,7 @@ function PracticeExamScreenInner() {
         answers={answers}
         flags={flags}
         currentIndex={safeIndex}
+        mode={navMode}
         onJumpToQuestion={(questionNumber) => {
           if (questionNumber === 5) questionFiveTutorial.run(() => handleJumpToQuestion(questionNumber));
           else handleJumpToQuestion(questionNumber);
@@ -352,16 +350,15 @@ function PracticeExamScreenInner() {
         tutorialOnScroll={questionFiveTutorial.remeasure}
       />
 
-      {/* Submit Confirmation Dialog */}
-      <SubmitConfirmDialog
+      {/* Submit confirmation uses the live examination sheet design. */}
+      <SubmitExamSheet
         visible={submitConfirmOpen}
-        answeredCount={answered}
-        unansweredCount={unanswered}
-        flaggedCount={flaggedCount}
         totalQuestions={total}
-        onClose={closeSubmitConfirmation}
-        onReview={handleReviewUnanswered}
-        onSubmit={handleConfirmSubmit}
+        answeredCount={answered}
+        markedNotSureCount={flaggedCount}
+        onKeepAnswering={closeSubmitConfirmation}
+        onConfirmSubmit={handleConfirmSubmit}
+        isSubmitting={false}
       />
 
       {/* ─── INTERACTIVE ONBOARDING TUTORIAL GATED STEPS ─── */}

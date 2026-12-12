@@ -13,7 +13,7 @@ import {
   TextInput,
   ActivityIndicator,
 } from 'react-native';
-import { useRouter, useFocusEffect } from 'expo-router';
+import { useRouter, useFocusEffect, useRootNavigation } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Network from 'expo-network';
 import { useQueryClient } from '@tanstack/react-query';
@@ -56,11 +56,14 @@ import { resolvePackNoticeAfterRefresh } from '@/features/synchronization/servic
 import { assertCampusWifiForJoin } from '@/features/monitoring/services/campusWifiGate';
 import { shadows } from '@/shared/theme';
 import type { ExamSchedule, ExamSession } from '@/shared/types';
-import { confirmProctorLogout } from '@/features/authentication/utils/confirmProctorLogout';
+import { confirmProctorLogout, resetProctorNavigationToLogin } from '@/features/authentication/utils/confirmProctorLogout';
 import { useHardwareBack } from '@/shared/hooks/useHardwareBack';
 import { useAppTheme } from '@/shared/hooks/useAppTheme';
 import { useScheduleRedesignTheme } from '@/features/schedules/components/scheduleRedesignTheme';
 import { userFacingError } from '@/shared/utils/userFacingError';
+import { ApiError } from '@/shared/services/api';
+import { getExamPackBannerState } from '@/features/proctors/utils/proctorStatusLabels';
+import { handleProctorSessionExpired } from '@/features/authentication/services/proctorSessionExpiry';
 import { traceEvent } from '@/shared/utils/debugDiagnostics';
 import { extractNumericScheduleId, matchOpenedRoom } from '@/features/schedules/utils/examScheduleStatus';
 import {
@@ -96,6 +99,7 @@ type SelectedSlotDetails = {
 
 export default function ProctorExaminationTabScreen() {
   const router = useRouter();
+  const rootNavigation = useRootNavigation();
   const insets = useSafeAreaInsets();
   const { colors, isDark } = useAppTheme();
   const scheduleTheme = useScheduleRedesignTheme();
@@ -197,6 +201,7 @@ export default function ProctorExaminationTabScreen() {
       );
 
       const status = await OfflineExamRepository.checkPackUpdateStatus();
+      if (status.sessionExpired) return;
       setPackNotice((current) =>
         resolvePackNoticeAfterRefresh(current, today.downloadedToday, status),
       );
@@ -230,6 +235,7 @@ export default function ProctorExaminationTabScreen() {
           includeAuth: true,
           allowCacheFallback: false,
         });
+        if (update.sessionExpired) return;
         if (!update.ok) throw new Error(update.message);
 
         await queryClient.invalidateQueries({ queryKey: QUERY_KEYS.schedules });
@@ -242,10 +248,12 @@ export default function ProctorExaminationTabScreen() {
         setTodayStatus(freshToday);
         setOpenedRooms(freshRooms);
         const freshStatus = await OfflineExamRepository.checkPackUpdateStatus();
+        if (freshStatus.sessionExpired) return;
         setPackNotice((current) =>
           resolvePackNoticeAfterRefresh(current, freshToday.downloadedToday, freshStatus),
         );
       } catch (error) {
+        if (error instanceof ApiError && error.status === 401) return;
         const message = error instanceof Error ? error.message : 'Unknown download error.';
         console.error('[EXAM SCHEDULES] Automatic exam pack update failed:', {
           errorName: error instanceof Error ? error.name : 'UnknownError',
@@ -438,7 +446,10 @@ export default function ProctorExaminationTabScreen() {
         await refreshPackData();
         return;
       }
-    } catch {
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) {
+        return;
+      }
       Alert.alert(
         'No Internet Access',
         'You are not connected to internet access. Please connect to the internet to update the examination pack.',
@@ -457,6 +468,10 @@ export default function ProctorExaminationTabScreen() {
         includeAuth: true,
         allowCacheFallback: false,
       });
+
+      if (result.sessionExpired) {
+        return;
+      }
 
       await queryClient.invalidateQueries({ queryKey: QUERY_KEYS.schedules });
       await refreshPackData();
@@ -495,6 +510,9 @@ export default function ProctorExaminationTabScreen() {
         );
       }
     } catch (error) {
+      if (error instanceof ApiError && error.status === 401) {
+        return;
+      }
       const msg = error instanceof Error ? error.message : String(error);
       if (/internet|network|connect|timeout|timed out|reach server/i.test(msg)) {
         Alert.alert(
@@ -562,7 +580,15 @@ export default function ProctorExaminationTabScreen() {
       Alert.alert('Updating Examination Pack', 'Please wait for the examination pack update to finish.');
       return;
     }
-    const alreadyOpened = Boolean(matchOpenedRoom(openedRooms, session));
+    const matchedOpened = matchOpenedRoom(openedRooms, session);
+    if (matchedOpened?.status === 'ended') {
+      Alert.alert(
+        'Examination Locked',
+        'This examination has already ended and is locked. It cannot be opened again.',
+      );
+      return;
+    }
+    const alreadyOpened = Boolean(matchedOpened);
     if (packUpdateBlocksNewRoom && !alreadyOpened) {
       Alert.alert(
         'Examination Pack Update Required',
@@ -621,7 +647,6 @@ export default function ProctorExaminationTabScreen() {
     // If already open, enter directly without re-initializing
     if (selectedSlot.isOpened) {
       setOpenModalVisible(false);
-      router.push(`/(proctor)/lobby?${new URLSearchParams(queryParams).toString()}` as any);
       router.replace(`/(proctor)/lobby?${new URLSearchParams(queryParams).toString()}` as any);
       return;
     }
@@ -678,7 +703,6 @@ export default function ProctorExaminationTabScreen() {
         queryParams.roomStatus = newOpened?.status || 'lobby_open';
 
         setOpenModalVisible(false);
-        router.push(`/(proctor)/lobby?${new URLSearchParams(queryParams).toString()}` as any);
         router.replace(`/(proctor)/lobby?${new URLSearchParams(queryParams).toString()}` as any);
       } catch (err) {
         traceEvent('room.open.error', { message: err instanceof Error ? err.message : String(err), elapsedMs: Date.now() - openStartedAt });
@@ -937,7 +961,11 @@ export default function ProctorExaminationTabScreen() {
           <Pressable
             accessibilityRole="button"
             style={[styles.navIconBtn, { backgroundColor: scheduleTheme.surface, borderColor: scheduleTheme.border }]}
-            onPress={() => confirmProctorLogout()}
+            onPress={() => confirmProctorLogout(undefined, undefined, undefined, () =>
+              resetProctorNavigationToLogin(rootNavigation, () =>
+                router.replace('/(proctor)/login'),
+              ),
+            )}
             accessibilityLabel="Logout"
             hitSlop={8}
           >
@@ -1040,84 +1068,103 @@ export default function ProctorExaminationTabScreen() {
                 },
               ]}
             >
-              <View style={styles.topPackActionHeader}>
-                <View
-                  style={[
-                    styles.topPackActionIconWrap,
-                    {
-                      backgroundColor:
-                        todayStatus.downloadedToday && !packNotice.updateRequired
-                          ? scheduleTheme.successBackground
-                          : isDark
-                            ? colors.dangerMuted
-                            : '#FEE2E2',
-                    },
-                  ]}
-                >
-                  <Database
-                    size={20}
-                    color={
-                      todayStatus.downloadedToday && !packNotice.updateRequired
-                        ? scheduleTheme.successText
-                        : colors.danger
-                    }
-                  />
-                </View>
-                <View style={styles.topPackActionInfo}>
-                  <View style={styles.topPackActionTitleRow}>
-                    <Text style={[styles.topPackActionTitle, { color: scheduleTheme.text }]}>
-                      Examination Pack
-                    </Text>
-                    {todayStatus.downloadedToday && !packNotice.updateRequired ? (
-                      <View style={[styles.packStatusPill, { backgroundColor: scheduleTheme.successBackground }]}>
-                        <CheckCircle2 size={12} color={scheduleTheme.successText} />
-                        <Text style={[styles.packStatusPillText, { color: scheduleTheme.successText }]}>Latest</Text>
+            {(() => {
+              const packBanner = getExamPackBannerState({
+                downloadedToday: todayStatus.downloadedToday,
+                updateRequired: packNotice.updateRequired,
+                hasPack: (pack?.questions ?? 0) > 0,
+                internetAvailable,
+                profile,
+              });
+              const isLatest = packBanner.status === 'latest';
+              const isOffline = packBanner.status === 'offline';
+              const pillBg = isLatest
+                ? scheduleTheme.successBackground
+                : isOffline
+                  ? (isDark ? colors.cardMuted : '#FEF3C7')
+                  : (isDark ? colors.dangerMuted : '#FEE2E2');
+              const pillColor = isLatest
+                ? scheduleTheme.successText
+                : isOffline
+                  ? '#B45309'
+                  : colors.danger;
+
+              return (
+                <>
+                  <View style={styles.topPackActionHeader}>
+                    <View
+                      style={[
+                        styles.topPackActionIconWrap,
+                        { backgroundColor: pillBg },
+                      ]}
+                    >
+                      <Database size={20} color={pillColor} />
+                    </View>
+                    <View style={styles.topPackActionInfo}>
+                      <View style={styles.topPackActionTitleRow}>
+                        <Text style={[styles.topPackActionTitle, { color: scheduleTheme.text }]}>
+                          Examination Pack
+                        </Text>
+                        <View style={[styles.packStatusPill, { backgroundColor: pillBg }]}>
+                          {isLatest ? (
+                            <CheckCircle2 size={12} color={pillColor} />
+                          ) : (
+                            <AlertTriangle size={12} color={pillColor} />
+                          )}
+                          <Text style={[styles.packStatusPillText, { color: pillColor }]}>
+                            {packBanner.pillLabel}
+                          </Text>
+                        </View>
                       </View>
-                    ) : (
-                      <View style={[styles.packStatusPill, { backgroundColor: isDark ? colors.dangerMuted : '#FEE2E2' }]}>
-                        <AlertTriangle size={12} color={colors.danger} />
-                        <Text style={[styles.packStatusPillText, { color: colors.danger }]}>Update Needed</Text>
-                      </View>
-                    )}
+                      <Text style={[styles.topPackActionSub, { color: scheduleTheme.secondaryText }]} numberOfLines={2}>
+                        {packBanner.requiresSignIn
+                          ? 'Your session is not active for cloud updates. Sign in to update the examination pack.'
+                          : todayStatus.downloadedToday
+                            ? packNotice.updateRequired
+                              ? packNotice.message || 'Updated examination data is available from the cloud.'
+                              : `Downloaded Today · ${pack?.students ?? 0} students · ${pack?.questions ?? 0} questions`
+                            : (pack?.questions ?? 0) > 0
+                              ? `Saved on ${todayStatus.packDate ?? 'previous date'} · ${isOffline ? 'Offline mode ready.' : 'Update before opening rooms.'}`
+                              : "Download today's examination pack before opening rooms."}
+                      </Text>
+                    </View>
                   </View>
-                  <Text style={[styles.topPackActionSub, { color: scheduleTheme.secondaryText }]} numberOfLines={2}>
-                    {todayStatus.downloadedToday
-                      ? packNotice.updateRequired
-                        ? packNotice.message || 'Updated examination data is available from the cloud.'
-                        : `Downloaded Today · ${pack?.students ?? 0} students · ${pack?.questions ?? 0} questions`
-                      : (pack?.questions ?? 0) > 0
-                        ? `Saved on ${todayStatus.packDate ?? 'previous date'} · Update before opening rooms.`
-                        : "Download today's examination pack before opening rooms."}
-                  </Text>
-                </View>
-              </View>
 
-              {packReadError ? (
-                <Text style={[styles.packReadErrorText, { color: colors.danger }]} accessibilityRole="alert">
-                  {packReadError} Tap Update Examination Pack to retry.
-                </Text>
-              ) : null}
+                  {packReadError ? (
+                    <Text style={[styles.packReadErrorText, { color: colors.danger }]} accessibilityRole="alert">
+                      {packReadError} Tap Update Examination Pack to retry.
+                    </Text>
+                  ) : null}
 
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Update Examination Pack"
-                disabled={refreshing}
-                onPress={() => void downloadPack()}
-                style={[
-                  styles.updatePackTopBtn,
-                  { backgroundColor: scheduleTheme.primary },
-                  refreshing && { opacity: 0.75 },
-                ]}
-              >
-                {refreshing ? (
-                  <ActivityIndicator size="small" color="#FFFFFF" style={{ marginRight: 8 }} />
-                ) : (
-                  <RefreshCw size={16} color="#FFFFFF" style={{ marginRight: 8 }} />
-                )}
-                <Text style={styles.updatePackTopBtnText}>
-                  {refreshing ? 'Updating Examination Pack…' : 'Update Examination Pack'}
-                </Text>
-              </Pressable>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={packBanner.actionLabel}
+                    disabled={refreshing}
+                    onPress={() => {
+                      if (packBanner.requiresSignIn) {
+                        void handleProctorSessionExpired();
+                        return;
+                      }
+                      void downloadPack();
+                    }}
+                    style={[
+                      styles.updatePackTopBtn,
+                      { backgroundColor: scheduleTheme.primary },
+                      refreshing && { opacity: 0.75 },
+                    ]}
+                  >
+                    {refreshing ? (
+                      <ActivityIndicator size="small" color="#FFFFFF" style={{ marginRight: 8 }} />
+                    ) : (
+                      <RefreshCw size={16} color="#FFFFFF" style={{ marginRight: 8 }} />
+                    )}
+                    <Text style={styles.updatePackTopBtnText}>
+                      {refreshing ? 'Updating Examination Pack…' : packBanner.actionLabel}
+                    </Text>
+                  </Pressable>
+                </>
+              );
+            })()}
 
               {isLocalApiMode() && (
                 <Pressable
@@ -1270,7 +1317,7 @@ export default function ProctorExaminationTabScreen() {
                         dateLabel={todayIso}
                         mode="today"
                         availability={availability}
-                        status={opened?.status === 'in_progress' ? 'In progress' : opened?.status === 'lobby_open' ? 'Lobby open' : phase === 'completed' ? 'Ended' : phase === 'active' ? 'In progress' : 'Scheduled'}
+                        status={opened?.status === 'ended' ? 'Ended — Locked' : opened?.status === 'in_progress' ? 'In progress' : opened?.status === 'lobby_open' ? 'Lobby open' : phase === 'completed' ? 'Ended' : phase === 'active' ? 'In progress' : 'Scheduled'}
                         onOpen={() => void handleSelectTimeSlot(entry.schedule, entry.session)}
                       />
                     );
@@ -1494,7 +1541,7 @@ export default function ProctorExaminationTabScreen() {
 
             <Text style={[styles.modalNotice, { backgroundColor: colors.cardMuted, color: colors.textSecondary }]}>
               {selectedSlot?.isOpened
-                ? 'This room is currently open and broadcasting. Tap Enter Lobby to manage the active session.'
+                ? 'This room is already open for this batch. Entering the lobby again is disabled.'
                 : selectedSlot?.isEnded || selectedAvailability === 'ended'
                   ? 'This examination time slot has ended. Retakes and duplicate sessions are prohibited. Tap View Results to inspect submissions.'
                   : selectedAvailability === 'too_early' && selectedOpenTime
@@ -1516,7 +1563,9 @@ export default function ProctorExaminationTabScreen() {
               <Button
                 title={
                   selectedSlot?.isOpened
-                    ? 'Enter Lobby'
+                    ? selectedSlot.openedStatus === 'in_progress'
+                      ? 'In Progress'
+                      : 'Lobby Open'
                     : selectedSlot?.isEnded || selectedAvailability === 'ended'
                       ? 'Ended'
                       : selectedAvailability === 'too_early' && selectedOpenTime
@@ -1530,13 +1579,14 @@ export default function ProctorExaminationTabScreen() {
                 variant="primary"
                 loading={busy}
                 disabled={
+                  Boolean(selectedSlot?.isOpened) ||
                   Boolean(selectedSlot?.isEnded) ||
                   (!selectedSlot?.isOpened && selectedAvailability !== 'available')
                 }
                 onPress={handleConfirmRoomAction}
                 style={{
                   flex: 1,
-                  backgroundColor: selectedSlot?.isEnded ? colors.cardMuted : colors.accent,
+                  backgroundColor: selectedSlot?.isOpened || selectedSlot?.isEnded ? colors.cardMuted : colors.accent,
                 }}
               />
             </View>

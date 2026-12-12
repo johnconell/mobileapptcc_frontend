@@ -526,6 +526,7 @@ export default function TutorialPreviewScreens() {
             answers={demoAnswers}
             flags={demoFlags}
             currentIndex={0}
+            mode="one_at_a_time"
             onJumpToQuestion={() => {}}
           />
         </View>
