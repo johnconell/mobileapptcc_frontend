@@ -298,3 +298,37 @@ test('sensitive local storage: missing key throws StorageKeyUnavailableError and
     },
   );
 });
+
+test('setOpenedRoom stamps current proctor ownerId and pendingResults isolates proctor accounts on shared devices', async () => {
+  await appStorage.setItem(authStorageKeys().session, JSON.stringify({ id: 10 }));
+  await OfflineStore.setOpenedRoom(8, 101, 'RM101', 'ended');
+  const opened = await OfflineStore.getOpenedRooms();
+  assert.equal(opened['8:101']?.ownerId, 10);
+
+  await OfflineStore.queueResult({
+    local_id: 'p10-pending-1',
+    applicant_code: 'APP-P10',
+    examination_schedule_id: 8,
+    examination_room_id: 101,
+    attendance_status: 'present',
+    result_status: 'submitted',
+    score: 0,
+    items_correct: 0,
+    items_total: 50,
+    answers: [],
+    submitted_at: '2026-12-05T13:55:00Z',
+    synced: false,
+  });
+
+  // Switch to Proctor 20 on the same device
+  await appStorage.setItem(authStorageKeys().session, JSON.stringify({ id: 20 }));
+  const pendingForProctor20 = await OfflineStore.pendingResults();
+  assert.equal(pendingForProctor20.length, 0);
+
+  // Switching back to Proctor 10 still sees their pending result intact
+  await appStorage.setItem(authStorageKeys().session, JSON.stringify({ id: 10 }));
+  const pendingForProctor10 = await OfflineStore.pendingResults();
+  assert.equal(pendingForProctor10.length, 1);
+  assert.equal(pendingForProctor10[0].local_id, 'p10-pending-1');
+});
+

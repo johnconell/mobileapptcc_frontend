@@ -264,18 +264,18 @@ function mergeScheduleLists(
 
 /**
  * Extract synced examination results from `pack.registrations` for rooms where
- * results were synced offline without a cloud ExamSession.
+ * results were synced offline without a cloud ExamSession, including rooms open
+ * to all proctors.
  */
 export function extractPackSyncedResults(
   pack: OfflinePack | null,
   proctorId: number | null,
   otherProctorRoomKeys: ReadonlySet<string> = new Set(),
+  ownedRoomKeys: ReadonlySet<string> = new Set(),
+  openForAllRoomKeys: ReadonlySet<string> = new Set(),
 ): OfflineQueuedResult[] {
   if (!pack?.registrations?.length) return [];
   const packActorId = positiveInt(pack.authorization?.actor_id);
-  if (proctorId != null && packActorId != null && packActorId !== proctorId) {
-    return [];
-  }
 
   const applicantById = new Map<number, OfflinePack['applicants'][number]>();
   for (const applicant of pack.applicants ?? []) {
@@ -304,11 +304,22 @@ export function extractPackSyncedResults(
 
     const roomId = positiveInt(reg.assigned_room_id) ?? 0;
     const roomKey = `${scheduleId}:${roomId}`;
-    if (otherProctorRoomKeys.has(roomKey)) continue;
+    if (otherProctorRoomKeys.has(roomKey) && !ownedRoomKeys.has(roomKey)) continue;
 
     const assignedRoomProctor = roomOwnerByKey.get(roomKey) ?? null;
-    if (proctorId != null && assignedRoomProctor != null && assignedRoomProctor !== proctorId) {
-      continue;
+    if (proctorId != null) {
+      if (
+        assignedRoomProctor != null
+        && assignedRoomProctor !== proctorId
+        && !openForAllRoomKeys.has(roomKey)
+      ) {
+        continue;
+      }
+      // Open/unassigned rooms (proctor_id === null) are visible to every proctor;
+      // ownedRoomKeys also contains local evidence for other unassigned rooms.
+      if (assignedRoomProctor == null && !ownedRoomKeys.has(roomKey)) {
+        continue;
+      }
     }
 
     const applicant = applicantById.get(Number(reg.applicant_id));
@@ -319,7 +330,7 @@ export function extractPackSyncedResults(
     out.push({
       local_id: `pack:${scheduleId}:${roomId}:${reg.id}`,
       registration_id: positiveInt(reg.id),
-      proctor_id: proctorId ?? packActorId,
+      proctor_id: packActorId ?? proctorId,
       applicant_code: applicantCode,
       applicant_name: applicant.name || undefined,
       course_applied: applicant.course_applied || undefined,
@@ -435,22 +446,32 @@ export function mergeProctorResults(params: {
       ? params.cloudSnapshot
       : null;
 
-  const packActorId = positiveInt(params.pack?.authorization?.actor_id);
-  const scopedPack =
-    params.pack && (proctorId === null || packActorId === null || packActorId === proctorId)
-      ? params.pack
-      : null;
+  // Pack registrations are shared only after per-room ownership checks below;
+  // this allows every proctor to see results for rooms open to all.
+  const scopedPack = params.pack;
 
   const otherProctorRoomKeys = new Set<string>(scopedCloud?.otherProctorRoomKeys ?? []);
 
   // Build room ownership & registration lookup from scoped pack + cloud schedules
   const mergedSchedules = mergeScheduleLists(scopedPack, scopedCloud?.schedules);
   const roomOwnerByKey = new Map<string, number | null>();
+  const openForAllRoomKeys = new Set<string>();
+  for (const schedule of [
+    ...(scopedPack?.schedules ?? []),
+    ...(scopedCloud?.schedules ?? []),
+  ]) {
+    for (const room of schedule.rooms ?? []) {
+      if (positiveInt(room.proctor_id) === null) {
+        openForAllRoomKeys.add(`${schedule.id}:${room.id}`);
+      }
+    }
+  }
   for (const schedule of mergedSchedules) {
     for (const room of schedule.rooms ?? []) {
       const key = `${schedule.id}:${room.id}`;
       const owner = positiveInt(room.proctor_id);
       roomOwnerByKey.set(key, owner);
+      if (owner === null) openForAllRoomKeys.add(key);
       if (proctorId !== null && owner !== null && owner !== proctorId) {
         otherProctorRoomKeys.add(key);
       }
@@ -483,12 +504,21 @@ export function mergeProctorResults(params: {
     return positiveInt(schedule?.rooms?.[0]?.id) ?? 0;
   };
 
-  // 1. Scope local opened rooms to current proctor
+  // 1. Scope local opened rooms strictly to current proctor
   const mergedOpenedRooms: Record<string, OpenedRoom> = {};
   for (const [key, room] of Object.entries(params.localOpenedRooms ?? {})) {
     const owner = positiveInt(room.ownerId);
-    if (proctorId !== null && owner !== null && owner !== proctorId) continue;
-    if (otherProctorRoomKeys.has(key)) continue;
+    const assignedOwner = roomOwnerByKey.get(key) ?? null;
+    const roomIsOpenForAll = openForAllRoomKeys.has(key);
+    if (otherProctorRoomKeys.has(key) && !roomIsOpenForAll) continue;
+    if (proctorId !== null) {
+      if (owner !== null && owner !== proctorId && !roomIsOpenForAll) continue;
+      if (assignedOwner !== null && assignedOwner !== proctorId && !roomIsOpenForAll) continue;
+      // Legacy unowned local opened-room entries (ownerId === null) only belong
+      // to this proctor if the room is explicitly assigned to them, unless the
+      // room is open for all proctors.
+      if (owner === null && assignedOwner !== proctorId && !roomIsOpenForAll) continue;
+    }
     mergedOpenedRooms[key] = room;
   }
 
@@ -509,29 +539,62 @@ export function mergeProctorResults(params: {
     };
   }
 
-  // 2. Scope local results to current proctor
+  // 2. Scope local results strictly to current proctor
   const scopedLocalResults = (params.localResults ?? []).filter((row) => {
     const rowProctor = positiveInt(row.proctor_id);
-    if (proctorId !== null && rowProctor !== null && rowProctor !== proctorId) {
-      return false;
-    }
     const scheduleId = positiveInt(row.examination_schedule_id);
     if (!scheduleId) return false;
     const roomId = resolveRoomId(row);
     const roomKey = `${scheduleId}:${roomId}`;
-    if (otherProctorRoomKeys.has(roomKey)) return false;
-    const roomOwner = roomOwnerByKey.get(roomKey) ?? null;
-    if (proctorId !== null && roomOwner !== null && roomOwner !== proctorId) {
+    const roomIsOpenForAll = openForAllRoomKeys.has(roomKey);
+    if (
+      proctorId !== null
+      && rowProctor !== null
+      && rowProctor !== proctorId
+      && !roomIsOpenForAll
+    ) {
       return false;
+    }
+    if (otherProctorRoomKeys.has(roomKey) && !roomIsOpenForAll) return false;
+    const roomOwner = roomOwnerByKey.get(roomKey) ?? null;
+    if (proctorId !== null && roomOwner !== null && roomOwner !== proctorId && !roomIsOpenForAll) {
+      return false;
+    }
+    if (proctorId !== null && rowProctor === null && !roomIsOpenForAll) {
+      // Legacy local rows without proctor_id only belong to this proctor if the
+      // room is explicitly owned/assigned to them.
+      const openedOwner = positiveInt(mergedOpenedRooms[roomKey]?.ownerId);
+      if (roomOwner !== proctorId && openedOwner !== proctorId) {
+        return false;
+      }
     }
     return true;
   });
+
+  // Track rooms confirmed proctored by the current proctor so open/unassigned
+  // rooms in the exam pack can share results across proctors.
+  const ownedRoomKeys = new Set<string>([
+    ...Object.keys(mergedOpenedRooms),
+    ...openForAllRoomKeys,
+  ]);
+  for (const row of scopedLocalResults) {
+    const scheduleId = positiveInt(row.examination_schedule_id);
+    if (!scheduleId) continue;
+    ownedRoomKeys.add(`${scheduleId}:${resolveRoomId(row)}`);
+  }
+  for (const row of scopedCloud?.results ?? []) {
+    const scheduleId = positiveInt(row.examination_schedule_id);
+    if (!scheduleId) continue;
+    ownedRoomKeys.add(`${scheduleId}:${resolveRoomId(row)}`);
+  }
 
   // 3. Extract pack-synced results as fallback for pure offline-synced rooms
   const packSyncedResults = extractPackSyncedResults(
     scopedPack,
     proctorId,
-    otherProctorRoomKeys,
+    new Set([...otherProctorRoomKeys].filter((key) => !openForAllRoomKeys.has(key))),
+    ownedRoomKeys,
+    openForAllRoomKeys,
   );
 
   // 4. Deduplicate and merge: local -> packSynced -> cloudSession (cloudSession has highest authority)

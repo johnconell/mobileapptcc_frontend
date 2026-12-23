@@ -135,7 +135,12 @@ export default function ProctorDashboardScreen() {
 
       const durationMins = packSummary?.durationMinutes ?? 60;
       const passingPercentage = packSummary?.passingPercentage ?? 75;
-      const takenCount = queued.length;
+      const parsedProctorId = Number(profile?.id);
+      const activeProctorId =
+        Number.isInteger(parsedProctorId) && parsedProctorId > 0 ? parsedProctorId : null;
+      const takenCount = activeProctorId !== null
+        ? queued.filter((row) => Number(row.proctor_id) === activeProctorId).length
+        : queued.length;
 
       // Extract start and end times strictly based on the schedule
       let schedStart = '';
@@ -186,7 +191,7 @@ export default function ProctorDashboardScreen() {
     } finally {
       setRefreshing(false);
     }
-  }, []);
+  }, [profile?.id]);
 
   useFocusEffect(
     useCallback(() => {

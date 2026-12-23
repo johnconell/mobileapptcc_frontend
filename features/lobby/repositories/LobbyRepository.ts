@@ -414,11 +414,14 @@ export const LobbyRepository = {
       // Host peer LAN so QR embeds the current IP for examinee entry.
       if (await OfflineStore.hasPack() && json.data.examinationCode) {
         try {
+          const pack = await OfflineStore.getPack();
+          const actorId = Number(pack?.authorization?.actor_id ?? 0) || undefined;
           await OfflineStore.setOpenedRoom(
             String(sessionId).replace(/^offline-/, ''),
             String(roomId),
             json.data.examinationCode,
             'lobby_open',
+            actorId,
           );
           await PeerExamServer.start({
             scheduleId: sessionId,
@@ -1532,7 +1535,8 @@ export const LobbyRepository = {
               pack,
             );
             if (sid > 0) {
-              await OfflineStore.setOpenedRoom(sid, roomId, code, 'ended');
+              const actorId = Number(pack?.authorization?.actor_id ?? 0) || undefined;
+              await OfflineStore.setOpenedRoom(sid, roomId, code, 'ended', actorId);
             }
           }
           return json.data;

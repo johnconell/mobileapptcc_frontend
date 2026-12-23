@@ -180,11 +180,16 @@ export function useExamLock({
 
     let cancelled = false;
     let wasInactiveOrBackground = false;
+    let wasLocked = false;
 
     const markConfirmedPinned = () => {
+      const transitionedToPinned = !wasLocked;
+      wasLocked = true;
       logPinStage('exam-pin-confirmed', 'pinConfirmedAtMs');
-      clearExpectedUnpin();
-      clearExpectedBackground();
+      if (transitionedToPinned) {
+        clearExpectedUnpin();
+        clearExpectedBackground();
+      }
       setIsKioskActive(true);
       setHasConfirmedPin(true);
       setExamLockError(null);
@@ -205,6 +210,7 @@ export function useExamLock({
       if (cancelled || AppState.currentState !== 'active') return false;
 
       // Immediately block exam UI whenever isPinned() is false during an active session.
+      wasLocked = false;
       setIsKioskActive(false);
 
       if (
@@ -226,6 +232,7 @@ export function useExamLock({
         markConfirmedPinned();
         return;
       }
+      wasLocked = false;
       if (AppState.currentState === 'active' && event.interactive !== false) {
         setIsKioskActive(false);
         if (

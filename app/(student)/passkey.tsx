@@ -9,6 +9,7 @@ import {
   StyleSheet,
 } from 'react-native';
 import { useRouter } from 'expo-router';
+import { useIsFocused } from '@react-navigation/native';
 import { AlertCircle, Mail } from 'lucide-react-native';
 import { useForm, Controller } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
@@ -47,6 +48,7 @@ type FormValues = z.infer<typeof schema>;
 
 export function StudentPasskeyScreen({ practiceMode = false }: { practiceMode?: boolean }) {
   const router = useRouter();
+  const isFocused = useIsFocused();
   const scannedSessionId = useStudentStore((s) => s.scannedSessionId);
   const verifiedStudent = useStudentStore((s) => s.verifiedStudent);
   const agreedAt = useStudentStore((s) => s.agreedAt);
@@ -97,19 +99,19 @@ export function StudentPasskeyScreen({ practiceMode = false }: { practiceMode?: 
   };
 
   React.useEffect(() => {
-    if (practiceMode) return;
+    if (practiceMode || !isFocused) return;
     if (!scannedSessionId) {
       router.replace('/');
     }
-  }, [scannedSessionId, router, practiceMode]);
+  }, [scannedSessionId, router, practiceMode, isFocused]);
 
   React.useEffect(() => {
-    if (practiceMode) return;
+    if (practiceMode || !isFocused) return;
     if (verifiedStudent && scannedSessionId) {
       const nextRoute = agreedAt ? '/(student)/lobby' : '/(student)/confirmation';
       router.replace(nextRoute as any);
     }
-  }, [verifiedStudent, scannedSessionId, agreedAt, router, practiceMode]);
+  }, [verifiedStudent, scannedSessionId, agreedAt, router, practiceMode, isFocused]);
 
   const theme = useExamineeRedesignTheme();
 

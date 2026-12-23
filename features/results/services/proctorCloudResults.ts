@@ -102,6 +102,7 @@ type ProctorSessionStudentApiItem = {
 type ProctorSessionShowResponse = {
   success?: boolean;
   data?: {
+    is_owner?: boolean | null;
     status?: string | null;
     examinationCode?: string | null;
     roomId?: number | string | null;
@@ -349,6 +350,8 @@ export async function fetchProctorCloudResults(options: {
     roomName: string;
     status: 'in_progress' | 'ended';
     code: string;
+    assignedProctorId: number | null;
+    mayUseLocalResultsIfDenied: boolean;
   };
 
   const otherProctorRoomKeys = new Set<string>();
@@ -392,9 +395,12 @@ export async function fetchProctorCloudResults(options: {
           });
         }
 
+        const assignedToCurrentProctor = assignedProctorId === proctorId;
+        const roomIsOpenForAll = assignedProctorId === null;
+        const mayUseLocalResultsIfDenied = assignedToCurrentProctor || roomIsOpenForAll;
         if (
-          (effectiveOwnerId !== null && effectiveOwnerId !== proctorId)
-          || (effectiveOwnerId === null && assignedProctorId !== null && assignedProctorId !== proctorId)
+          ((effectiveOwnerId !== null && effectiveOwnerId !== proctorId) && !mayUseLocalResultsIfDenied)
+          || (effectiveOwnerId === null && assignedProctorId !== null && !assignedToCurrentProctor)
         ) {
           otherProctorRoomKeys.add(roomKey);
           continue;
@@ -409,6 +415,7 @@ export async function fetchProctorCloudResults(options: {
         const isOwnedByCurrentProctor =
           effectiveOwnerId === proctorId
           || room.can_control === true
+          || mayUseLocalResultsIfDenied
           || (effectiveOwnerId === null && (assignedProctorId === proctorId || assignedProctorId === null));
 
         if (!isOwnedByCurrentProctor) {
@@ -424,6 +431,8 @@ export async function fetchProctorCloudResults(options: {
           roomName: room.room_name?.trim() || 'Examination Room',
           status,
           code: room.examination_code?.trim().toUpperCase() || '',
+          assignedProctorId,
+          mayUseLocalResultsIfDenied,
         });
       }
 
@@ -448,7 +457,9 @@ export async function fetchProctorCloudResults(options: {
         );
       } catch (error) {
         if (isSkippableResourceError(error)) {
-          otherProctorRoomKeys.add(`${target.scheduleId}:${target.roomId}`);
+          if (!target.mayUseLocalResultsIfDenied) {
+            otherProctorRoomKeys.add(`${target.scheduleId}:${target.roomId}`);
+          }
           return;
         }
         throw error;
@@ -460,6 +471,13 @@ export async function fetchProctorCloudResults(options: {
       const scheduleId = positiveInt(payload.session?.id) ?? target.scheduleId;
       const roomId = positiveInt(payload.roomId ?? payload.session?.roomId) ?? target.roomId;
       const roomKey = `${scheduleId}:${roomId}`;
+      if (payload.is_owner === false) {
+        if (!target.mayUseLocalResultsIfDenied) {
+          otherProctorRoomKeys.add(roomKey);
+          otherProctorRoomKeys.add(`${target.scheduleId}:${target.roomId}`);
+        }
+        return;
+      }
       const roomName = payload.roomName?.trim() || payload.session?.roomName?.trim() || target.roomName;
       const sessionStatus: 'in_progress' | 'ended' =
         payload.status === 'in_progress' ? 'in_progress' : 'ended';

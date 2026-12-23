@@ -493,3 +493,187 @@ test('fetchProctorCloudResults fetches owned sessions, skips other proctors and 
 
   await clearCachedCloudResults(10);
 });
+
+test('open/unassigned room pack-synced results do not leak to another proctor, while the proctor who ran the room still sees them', () => {
+  const openRoomPackForProctor2: OfflinePack = {
+    ...pack,
+    authorization: {
+      actor_id: 20,
+      scope: 'schedule_preview',
+      schedule_ids: [8],
+    },
+    schedules: [
+      {
+        id: 8,
+        title: 'Afternoon',
+        exam_date: '2026-12-05',
+        start_time: '13:00:00',
+        end_time: '14:00:00',
+        rooms: [{ id: 101, room_name: 'Room 101', capacity: 30, proctor_id: null }],
+      },
+    ],
+    registrations: [
+      {
+        id: 7001,
+        examination_schedule_id: 8,
+        applicant_id: 501,
+        assigned_room_id: 101,
+        exam_set: 'A',
+        attendance_status: 'present',
+        result_status: 'passed',
+      },
+    ],
+  };
+
+  // Proctor 2 downloads the pack containing open Room 101 (proctored by Proctor 1).
+  // Proctor 2 has no cloud session, local opened room, or local result for Room 101.
+  const mergedForProctor2 = mergeProctorResults({
+    proctorId: 20,
+    pack: openRoomPackForProctor2,
+    localResults: [],
+    localOpenedRooms: {},
+    cloudSnapshot: null,
+  });
+  assert.equal(mergedForProctor2.results.length, 0);
+  assert.deepEqual(Object.keys(mergedForProctor2.openedRooms), []);
+
+  // Same open Room 101 on Proctor 1's device (Proctor 1 opened/proctored it locally)
+  const openRoomPackForProctor1: OfflinePack = {
+    ...openRoomPackForProctor2,
+    authorization: {
+      actor_id: 10,
+      scope: 'schedule_preview',
+      schedule_ids: [8],
+    },
+  };
+  const mergedForProctor1 = mergeProctorResults({
+    proctorId: 10,
+    pack: openRoomPackForProctor1,
+    localResults: [
+      result(8, 101, 'APP-1', 0, 50, {
+        local_id: 'local-p1-101',
+        proctor_id: 10,
+        result_status: 'submitted',
+        synced: true,
+      }),
+    ],
+    localOpenedRooms: {
+      '8:101': { code: 'RM101', openedAt: '2026-12-05T13:00:00Z', status: 'ended', ownerId: 10 },
+    },
+    cloudSnapshot: null,
+  });
+  assert.equal(mergedForProctor1.results.length, 1);
+  assert.equal(mergedForProctor1.results[0].applicant_code, 'APP-1');
+  assert.equal(studentPassStatus(mergedForProctor1.results[0], 50, false), 'passed');
+});
+
+test('unowned legacy local results and opened rooms on a shared device do not leak to another proctor for open rooms', () => {
+  const openRoomPackForProctor2: OfflinePack = {
+    ...pack,
+    authorization: {
+      actor_id: 20,
+      scope: 'schedule_preview',
+      schedule_ids: [8],
+    },
+    schedules: [
+      {
+        id: 8,
+        title: 'Afternoon',
+        exam_date: '2026-12-05',
+        start_time: '13:00:00',
+        end_time: '14:00:00',
+        rooms: [{ id: 101, room_name: 'Room 101', capacity: 30, proctor_id: null }],
+      },
+    ],
+    registrations: [],
+  };
+
+  const mergedForProctor2 = mergeProctorResults({
+    proctorId: 20,
+    pack: openRoomPackForProctor2,
+    localResults: [
+      result(8, 101, 'APP-1', 40, 50, {
+        local_id: 'legacy-unowned',
+        proctor_id: null,
+        synced: true,
+      }),
+    ],
+    localOpenedRooms: {
+      '8:101': { code: 'RM101', openedAt: '2026-12-05T13:00:00Z', status: 'ended', ownerId: null },
+    },
+    cloudSnapshot: null,
+  });
+
+  assert.equal(mergedForProctor2.results.length, 0);
+  assert.deepEqual(Object.keys(mergedForProctor2.openedRooms), []);
+});
+
+test('fetchProctorCloudResults skips sessions when payload.is_owner is explicitly false', async () => {
+  const fetched = await fetchProctorCloudResults({
+    proctorId: 20,
+    passMark: 50,
+    fetcher: async <T,>(path: string): Promise<T> => {
+      if (path.startsWith('/proctor/schedules?')) {
+        return {
+          success: true,
+          data: [
+            {
+              id: 8,
+              title: 'Afternoon Batch',
+              exam_date: '2026-12-05',
+              start_time: '13:00:00',
+              end_time: '14:00:00',
+              completed_rooms_count: 1,
+              rooms: [{ id: 101, room_name: 'Room 101', proctor_id: null }],
+            },
+          ],
+          meta: { current_page: 1, last_page: 1 },
+        } as T;
+      }
+      if (path === '/proctor/schedules/8/rooms') {
+        return {
+          success: true,
+          data: [
+            {
+              id: 101,
+              room_name: 'Room 101',
+              assigned_proctor_id: null,
+              owner_id: null,
+              proctor_id: null,
+              exam_session_id: 901,
+              status: 'ended',
+              can_control: false,
+            },
+          ],
+        } as T;
+      }
+      if (path === '/proctor/sessions/901') {
+        return {
+          success: true,
+          data: {
+            is_owner: false,
+            status: 'ended',
+            roomId: 101,
+            roomName: 'Room 101',
+            students: [
+              {
+                id: '7001',
+                applicantCode: 'APP-1',
+                fullName: 'Ana Santos',
+                status: 'finished',
+                submittedAt: '2026-12-05T13:55:00Z',
+                score: 90,
+              },
+            ],
+          },
+        } as T;
+      }
+      throw new Error(`Unexpected path: ${path}`);
+    },
+  });
+
+  assert.equal(fetched.results.length, 0);
+  assert.deepEqual(Object.keys(fetched.openedRooms), []);
+  assert.ok(fetched.otherProctorRoomKeys.includes('8:101'));
+});
+

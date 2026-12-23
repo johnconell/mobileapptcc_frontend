@@ -921,11 +921,15 @@ export const OfflineStore = {
         delete all[existing];
       }
     }
+    const resolvedOwnerId =
+      ownerId !== undefined && ownerId !== null
+        ? Number(ownerId)
+        : (all[key]?.ownerId ?? (await getStoredProctorId()));
     all[key] = {
       code: code.trim().toUpperCase(),
       openedAt: all[key]?.openedAt || new Date().toISOString(),
       status,
-      ownerId: ownerId !== undefined ? ownerId : (all[key]?.ownerId ?? null),
+      ownerId: resolvedOwnerId,
       proctorName: proctorName !== undefined ? proctorName : (all[key]?.proctorName ?? null),
     };
     await appStorage.setItem(STORAGE_KEYS.offlineOpenedRooms, JSON.stringify(all));
@@ -1264,8 +1268,17 @@ export const OfflineStore = {
   },
 
   async pendingResults(): Promise<OfflineQueuedResult[]> {
-    const rows = await this.getResults();
-    return rows.filter((r) => !r.synced && r.sync_status !== 'synced');
+    const [rows, currentProctorId] = await Promise.all([
+      this.getResults(),
+      getStoredProctorId(),
+    ]);
+    return rows.filter((r) => {
+      if (r.synced || r.sync_status === 'synced') return false;
+      if (currentProctorId !== null && r.proctor_id != null && Number(r.proctor_id) !== currentProctorId) {
+        return false;
+      }
+      return true;
+    });
   },
 
   async updateResultSyncStatus(

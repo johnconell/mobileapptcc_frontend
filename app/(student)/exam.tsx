@@ -1695,6 +1695,11 @@ function ExamScreenInner() {
       !isEndingExamRef.current &&
       !isSubmitting &&
       remainingSeconds > 0,
+    suppressUnpinViolations:
+      connectionInterrupted ||
+      recoveryReleaseAuthorized ||
+      autoUnpinnedByGrace ||
+      proctorConnectedState,
     sessionId,
     reconnectCode: useLobbyStore.getState().snapshot?.examinationCode ?? null,
     pinConfirmed: hasConfirmedPin,

@@ -55,6 +55,8 @@ type ViolationRecord = {
 
 interface UseUnpinnedViolationMonitorOptions {
   enabled: boolean;
+  /** Suppress unpin violations while the app intentionally releases Lock Task for proctor disconnect / network recovery. */
+  suppressUnpinViolations?: boolean;
   sessionId?: string | null;
   reconnectCode?: string | null;
   pinConfirmed: boolean;
@@ -122,6 +124,7 @@ export function useUnpinnedViolationMonitor(options: UseUnpinnedViolationMonitor
     const now = Date.now();
     if (
       !currentOptions.enabled ||
+      currentOptions.suppressUnpinViolations ||
       currentOptions.isEndingExamRef.current ||
       ExamLifecycle.peek().status !== 'ACTIVE' ||
       recordingRef.current ||
@@ -291,7 +294,13 @@ export function useUnpinnedViolationMonitor(options: UseUnpinnedViolationMonitor
       leftActiveState = true;
       clearWakeRecheck();
       if (state === 'background') {
-        if (isExpectedBackground() || isExpectedUnpinActive()) return;
+        if (
+          isExpectedBackground() ||
+          isExpectedUnpinActive() ||
+          optionsRef.current.suppressUnpinViolations
+        ) {
+          return;
+        }
         const phase = recoveryStateRef.current.phase;
         if (!optionsRef.current.isEndingExamRef.current) {
           void Promise.all([isPinned(), isScreenInteractive()])
@@ -299,7 +308,12 @@ export function useUnpinnedViolationMonitor(options: UseUnpinnedViolationMonitor
               if (disposed) return;
               // Display still on: this is an app switch, not a screen-off.
               if (interactive === true) {
-                if (awaitingScreenOffRepin && !pinned && phase === 'EXAM') {
+                if (
+                  awaitingScreenOffRepin &&
+                  !pinned &&
+                  phase === 'EXAM' &&
+                  !optionsRef.current.suppressUnpinViolations
+                ) {
                   awaitingScreenOffRepin = false;
                   void recordUnpinViolation(
                     'The examinee left the examination while unpinned after screen unlock.',
@@ -340,6 +354,7 @@ export function useUnpinnedViolationMonitor(options: UseUnpinnedViolationMonitor
     const handlePinState = (event: { pinned: boolean; initial?: boolean; interactive?: boolean }) => {
       void (async () => {
         if (disposed) return;
+        const wasCurrentlyPinned = currentPinnedRef.current;
         if (event.pinned) {
           clearWakeRecheck();
           awaitingScreenOffRepin = false;
@@ -351,8 +366,40 @@ export function useUnpinnedViolationMonitor(options: UseUnpinnedViolationMonitor
           event.initial ? 'pin-monitor-initial-state' : 'pin-monitor-state',
           Boolean(event.initial),
         );
-        let expectedReason = !event.pinned ? consumeExpectedUnpin() : null;
-        if (!event.pinned && !expectedReason && event.initial) {
+        if (event.pinned) {
+          // Only clear expectedUnpin on an actual unpinned -> pinned transition.
+          // Routine 1s pinned polls must never wipe an in-flight proctor_disconnect unpin.
+          if (!wasCurrentlyPinned) {
+            clearExpectedUnpin();
+          }
+          wifiRecoveryUnpinAuthorizedRef.current = false;
+          if (recoveryStateRef.current.phase === 'EXAM' && !recordingRef.current) {
+            activeUnpinEventIdRef.current = null;
+          }
+          currentPinnedRef.current = true;
+          if (event.initial) {
+            pinStateRef.current = initialPinMonitorState(optionsRef.current.pinConfirmed);
+            return;
+          }
+        } else {
+          currentPinnedRef.current = false;
+          // Synchronously disarm pinStateRef before any early return or await when
+          // the unpin is app-authorized (proctor disconnect / network recovery / expected background).
+          if (
+            optionsRef.current.suppressUnpinViolations ||
+            isExpectedUnpinActive() ||
+            isExpectedBackground()
+          ) {
+            if (isExpectedUnpinActive()) {
+              consumeExpectedUnpin();
+            }
+            pinStateRef.current = { armed: pinStateRef.current.armed, wasPinned: false };
+            return;
+          }
+        }
+
+        let expectedReason: string | null = null;
+        if (!event.pinned && event.initial) {
           const wifiRecovery = await checkWifiRecoveryReturn();
           if (wifiRecovery.found || wifiRecoveryUnpinAuthorizedRef.current) {
             expectedReason = 'wifi_recovery';
@@ -360,26 +407,9 @@ export function useUnpinnedViolationMonitor(options: UseUnpinnedViolationMonitor
           }
         }
         if (disposed) return;
-        if (event.pinned) {
-          clearExpectedUnpin();
-          wifiRecoveryUnpinAuthorizedRef.current = false;
-          if (recoveryStateRef.current.phase === 'EXAM' && !recordingRef.current) {
-            activeUnpinEventIdRef.current = null;
-          }
-        }
-        currentPinnedRef.current = event.pinned;
-        if (event.initial) {
-          const currentOptions = optionsRef.current;
-          if (event.pinned) {
-            pinStateRef.current = initialPinMonitorState(currentOptions.pinConfirmed);
-            return;
-          }
-          if (!currentOptions.pinConfirmed) {
-            pinStateRef.current = initialPinMonitorState(false);
-            return;
-          }
-          // Exam pinning was already confirmed; fall through so an unpin that
-          // occurred before the native monitor attached is never silently missed.
+        if (event.initial && !event.pinned && !optionsRef.current.pinConfirmed) {
+          pinStateRef.current = initialPinMonitorState(false);
+          return;
         }
         const currentOptions = optionsRef.current;
         if (recordingRef.current) {
@@ -394,6 +424,17 @@ export function useUnpinnedViolationMonitor(options: UseUnpinnedViolationMonitor
           if (wakeRecheckPending || AppState.currentState !== 'active' || event.interactive === false) return;
           if ((await isScreenInteractive()) === false) return;
           if (disposed || recordingRef.current || wakeRecheckPending || AppState.currentState !== 'active') return;
+          if (
+            optionsRef.current.suppressUnpinViolations ||
+            isExpectedUnpinActive() ||
+            isExpectedBackground()
+          ) {
+            if (isExpectedUnpinActive()) {
+              consumeExpectedUnpin();
+            }
+            pinStateRef.current = { armed: pinStateRef.current.armed, wasPinned: false };
+            return;
+          }
           if (
             shouldDeferUnpinViolationForScreenOff({
               returningFromScreenOff: screenOffEpisode,

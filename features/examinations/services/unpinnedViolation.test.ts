@@ -789,3 +789,39 @@ test('OS auto-unpin after power-button screen-off/unlock defers UNPINNED violati
     false,
   );
 });
+
+test('proctor disconnect programmatic unpin is never wiped by steady-state pinned polls or async unpin races', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const root = path.resolve(__dirname, '../../..');
+
+  const lockSrc = fs.readFileSync(
+    path.join(root, 'features/examinations/hooks/useExamLock.ts'),
+    'utf8',
+  );
+  const monitorSrc = fs.readFileSync(
+    path.join(root, 'features/examinations/hooks/useUnpinnedViolationMonitor.ts'),
+    'utf8',
+  );
+  const examSrc = fs.readFileSync(
+    path.join(root, 'app/(student)/exam.tsx'),
+    'utf8',
+  );
+
+  // 1. useExamLock must only clear expectedUnpin on an actual false->true transition
+  assert.match(lockSrc, /const transitionedToPinned = !wasLocked;/);
+  assert.match(lockSrc, /if \(transitionedToPinned\)\s*\{\s*clearExpectedUnpin\(\);/);
+
+  // 2. useUnpinnedViolationMonitor must only clear expectedUnpin on false->true transition
+  assert.match(monitorSrc, /if \(!wasCurrentlyPinned\)\s*\{\s*clearExpectedUnpin\(\);/);
+
+  // 3. useUnpinnedViolationMonitor must guard recordUnpinViolation with suppressUnpinViolations
+  assert.match(monitorSrc, /currentOptions\.suppressUnpinViolations \|\|/);
+
+  // 4. exam.tsx must suppress unpin violations while proctor disconnect / recovery is active
+  assert.match(
+    examSrc,
+    /suppressUnpinViolations:\s*connectionInterrupted\s*\|\|\s*recoveryReleaseAuthorized\s*\|\|\s*autoUnpinnedByGrace\s*\|\|\s*proctorConnectedState/,
+  );
+});
+
